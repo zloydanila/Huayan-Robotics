@@ -19,10 +19,13 @@
 ```
 D:\rawshan\
 ├── modules/        — отдельные самостоятельные компоненты, каждый со своими тестами
-│   └── 3d_scanner/ — захват+обработка облака точек с Ferret, precision-тесты,
-│                      live preview UI (перенесено из OrbbecSDK-форка,
-│                      MYTESTS/02_3d_scanner); свой venv312, свой README/находки
-│                      (PRECISION_FINDINGS.md) внутри модуля
+│   └── ferret/     — захват+обработка облака точек с камеры Ferret: движок захвата
+│                      (ferret_camera.py), max-quality одиночный снимок
+│                      (single_shot_max_quality.py, capture_ui.py), precision/accuracy
+│                      тестирование (precision_test.py, plane_deviation.py), живой
+│                      ICP/TSDF-сканер (scan_engine.py, scanner_app.py — самописный
+│                      Open3D-движок, НЕ RTAB-Map). Свой venv312, свои находки
+│                      (PRECISION_FINDINGS.md) внутри модуля.
 ├── research/        — .md-исследования, не привязанные к конкретному модулю
 │                      (разбор чужих проектов типа sl_sensor, сравнительный
 │                      анализ подходов, технические заметки)
@@ -30,7 +33,7 @@ D:\rawshan\
                        наполнится по мере того как модули станут готовы к интеграции)
 ```
 
-## Происхождение modules/3d_scanner
+## Происхождение modules/ferret
 
 Перенесён из `D:\Desktop\OrbbecSDK_v2_WIN-cr-scan-ferret-win-v2.10.6\MYTESTS\02_3d_scanner\`
 (форк Orbbec SDK v2 с Windows-патчем под камеру CR-Scan Ferret). Тот репозиторий
@@ -38,7 +41,12 @@ D:\rawshan\
 камеры (почему её не видит стандартный SDK, бинарный патч DLL и т.д.) обращаться туда,
 его `CLAUDE.md` содержит полную историю этого порта.
 
-Здесь, в Rawshan, modules/3d_scanner — рабочая копия для дальнейшей разработки
+**Важно:** RTAB-Map / pybind11-мостик (`D:\robosoftware\rtabmap_bridge`, обсуждался в
+исходном OrbbecSDK-форке как возможное будущее направление) сюда сознательно НЕ
+переносился — он остаётся отдельным, незавершённым экспериментом в своём месте, не
+частью Rawshan.
+
+Здесь, в Rawshan, modules/ferret — рабочая копия для дальнейшей разработки
 отделочной логики (RANSAC-плоскость стены, precision-пайплайн, будущая интеграция
 с движением робота), не история патча самого SDK.
 
