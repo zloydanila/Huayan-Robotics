@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+venv*/
+.venv/
+*.egg-info/
+
+# Captured data / scan outputs (large, regenerable, not source)
+scans/
+*.ply
+*.pcd
+
+# Runtime logs / Open3D viewer screenshot exports
+Log/
+ScreenCamera_*.json
+ScreenCapture_*.png
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/
