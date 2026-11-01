@@ -22,7 +22,7 @@ import numpy as np
 import cv2
 import open3d as o3d
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # modules/ferret/ for ferret_camera.py
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # modules/ferret/ for ferret_camera.py
 
 from ferret_camera import FerretCamera
 from scan_engine import ScanEngine

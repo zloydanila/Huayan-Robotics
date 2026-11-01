@@ -7,11 +7,11 @@ where the IR signal is too weak/saturated for the depth there to be trusted
 -> grab one color frame -> back-project to XYZ+RGB via depth intrinsics ->
 statistical outlier removal.
 
-Usage (from modules/ferret/tests, using the repo-root .venv):
-    ../../../.venv/Scripts/python.exe single_shot_max_quality.py
-    ../../../.venv/Scripts/python.exe single_shot_max_quality.py --frames 60 --voxel 0.0
-    ../../../.venv/Scripts/python.exe single_shot_max_quality.py --no-color
-    ../../../.venv/Scripts/python.exe single_shot_max_quality.py --no-ir-guide --no-ir-confidence
+Usage (from modules/ferret/tests/single_shot, using the repo-root .venv):
+    ../../../../.venv/Scripts/python.exe single_shot_max_quality.py
+    ../../../../.venv/Scripts/python.exe single_shot_max_quality.py --frames 60 --voxel 0.0
+    ../../../../.venv/Scripts/python.exe single_shot_max_quality.py --no-color
+    ../../../../.venv/Scripts/python.exe single_shot_max_quality.py --no-ir-guide --no-ir-confidence
 """
 import argparse
 import os
@@ -22,7 +22,7 @@ import numpy as np
 import cv2
 import open3d as o3d
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # modules/ferret/ for ferret_camera.py
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # modules/ferret/ for ferret_camera.py
 
 from pyorbbecsdk import OBDepthPrecisionLevel
 from ferret_camera import FerretCamera, Intrinsics

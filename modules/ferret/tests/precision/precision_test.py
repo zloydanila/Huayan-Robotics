@@ -9,10 +9,10 @@ how far they deviate from it. That measures self-consistency/flatness
 error, not true geometric accuracy -- still the right question for the
 robot's actual use case (is the wall flat, and how precisely can we tell).
 
-Usage (from modules/ferret/tests, using the repo-root .venv):
-    ../../../.venv/Scripts/python.exe precision_test.py
-    ../../../.venv/Scripts/python.exe precision_test.py --scans 10 --frames 30
-    ../../../.venv/Scripts/python.exe precision_test.py --no-view
+Usage (from modules/ferret/tests/precision, using the repo-root .venv):
+    ../../../../.venv/Scripts/python.exe precision_test.py
+    ../../../../.venv/Scripts/python.exe precision_test.py --scans 10 --frames 30
+    ../../../../.venv/Scripts/python.exe precision_test.py --no-view
 """
 import argparse
 import os
@@ -22,7 +22,9 @@ import numpy as np
 import cv2
 import open3d as o3d
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # modules/ferret/ for ferret_camera.py
+_FERRET_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # modules/ferret/
+sys.path.insert(0, _FERRET_DIR)  # for ferret_camera.py
+sys.path.insert(0, os.path.join(_FERRET_DIR, "tests", "single_shot"))  # for single_shot_max_quality.py, plane_deviation.py
 
 from pyorbbecsdk import OBDepthPrecisionLevel
 from ferret_camera import FerretCamera

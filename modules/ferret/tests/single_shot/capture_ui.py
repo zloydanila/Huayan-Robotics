@@ -14,8 +14,8 @@ Controls:
     3          - after a capture: view as height map (colour-mapped by Z)
     q / ESC    - quit
 
-Usage (from modules/ferret/tests, using the repo-root .venv):
-    ../../../.venv/Scripts/python.exe capture_ui.py
+Usage (from modules/ferret/tests/single_shot, using the repo-root .venv):
+    ../../../../.venv/Scripts/python.exe capture_ui.py
 """
 import os
 import sys
@@ -25,7 +25,7 @@ import numpy as np
 import cv2
 import open3d as o3d
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # modules/ferret/ for ferret_camera.py
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))  # modules/ferret/ for ferret_camera.py
 
 from pyorbbecsdk import OBDepthPrecisionLevel
 from ferret_camera import FerretCamera
