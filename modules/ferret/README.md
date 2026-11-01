@@ -1,34 +1,54 @@
 # modules/ferret
 
 Захват и обработка облака точек с камеры **Creality CR-Scan Ferret** (Orbbec Gemini 215),
-патченной под Windows Orbbec SDK v2 (патч живёт в отдельном репозитории —
-`OrbbecSDK_v2_WIN-cr-scan-ferret-win-v2.10.6`, см. `../../CLAUDE.md`).
+патченной под Windows Orbbec SDK v2. Исходники SDK/патча — `../../vendor/orbbec-sdk/`
+(полный форкнутый репозиторий, для справки — как именно работает PID-патч/vendor XU
+команды активации проектора/бинарный патч `ob_frame_processor.dll`).
+
+## Структура модуля
+
+```
+modules/ferret/
+├── ferret_camera.py      ← МОДУЛЬ: импортируемый движок захвата (FerretCamera)
+├── README.md              (этот файл)
+├── PRECISION_FINDINGS.md  — результаты precision/accuracy тестирования
+└── tests/                 — испытательные/тестовые проги, НЕ импортируются
+    ├── capture_ui.py              извне — каждая запускается как самостоятельный
+    ├── single_shot_max_quality.py скрипт (python <script>.py), использует
+    ├── precision_test.py          ferret_camera.py через sys.path insert
+    ├── plane_deviation.py
+    ├── scan_engine.py      ← TODO: когда доработка ICP/TSDF-сканера закончится,
+    └── scanner_app.py        вынести его тоже в подключаемый модуль (сейчас
+                               это ещё испытательный стенд, не стабильный API)
+```
+
+`ferret_camera.py` — единственный файл, который в будущем будет импортировать
+основная программа робота (`robot/`). Всё остальное в `tests/` — для ручного
+тестирования/калибровки/экспериментов с самой камерой, не часть публичного API модуля.
 
 ## Окружение
 
-Требует Python 3.12 (`venv312/`, не системный Python) — создано и запатчено один раз
-под `pyorbbecsdk2`, переустанавливать не нужно. Все команды ниже запускать из
-`modules/ferret/`:
+Один общий venv на весь репозиторий — `../../.venv/` (не per-module). Создан и
+запатчен под `pyorbbecsdk2` (патч `OrbbecSDK.dll`/`ob_frame_processor.dll` в
+site-packages именно этого venv — см. `vendor/orbbec-sdk/` за процедурой патча,
+если venv придётся пересоздать). Включён в git (не в `.gitignore`) по решению
+проекта — не стандартная практика для venv, но гарантирует, что патч DLL не
+придётся повторять на каждой машине.
 
 ```powershell
-cd D:\rawshan\modules\ferret
-.\venv312\Scripts\python.exe <script>.py
+# из modules/ferret/
+..\..\.venv\Scripts\python.exe ferret_camera.py        # сам модуль не имеет __main__
+
+# из modules/ferret/tests/
+..\..\..\.venv\Scripts\python.exe capture_ui.py
 ```
 
-## Файлы
-
-### Движок захвата
-- **`ferret_camera.py`** — тонкая обёртка над `pyorbbecsdk`: синхронизированные
-  depth+color+IR кадры, IMU (через Madgwick fusion), intrinsics. Все остальные
-  скрипты строятся поверх `FerretCamera`. Известные фиксы внутри: mirror depth/IR
-  (не color), без `AlignFilter` (Ferret не отдаёt полную модель дисторсии — см.
-  docstring `read()`), опциональный `depth_precision` (см. ниже).
+## Файлы в tests/
 
 ### Одиночный снимок (max quality)
 - **`single_shot_max_quality.py`** — CLI: усредняет N depth-кадров (камера
   статична) → IR-guided edge-aware denoise → IR-confidence маска → back-projection
-  в point cloud, опционально с цветом. `python single_shot_max_quality.py --help`
-  за полным списком флагов.
+  в point cloud, опционально с цветом. `--help` за полным списком флагов.
 - **`capture_ui.py`** — живой превью (color/depth/IR) + кнопка снимка (`SPACE`/`c`
   обычный, `u` — ultra, больше кадров усреднения) + три режима просмотра результата
   (`1` ЧБ / `2` цвет / `3` карта высот).
@@ -37,7 +57,7 @@ cd D:\rawshan\modules\ferret
 - **`precision_test.py`** — воспроизводит precision/accuracy методологию статьи
   SL Sensor (ETH Zurich, *Automation in Construction* 2022): N повторных статичных
   сканов → depth std dev по пикселю (precision) + RANSAC-плоскость → ESD (accuracy
-  proxy). См. **`PRECISION_FINDINGS.md`** за результатами и выводами.
+  proxy). См. **`../PRECISION_FINDINGS.md`** за результатами и выводами.
 - **`plane_deviation.py`** — отдельная утилита: фитит RANSAC-плоскость по
   сохранённому `.ply` и считает отклонение поверхности от неё (для готового скана
   стены, не для precision-теста).
@@ -67,14 +87,14 @@ cd D:\rawshan\modules\ferret
 ## Быстрый старт
 
 ```powershell
-cd D:\rawshan\modules\ferret
+cd D:\rawshan\modules\ferret\tests
 
 # Живой просмотр + снимок
-.\venv312\Scripts\python.exe capture_ui.py
+..\..\..\.venv\Scripts\python.exe capture_ui.py
 
 # Одиночный снимок, максимальное качество, сохранить в файл
-.\venv312\Scripts\python.exe single_shot_max_quality.py --save scan.ply
+..\..\..\.venv\Scripts\python.exe single_shot_max_quality.py --save scan.ply
 
 # Тест точности (направить камеру на чистую плоскую поверхность, не двигать)
-.\venv312\Scripts\python.exe precision_test.py --roi 0.3
+..\..\..\.venv\Scripts\python.exe precision_test.py --roi 0.3
 ```

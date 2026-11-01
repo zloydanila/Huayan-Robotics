@@ -1,9 +1,10 @@
 # Python
 __pycache__/
 *.pyc
-venv*/
-.venv/
 *.egg-info/
+# NOTE: .venv/ is intentionally NOT ignored -- it's the single shared
+# environment for the whole repo and is checked into git on purpose
+# (patched pyorbbecsdk2 DLLs live inside it; see CLAUDE.md).
 
 # Captured data / scan outputs (large, regenerable, not source)
 scans/
