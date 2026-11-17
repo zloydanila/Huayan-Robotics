@@ -1,0 +1,1031 @@
+"""Rawshan robot service -- the logic of standoff_calibrate_ui.py (camera +
+Elfin + standoff_safety + wall-axis calibration) as a background service
+without OpenCV windows: commands come from the web panel instead of keys,
+state goes back as a JSON snapshot, preview as JPEG frames.
+
+One thread owns the camera and the arm (nothing else may touch them) and
+runs the control loop at the camera's ~30fps, exactly like the desktop
+script: read frame + pose -> centre distance + full-frame obstacle check ->
+feed the StandoffController / WallAxisCalibrator -> execute its Decision.
+
+Safety rules carried over unchanged (see standoff_safety.py / elfin_arm.py):
+plain stop only, never an e-stop call; obstacle -> retreat/re-approach;
+limit or lost signal -> FAULT. Added for the web: a HEARTBEAT watchdog --
+if the browser stops pinging while the arm is being driven by this service
+(distance hold), the arm is stopped (closed tab, dropped Wi-Fi, sleeping
+laptop must not leave the arm moving with nobody watching).
+"""
+import json
+import logging
+import os
+import queue
+import sys
+import threading
+import time
+from collections import deque
+from typing import Optional
+
+import cv2
+import numpy as np
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_MODULES = os.path.join(_ROOT, "modules")
+for _p in (os.path.join(_MODULES, "ferret"), os.path.join(_MODULES, "ferret", "tests", "single_shot"),
+           os.path.join(_MODULES, "standoff_safety"), os.path.join(_MODULES, "elfin"),
+           os.path.join(_MODULES, "wall_scan_test"), os.path.join(_MODULES, "wall_scan_test", "tests")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from pyorbbecsdk import OBDepthPrecisionLevel  # noqa: E402
+from ferret_camera import FerretCamera  # noqa: E402
+from elfin_arm import ElfinArm, ElfinError  # noqa: E402
+from standoff_safety import (  # noqa: E402
+    center_distance_mm, check_protrusion, SafetyMonitor, StandoffController, Calibration, AXIS_NAMES,
+    STATE_IDLE, STATE_CALIBRATING, STATE_READY, STATE_RUNNING, STATE_RECOVERING, STATE_AVOIDING, STATE_FAULT,
+)
+from wall_axis_calibration import WallAxisCalibrator, AxisCalibration  # noqa: E402
+from standoff_calibrate_ui import (  # noqa: E402
+    save_calibration, colorize_depth, CALIBRATION_FILE, _INSTRUCTIONS, _WALL_CAL_INSTRUCTIONS,
+)
+from scan_region import plan_grid, PlanError  # noqa: E402
+from wall_scan_checkpoint1 import (  # noqa: E402
+    WallScanCheckpoint1, compute_overlap_step_mm, compute_overlap_step_y_mm, OVERLAP_FRACTION, X_SPEED_MM_S,
+    PHASE_CAPTURE, PHASE_MOVING_X, PHASE_MOVING_Y, PHASE_STABILIZING, PHASE_STITCHING, PHASE_DONE, PHASE_FAILED,
+)
+# Capture pipeline shared with the desktop scan program (fast grab + background processing).
+from run_wall_scan import (  # noqa: E402
+    grab_frames, LazyCloud, _process_job, _warm_up_worker, CAPTURE_FRAMES, CAPTURE_FLUSH_S, PROCESS_WORKERS,
+)
+
+RUNS_DIR = os.path.join(_MODULES, "wall_scan_test", "tests", "debug_runs")
+MOVE_TO_START_SPEED_MM_S = 50.0
+DRY_RUN_SPEED_MM_S = 30.0
+APPROACH_STABLE_FRAMES = 15
+APPROACH_TIMEOUT_S = 60.0
+JOG_MIN_SPEED, JOG_MAX_SPEED = 2.0, 60.0
+JOG_WATCHDOG_S = 0.3  # SpeedL runtime for jog commands: release / lost connection -> the controller stops by itself
+# Jog wall guard: towards the wall the speed is capped to (gap - STOP) * SLOW_PER_MM (never below NEAR_SPEED),
+# so 50 mm/s is allowed from ~22 cm out and it's a crawl at the end; at STOP the move is refused.
+JOG_STOP_MM = 170.0       # also the nearest distance the camera still measures reliably
+JOG_SLOW_PER_MM = 1.0     # mm/s of allowed speed per mm of gap beyond JOG_STOP_MM
+JOG_NEAR_SPEED = 5.0
+JOG_SLOW_FROM_MM = 230.0  # before calibration (direction unknown): crawl when closer than this
+AUTOCAL_STEP_MM = 15.0
+AUTOCAL_SPEED_MM_S = 10.0
+AUTOCAL_SAMPLES = 12
+AUTOCAL_SKIP_FRAMES = 6  # frames ignored after each move (settling) before measuring
+SCAN_PHASE_RU = {
+    "ac_measure": "измерение", "ac_measure1": "измерение", "ac_move": "сдвиг на 15 мм", "ac_back": "возврат",
+    "to_start": "едем в угол 1", "dry": "сухой прогон", "approach": "подъезд к стене",
+    PHASE_CAPTURE: "снимок", PHASE_MOVING_X: "движение вдоль ряда", PHASE_MOVING_Y: "переход на новый ряд",
+    PHASE_STABILIZING: "ждём остановки", PHASE_STITCHING: "сшивка", "saving": "строим карту высот",
+}
+
+log = logging.getLogger("rawshan.service")
+
+ELFIN_HOST = "192.168.157.2"
+ELFIN_PORT = 10003
+WARMUP_SECONDS = 8.0
+HEARTBEAT_TIMEOUT_S = 3.0  # no browser ping for this long while the service drives the arm -> stop
+PREVIEW_EVERY_N_FRAMES = 3  # ~10fps preview
+PREVIEW_W = 480
+MOTION_STATES = (STATE_RUNNING, STATE_RECOVERING, STATE_AVOIDING)
+
+
+class RawshanService:
+    def __init__(self, host: str = ELFIN_HOST, port: int = ELFIN_PORT):
+        self.host, self.port = host, port
+        self._cmds: "queue.Queue[tuple]" = queue.Queue()
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._running = False
+
+        self.arm: Optional[ElfinArm] = None
+        self.cam: Optional[FerretCamera] = None
+        self.controller = StandoffController()
+        self.wall_cal = WallAxisCalibrator()
+        self.safety = SafetyMonitor()
+
+        self._status = "disconnected"  # disconnected | connecting | warming | ready | error
+        self._error = ""
+        self._last_heartbeat = time.monotonic()
+        self._messages: deque = deque(maxlen=30)
+        self._snapshot: dict = {}
+        self._jpeg: Optional[bytes] = None
+        self._frame_no = 0
+
+        # scan
+        self._pool = None                 # worker processes for capture processing
+        self._corners = [None, None]      # TCP poses marked as corner 1 / 2
+        self._overlap = OVERLAP_FRACTION
+        self._plan = None
+        self._plan_error = ""
+        self._scan: Optional[dict] = None  # running scan / dry run / move-to-start state
+        self._result: Optional[dict] = None
+        self._gap_mm: Optional[float] = None   # last measured gap to the wall / obstacle (jog guard)
+        self._jog: Optional[dict] = None       # live jog (axis, sign, towards, until)
+        self._jog_warned = 0.0
+        self._jog_blocked = None               # (axis, sign) found to close on the wall before calibration
+        self._update_snapshot(None, None, "")
+
+    # --- public API (any thread) ------------------------------------------------
+
+    def start(self):
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, name="rawshan-service", daemon=True)
+        self._thread.start()
+
+    def shutdown(self):
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=5.0)
+
+    def command(self, name: str, **kwargs):
+        self._cmds.put((name, kwargs))
+
+    def heartbeat(self):
+        self._last_heartbeat = time.monotonic()
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return dict(self._snapshot)
+
+    def preview_jpeg(self) -> Optional[bytes]:
+        with self._lock:
+            return self._jpeg
+
+    # --- internals -------------------------------------------------------------
+
+    def _msg(self, text: str, level: str = "info"):
+        log.log(logging.WARNING if level != "info" else logging.INFO, text)
+        self._messages.append(dict(t=time.strftime("%H:%M:%S"), level=level, text=text))
+
+    def _loop(self):
+        while self._running:
+            self._handle_commands()
+            if self._status not in ("ready",):
+                time.sleep(0.05)
+                self._update_snapshot(None, None, "")
+                continue
+            try:
+                self._tick()
+            except ElfinError as e:
+                self._fault(f"Ошибка робота: {e}")
+            except Exception as e:  # never let the service thread die silently
+                log.exception("service tick failed")
+                self._fault(f"Внутренняя ошибка: {e}")
+        self._disconnect()
+
+    def _handle_commands(self):
+        while True:
+            try:
+                name, kw = self._cmds.get_nowait()
+            except queue.Empty:
+                return
+            handler = getattr(self, "_cmd_" + name, None)
+            if handler is None:
+                self._msg(f"Неизвестная команда: {name}", "warn")
+                continue
+            try:
+                handler(**kw)
+            except ElfinError as e:
+                self._fault(f"Ошибка робота: {e}")
+            except RuntimeError as e:  # a precondition not met ("connect first", ...) -- no traceback needed
+                self._msg(f"Команда «{name}» не выполнена: {e}", "warn")
+            except Exception as e:
+                log.exception("command %s failed", name)
+                self._msg(f"Команда «{name}» не выполнена: {e}", "error")
+
+    def _tick(self):
+        frame = self.cam.read(timeout_ms=200)
+        if frame is None:
+            return
+        pose = self.arm.read_tcp_pose().as_tuple()
+        dist_mm = center_distance_mm(frame.depth_mm)
+
+        protrusion_text, prot = "", None
+        if dist_mm is not None:
+            prot = self.safety.update(check_protrusion(frame.depth_mm, dist_mm))
+            if prot.is_protruding:
+                protrusion_text = f"Препятствие в кадре: {prot.closest_mm / 10.0:.1f} см"
+                if self._scan is None:
+                    self.controller.report_obstacle()
+        # nearest thing ahead of the camera: wall centre or an obstacle in frame
+        self._gap_mm = None if dist_mm is None else (
+            min(dist_mm, prot.closest_mm) if prot is not None and prot.is_protruding and prot.closest_mm else dist_mm)
+        if self._scan is None:
+            self._jog_guard_tick(self._gap_mm)
+
+        if self._scan is not None:
+            # A scan owns the arm: no free distance hold / calibration sampling meanwhile.
+            if prot is not None and prot.is_protruding:
+                self._abort_scan(protrusion_text)
+            elif time.monotonic() - self._last_heartbeat > HEARTBEAT_TIMEOUT_S:
+                self._abort_scan("браузер не отвечает")
+            elif self._scan["kind"] == "autocal":
+                self._autocal_tick(frame, pose, dist_mm)
+            else:
+                self._scan_tick(pose, dist_mm)
+            self._frame_no += 1
+            if self._frame_no % PREVIEW_EVERY_N_FRAMES == 0:
+                self._encode_preview(frame, prot)
+            self._update_snapshot(pose, dist_mm, protrusion_text)
+            return
+
+        c = self.controller
+        if c.state == STATE_CALIBRATING:
+            c.add_calibration_sample(pose, dist_mm)
+        if self.wall_cal.step in ("x", "y"):
+            self.wall_cal.add_sample(pose)
+
+        if c.state in MOTION_STATES:
+            if time.monotonic() - self._last_heartbeat > HEARTBEAT_TIMEOUT_S:
+                self.arm.stop()
+                c.state = STATE_READY
+                self._msg("Браузер не отвечает -- удержание остановлено, рука стоит", "warn")
+            else:
+                decision = c.update(pose, dist_mm, prot.closest_mm if prot is not None else None)
+                if decision.action == "speed":
+                    self.arm.set_speed_along_axis(decision.axis, decision.speed_mm_s)
+                elif decision.action == "stop":
+                    self.arm.stop()
+                    self._msg(f"Стоп: {c.fault_reason}", "error")
+
+        self._frame_no += 1
+        if self._frame_no % PREVIEW_EVERY_N_FRAMES == 0:
+            self._encode_preview(frame, prot)
+        self._update_snapshot(pose, dist_mm, protrusion_text)
+
+    def _encode_preview(self, frame, prot):
+        h, w = frame.color_bgr.shape[:2]
+        ph = int(PREVIEW_W * h / w)
+        color = cv2.resize(frame.color_bgr, (PREVIEW_W, ph))
+        depth = cv2.resize(colorize_depth(frame.depth_mm), (PREVIEW_W, ph))
+        for img in (color, depth):
+            cv2.drawMarker(img, (PREVIEW_W // 2, ph // 2), (0, 255, 255), cv2.MARKER_CROSS, 22, 2)
+        if prot is not None and prot.is_protruding and prot.closest_yx:
+            py, px = prot.closest_yx
+            cv2.circle(depth, (int(px * PREVIEW_W / w), int(py * ph / h)), 12, (0, 0, 255), 2)
+        img = np.vstack([color, depth])
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        if ok:
+            with self._lock:
+                self._jpeg = buf.tobytes()
+
+    def _instruction(self) -> str:
+        if self._status == "disconnected":
+            return "Нажмите «Подключить»: подключение к роботу и камере."
+        if self._status in ("connecting", "warming"):
+            return "Подключение и прогрев камеры (~10 с)..."
+        if self._status == "error":
+            return "Ошибка подключения -- см. сообщения ниже."
+        if self.wall_cal.step in ("x", "y"):
+            return _WALL_CAL_INSTRUCTIONS.get((self.wall_cal.step, self.wall_cal.phase_prompt()), "")
+        return _INSTRUCTIONS.get(self.controller.state, "").replace("[r]", "«Начать» (дистанция)") \
+            .replace("[e]", "«Готово»").replace("[s]", "«Старт удержания»").replace("[q]", "«СТОП»")
+
+    def _update_snapshot(self, pose, dist_mm, protrusion_text):
+        c, wc = self.controller, self.wall_cal
+        cal = c.calibration
+        snap = dict(
+            status=self._status, error=self._error,
+            instruction=self._instruction().replace("\n", " "),
+            distance_mm=None if dist_mm is None else round(float(dist_mm), 1),
+            target_mm=c.target_mm,
+            pose=None if pose is None else [round(float(v), 2) for v in pose],
+            obstacle=protrusion_text,
+            state=c.state, fault_reason=c.fault_reason,
+            distance_cal=None if cal is None else dict(axis=AXIS_NAMES[cal.axis], sign=cal.sign,
+                                                       correlation=round(float(cal.correlation), 2)),
+            wall_step=wc.step if wc.step in ("x", "y") else None,
+            wall_x=None if wc.x is None else dict(axis=AXIS_NAMES[wc.x.axis], sign=wc.x.sign),
+            wall_y=None if wc.y is None else dict(axis=AXIS_NAMES[wc.y.axis], sign=wc.y.sign),
+            saved_calibration=self._saved_calibration_info(),
+            calib=self._calib_progress(),
+            calibrated=self._fully_calibrated(),
+            corners=[None if p is None else [round(float(v), 1) for v in p[:3]] for p in self._corners],
+            overlap=self._overlap,
+            plan=None if self._plan is None else dict(
+                cols=self._plan.cols, rows=self._plan.rows, frames=self._plan.frames,
+                span_x_mm=round(self._plan.span_x_mm), span_y_mm=round(self._plan.span_y_mm),
+                step_x_mm=round(self._plan.step_x_mm), step_y_mm=round(self._plan.step_y_mm),
+                estimate_s=round(self._plan.estimate_s())),
+            plan_error=self._plan_error,
+            scan=self._scan_info(),
+            result=self._result,
+            heartbeat_age_s=round(time.monotonic() - self._last_heartbeat, 1),
+            messages=list(self._messages)[-12:],
+        )
+        with self._lock:
+            self._snapshot = snap
+
+    # Live feedback for the calibration coach in the panel. Thresholds are
+    # what makes a calibration trustworthy in practice: a clear dominant axis
+    # with enough travel, and (for distance) a strong correlation between that
+    # axis and the measured distance.
+    CAL_MIN_TRAVEL_DIST_MM = 30.0
+    CAL_MIN_TRAVEL_WALL_MM = 20.0
+    CAL_MIN_CORR = 0.85
+
+    def _calib_progress(self):
+        c, wc = self.controller, self.wall_cal
+        if c.state == STATE_CALIBRATING:
+            samples = list(c.samples)
+            if not samples:
+                return dict(kind="distance", n=0, ok=False)
+            axes = np.array([s.axis_mm[:3] for s in samples], dtype=float)
+            dist = np.array([s.distance_mm for s in samples], dtype=float)
+            ranges = axes.max(axis=0) - axes.min(axis=0)
+            dom = int(np.argmax(ranges))
+            corr = None
+            if len(samples) >= 5 and axes[:, dom].std() > 1e-6 and dist.std() > 1e-6:
+                corr = float(np.corrcoef(axes[:, dom], dist)[0, 1])
+            travel = float(ranges[dom])
+            others = sorted(ranges)[:2]
+            single_axis = travel < 1.0 or max(others) < 0.3 * travel
+            ok = travel >= self.CAL_MIN_TRAVEL_DIST_MM and corr is not None and abs(corr) >= self.CAL_MIN_CORR
+            return dict(kind="distance", n=len(samples), axis=AXIS_NAMES[dom], travel_mm=round(travel, 1),
+                        need_travel_mm=self.CAL_MIN_TRAVEL_DIST_MM, dist_min=round(float(dist.min()), 1),
+                        dist_max=round(float(dist.max()), 1), corr=None if corr is None else round(corr, 2),
+                        need_corr=self.CAL_MIN_CORR, single_axis=bool(single_axis), ok=bool(ok))
+        if wc.step in ("x", "y"):
+            samples = list(wc.samples)
+            if not samples:
+                return dict(kind=wc.step, n=0, ok=False, phase=wc.phase)
+            axes = np.array([p[:3] for p in samples], dtype=float)
+            ranges = axes.max(axis=0) - axes.min(axis=0)
+            dom = int(np.argmax(ranges))
+            travel = float(ranges[dom])
+            others = sorted(ranges)[:2]
+            return dict(kind=wc.step, n=len(samples), axis=AXIS_NAMES[dom], travel_mm=round(travel, 1),
+                        need_travel_mm=self.CAL_MIN_TRAVEL_WALL_MM, phase=wc.phase,
+                        single_axis=bool(travel < 1.0 or max(others) < 0.3 * travel),
+                        ok=bool(travel >= self.CAL_MIN_TRAVEL_WALL_MM))
+        return None
+
+    def _fully_calibrated(self) -> bool:
+        return self.controller.calibration is not None and self.wall_cal.x is not None and self.wall_cal.y is not None
+
+    def _scan_info(self):
+        s = self._scan
+        if s is None:
+            return None
+        cp = s.get("cp")
+        phase = cp.state if (s["phase"] == "scan" and cp is not None) else s["phase"]
+        total = self._plan.frames if self._plan else 0
+        done = cp._shot_index if cp is not None else 0
+        if s["phase"] == "dry":
+            done, total = s.get("idx", 0), len(s.get("points", []))
+        if s["kind"] == "autocal":
+            done, total = s.get("axis_i", 0), 3
+        return dict(kind=s["kind"], phase=phase, phase_ru=SCAN_PHASE_RU.get(phase, phase), done=done, total=total,
+                    row=(cp._row + 1) if cp is not None else None, rows=self._plan.rows if self._plan else None,
+                    elapsed_s=round(time.monotonic() - s["t0"]))
+
+    # --- scan: corners / plan --------------------------------------------------
+
+    def _replan(self):
+        self._plan, self._plan_error = None, ""
+        if self._corners[0] is None or self._corners[1] is None or not self._fully_calibrated() or self.cam is None:
+            return
+        try:
+            intr = self.cam.intrinsics
+            mx = compute_overlap_step_mm(intr, self.controller.target_mm, self._overlap)
+            my = compute_overlap_step_y_mm(intr, self.controller.target_mm, self._overlap)
+            self._plan = plan_grid(self._corners[0], self._corners[1], self.wall_cal.x.axis, self.wall_cal.y.axis,
+                                   mx, my, move_speed_mm_s=X_SPEED_MM_S)
+        except PlanError as e:
+            self._plan_error = str(e)
+
+    def _cmd_corner(self, n: int = 1):
+        self._require_ready()
+        if not self._fully_calibrated():
+            raise RuntimeError("сначала откалибруйте дистанцию и оси X/Y (или загрузите сохранённую калибровку)")
+        if self._scan is not None:
+            raise RuntimeError("идёт скан")
+        n = 1 if int(n) == 1 else 2
+        pose = self.arm.read_tcp_pose().as_tuple()
+        self._corners[n - 1] = pose
+        self._replan()
+        self._msg(f"Угол {n} отмечен")
+
+    def _cmd_corners_clear(self):
+        self._corners = [None, None]
+        self._replan()
+
+    def _cmd_set_overlap(self, value: float = OVERLAP_FRACTION):
+        v = float(value)
+        if not 0.3 <= v <= 0.8:
+            raise RuntimeError("перекрытие должно быть от 0.3 до 0.8")
+        self._overlap = v
+        self._replan()
+
+    # --- scan: run -------------------------------------------------------------
+
+    def _cmd_dry_run(self):
+        self._start_scan("dry")
+
+    def _cmd_scan(self):
+        self._start_scan("scan")
+
+    def _start_scan(self, kind: str):
+        self._require_ready()
+        if self._scan is not None:
+            raise RuntimeError("скан уже идёт")
+        if self._plan is None:
+            raise RuntimeError("сначала отметьте оба угла области" + (f" ({self._plan_error})" if self._plan_error else ""))
+        if self.controller.state not in (STATE_READY, STATE_RUNNING):
+            raise RuntimeError("удержание в ошибке или калибровка не завершена")
+        self.heartbeat()
+        self.arm.stop()
+        self.controller.state = STATE_READY
+        self._result = None if kind == "scan" else self._result
+        self._scan = dict(kind=kind, phase="to_start", t0=time.monotonic(), sent=False)
+        self._msg("Сухой прогон: рука едет в угол 1" if kind == "dry" else "Скан: рука едет в угол 1")
+
+    def _abort_scan(self, reason: str):
+        try:
+            self.arm.stop()
+        except Exception:
+            pass
+        if self.controller.state in MOTION_STATES:
+            self.controller.state = STATE_READY
+        self._scan = None
+        self._msg(f"Скан остановлен: {reason}", "error")
+
+    def _move_step(self, s: dict, target, speed: float) -> bool:
+        """Non-blocking MoveL with completion polling; True once arrived."""
+        if not s["sent"]:
+            self.arm.wait_until_ready()
+            self.arm.move_to_pose(target, speed_mm_s=speed, acc_mm_s2=50.0)
+            cur = self.arm.read_tcp_pose().as_tuple()
+            d = float(np.linalg.norm(np.subtract(target[:3], cur[:3])))
+            s.update(sent=True, t_sent=time.monotonic(), deadline=time.monotonic() + d / speed + 15.0)
+            return False
+        if time.monotonic() > s["deadline"]:
+            raise RuntimeError("рука не доехала за отведённое время")
+        if time.monotonic() - s["t_sent"] > 0.5 and self.arm.is_motion_done():
+            s["sent"] = False
+            return True
+        return False
+
+    def _scan_tick(self, pose, dist_mm):
+        s = self._scan
+        try:
+            if s["phase"] == "to_start":
+                if self._move_step(s, self._plan.start_pose, MOVE_TO_START_SPEED_MM_S):
+                    if s["kind"] == "dry":
+                        s.update(phase="dry", points=self._plan.waypoints(), idx=0)
+                    else:
+                        s.update(phase="approach")
+                return
+            if s["phase"] == "dry":
+                if s["idx"] >= len(s["points"]):
+                    self._scan = None
+                    self._msg("Сухой прогон завершён: все точки достижимы")
+                    return
+                if self._move_step(s, s["points"][s["idx"]], DRY_RUN_SPEED_MM_S):
+                    s["idx"] += 1
+                return
+            if s["phase"] == "approach":
+                c = self.controller
+                if "stable" not in s:
+                    cal = c.calibration
+                    c.calibration = Calibration(axis=cal.axis, sign=cal.sign, origin_mm=pose[cal.axis],
+                                                correlation=cal.correlation)
+                    c.state = STATE_READY
+                    c.start()
+                    s.update(stable=0, deadline=time.monotonic() + APPROACH_TIMEOUT_S)
+                if time.monotonic() > s["deadline"]:
+                    raise RuntimeError(f"не удалось выйти на дистанцию за {APPROACH_TIMEOUT_S:.0f} с")
+                d = c.update(pose, dist_mm)
+                if d.action == "speed":
+                    self.arm.set_speed_along_axis(d.axis, d.speed_mm_s)
+                elif d.action == "stop" or c.state == STATE_FAULT:
+                    raise RuntimeError(f"удержание дистанции: {c.fault_reason}")
+                ok = c.state == STATE_RUNNING and dist_mm is not None and abs(dist_mm - c.target_mm) <= c.tolerance_mm
+                s["stable"] = s["stable"] + 1 if ok else 0
+                if s["stable"] >= APPROACH_STABLE_FRAMES:
+                    self.arm.stop()
+                    self.arm.wait_until_ready()
+                    self._begin_capture(pose)
+                return
+            if s["phase"] == "scan":
+                cp = s["cp"]
+                if cp.state == PHASE_STITCHING:
+                    self._update_snapshot(pose, dist_mm, "")  # show "stitching" before the blocking stitch
+                cp.update(pose, dist_mm, self.controller, self.arm)
+                if cp.state == PHASE_FAILED:
+                    raise RuntimeError(cp.fail_reason)
+                if cp.state == PHASE_DONE:
+                    self._finish_scan(cp)
+                return
+        except ElfinError:
+            raise
+        except Exception as e:
+            self._abort_scan(str(e))
+
+    def _begin_capture(self, pose):
+        s = self._scan
+        run_dir = os.path.join(RUNS_DIR, time.strftime("%Y%m%d_%H%M%S"))
+        os.makedirs(run_dir, exist_ok=True)
+        c, wx, wy = self.controller.calibration, self.wall_cal.x, self.wall_cal.y
+        calib = dict(saved_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+                     distance=dict(axis=c.axis, sign=c.sign, correlation=c.correlation, target_mm=self.controller.target_mm),
+                     wall_x=dict(axis=wx.axis, sign=wx.sign), wall_y=dict(axis=wy.axis, sign=wy.sign))
+        with open(os.path.join(run_dir, "scan_plan.json"), "w", encoding="utf-8") as f:
+            json.dump(dict(plan=self._plan.to_dict(), target_mm=self.controller.target_mm, dry_run=False,
+                           source="web", overlap=self._overlap, calibration=calib), f, indent=2, ensure_ascii=False)
+        ci = self.cam.intrinsics
+        intr = dict(width=ci.width, height=ci.height, fx=ci.fx, fy=ci.fy, cx=ci.cx, cy=ci.cy)
+        cam, pool = self.cam, self._pool
+
+        def capture_fn():
+            depth, color, ir = grab_frames(cam, CAPTURE_FRAMES, CAPTURE_FLUSH_S)
+            fut = pool.submit(_process_job, depth, color, ir, intr, 4.0)
+            return LazyCloud(fut), dict(depth_avg=depth, color_bgr=color, ir_avg=ir, intrinsics=ci, depth_trunc_m=4.0)
+
+        p = self._plan
+        cp = WallScanCheckpoint1(x_axis=p.x_axis, x_sign=p.x_sign, step_mm=p.step_x_mm, y_axis=p.y_axis,
+                                 y_sign=p.y_sign, y_step_mm=p.step_y_mm, dist_axis=c.axis, dist_sign=c.sign,
+                                 x_steps=p.cols, y_steps=p.rows, debug_dir=run_dir)
+        cp.start(capture_fn, pose)
+        s.update(phase="scan", cp=cp, run_dir=run_dir, t_capture=time.monotonic())
+        self._msg(f"Скан {p.cols}x{p.rows}: съёмка началась")
+
+    def _finish_scan(self, cp):
+        s = self._scan
+        s["phase"] = "saving"
+        self.arm.stop()
+        self.controller.state = STATE_READY  # the approach left distance hold RUNNING -- don't keep driving the arm
+        self._update_snapshot(None, None, "")
+        run_dir = s["run_dir"]
+        name = os.path.basename(run_dir)
+        result = dict(run=name, seconds=round(time.monotonic() - s["t0"]), points=len(cp.result.points),
+                      frames=self._plan.frames, grid=f"{self._plan.cols}x{self._plan.rows}",
+                      area_mm=[round(self._plan.span_x_mm), round(self._plan.span_y_mm)])
+        try:
+            import open3d as o3d
+            o3d.io.write_point_cloud(os.path.join(run_dir, "stitched.ply"), cp.result)
+            from wall_heightmap import compute_wall_heightmap
+            hm = compute_wall_heightmap(cp.result)
+            st = hm["stats"]
+            result.update(std_mm=round(st["std_mm"], 2), p05_mm=round(st["p05_mm"], 2), p95_mm=round(st["p95_mm"], 2))
+            _save_heightmap_png(hm, os.path.join(run_dir, "heightmap.png"))
+            result["heightmap"] = f"/rawshan/runs/{name}/heightmap.png"
+            from wall_heightmap import CELL_SIZE_MM
+            from fill_plan import save_heightmap_npz
+            save_heightmap_npz(hm, os.path.join(run_dir, "heightmap.npz"), CELL_SIZE_MM)  # for the fill plan
+        except Exception as e:
+            log.exception("saving scan result failed")
+            result["error"] = str(e)
+        with open(os.path.join(run_dir, "result.json"), "w", encoding="utf-8") as f:
+            json.dump(result, f, indent=2, ensure_ascii=False)
+        self._result = result
+        self._scan = None
+        self._msg(f"Скан готов за {result['seconds']} с: {result['points']} точек")
+
+    # --- jog from the Rawshan page (hold-to-move) --------------------------------
+
+    BASE_JOG = {"x+": (0, 1), "x-": (0, -1), "y+": (1, 1), "y-": (1, -1), "z+": (2, 1), "z-": (2, -1)}
+
+    def _jog_axis(self, direction: str):
+        if direction in self.BASE_JOG:
+            return self.BASE_JOG[direction]
+        c, wx, wy = self.controller.calibration, self.wall_cal.x, self.wall_cal.y
+        wall = {}
+        if c is not None:  # sign: +1 = increasing the axis increases distance
+            wall.update(toward=(c.axis, -c.sign), away=(c.axis, c.sign))
+        if wx is not None:
+            wall.update(right=(wx.axis, wx.sign), left=(wx.axis, -wx.sign))
+        if wy is not None:
+            wall.update(up=(wy.axis, wy.sign), down=(wy.axis, -wy.sign))
+        if direction not in wall:
+            raise RuntimeError("для этого направления нужна калибровка")
+        return wall[direction]
+
+    def _jog_towards_wall(self, axis: int, sign: int):
+        """True = this move brings the camera closer to the wall, False = away /
+        along the wall, None = unknown (no distance calibration yet)."""
+        c = self.controller.calibration
+        if c is None:
+            return None
+        if axis != c.axis:
+            return False
+        return sign * c.sign < 0  # c.sign: +1 = increasing the axis increases the distance
+
+    def _cmd_jog(self, dir: str = "", speed: float = 20.0):
+        """One 'still pressed' tick of a hold-to-move jog button. The panel
+        repeats it every ~100ms while the button is held; the SpeedL watchdog
+        (JOG_WATCHDOG_S) stops the arm by itself on release / lost link.
+
+        Wall guard: towards the wall the speed is capped by the measured gap
+        (nearest of wall centre / obstacle in frame) and the move is refused
+        under JOG_STOP_MM; _jog_guard_tick() re-checks on every camera frame."""
+        self._require_ready()
+        if self._scan is not None:
+            raise RuntimeError("идёт скан или автокалибровка")
+        if self.controller.state in MOTION_STATES:
+            raise RuntimeError("сначала остановите удержание дистанции")
+        axis, sign = self._jog_axis(str(dir))
+        v = min(JOG_MAX_SPEED, max(JOG_MIN_SPEED, float(speed)))
+        towards = self._jog_towards_wall(axis, sign)
+        gap = self._gap_mm
+        if towards:
+            if gap is None:
+                self._jog_refused("камера не видит стену -- к стене джогом нельзя (слишком близко или стены нет)")
+                return
+            if gap <= JOG_STOP_MM:
+                self._jog_refused(f"до стены {gap / 10:.1f} см -- ближе {JOG_STOP_MM / 10:.0f} см джогом нельзя")
+                return
+            v = min(v, max(JOG_NEAR_SPEED, (gap - JOG_STOP_MM) * JOG_SLOW_PER_MM))
+        elif towards is None:
+            if self._jog_blocked == (axis, sign) and (gap is None or gap <= JOG_STOP_MM + 10.0):
+                self._jog_refused(f"это направление ведёт к стене -- ближе {JOG_STOP_MM / 10:.0f} см нельзя, отъедьте")
+                return
+            if gap is None or gap < JOG_SLOW_FROM_MM:
+                v = min(v, JOG_NEAR_SPEED)  # direction unknown before calibration: crawl near the wall
+        self.heartbeat()
+        prev = self._jog
+        if prev is not None and prev["axis"] == axis and prev["sign"] == sign and prev["gap0"] is not None:
+            gap = prev["gap0"]  # same held button: compare against the gap when it was first pressed
+        self._jog = dict(axis=axis, sign=sign, towards=towards, gap0=gap, until=time.monotonic() + JOG_WATCHDOG_S + 0.1)
+        self.arm.set_speed_along_axis(axis, sign * v, runtime_s=JOG_WATCHDOG_S)
+
+    def _jog_refused(self, text: str):
+        self.arm.stop()
+        self._jog = None
+        if time.monotonic() - self._jog_warned > 2.0:  # the panel repeats jog every 100ms -- don't flood messages
+            self._jog_warned = time.monotonic()
+            self._msg(text, "warn")
+
+    def _jog_guard_tick(self, gap):
+        """Every camera frame while a jog is live: stop if it closes on the wall too far."""
+        j = self._jog
+        if j is None:
+            return
+        if time.monotonic() > j["until"]:
+            self._jog = None
+            return
+        if j["towards"] is False:
+            return
+        closing = j["towards"] or (gap is not None and j["gap0"] is not None and gap < j["gap0"] - 1.0)
+        if closing and (gap is None or gap <= JOG_STOP_MM):
+            if j["towards"] is None:
+                self._jog_blocked = (j["axis"], j["sign"])  # remember: this base direction closes on the wall
+            self._jog_refused(f"Стоп: до стены {'?' if gap is None else f'{gap / 10:.1f}'} см -- ближе "
+                              f"{JOG_STOP_MM / 10:.0f} см джогом нельзя")
+
+    def _cmd_jog_stop(self):
+        self._jog = None
+        if self.arm is not None and self._scan is None and self.controller.state not in MOTION_STATES:
+            self.arm.stop()
+
+    # --- automatic calibration -------------------------------------------------
+
+    def _cmd_auto_calibrate(self):
+        """Arm moves +15mm along base X, Y, Z in turn (and back), the axis
+        whose move changes the measured distance is "towards the wall"; Z is
+        "up"; "right" comes from which way the colour image shifts. Same
+        guards as a scan (obstacle / heartbeat / STOP abort it)."""
+        self._require_ready()
+        if self._scan is not None:
+            raise RuntimeError("уже идёт скан или калибровка")
+        if self.controller.state in MOTION_STATES:
+            raise RuntimeError("сначала остановите удержание дистанции")
+        if self.controller.state == STATE_CALIBRATING or self.wall_cal.step in ("x", "y"):
+            self._cmd_cal_cancel()
+        pose = self.arm.read_tcp_pose().as_tuple()
+        self.heartbeat()
+        self.arm.stop()
+        self._scan = dict(kind="autocal", phase="ac_measure", t0=time.monotonic(), sent=False,
+                          start=pose, axis_i=0, buf=[], skip=AUTOCAL_SKIP_FRAMES, results=[])
+        self._msg("Автокалибровка: рука сделает три сдвига по 15 мм и вернётся")
+
+    @staticmethod
+    def _gray_small(frame):
+        g = cv2.cvtColor(frame.color_bgr, cv2.COLOR_BGR2GRAY)
+        g = cv2.resize(g, (g.shape[1] // 4, g.shape[0] // 4), interpolation=cv2.INTER_AREA).astype(np.float32)
+        return cv2.GaussianBlur(g, (0, 0), 1.5)
+
+    def _autocal_tick(self, frame, pose, dist_mm):
+        s = self._scan
+        try:
+            if s["phase"] == "ac_measure" or s["phase"] == "ac_measure1":
+                if s["skip"] > 0:
+                    s["skip"] -= 1
+                    return
+                if dist_mm is None:
+                    raise RuntimeError("камера не видит стену -- поставьте камеру ~26 см перпендикулярно стене")
+                s["buf"].append(dist_mm)
+                if len(s["buf"]) < AUTOCAL_SAMPLES:
+                    return
+                d = float(np.median(s["buf"]))
+                s["buf"] = []
+                if s["phase"] == "ac_measure":
+                    if not 170.0 <= d <= 340.0:
+                        raise RuntimeError(f"дистанция {d / 10:.1f} см вне 17–34 см -- подведите камеру ближе к 26 см")
+                    s.update(d0=d, g0=self._gray_small(frame), phase="ac_move")
+                else:
+                    shift, resp = cv2.phaseCorrelate(s["g0"], self._gray_small(frame),
+                                                     cv2.createHanningWindow(s["g0"].shape[::-1], cv2.CV_32F))
+                    s["results"].append(dict(axis=s["axis_i"], dd=d - s["d0"], shift=shift, resp=resp))
+                    s["phase"] = "ac_back"
+                return
+            if s["phase"] == "ac_move":
+                target = list(s["start"])
+                target[s["axis_i"]] += AUTOCAL_STEP_MM
+                if self._move_step(s, target, AUTOCAL_SPEED_MM_S):
+                    s.update(phase="ac_measure1", skip=AUTOCAL_SKIP_FRAMES)
+                return
+            if s["phase"] == "ac_back":
+                if self._move_step(s, s["start"], AUTOCAL_SPEED_MM_S):
+                    s["axis_i"] += 1
+                    if s["axis_i"] >= 3:
+                        self._autocal_finish(s)
+                    else:
+                        s.update(phase="ac_measure", skip=AUTOCAL_SKIP_FRAMES)
+                return
+        except ElfinError:
+            raise
+        except Exception as e:
+            self._abort_scan(f"автокалибровка: {e}")
+
+    def _autocal_finish(self, s):
+        self._scan = None
+        res = sorted(s["results"], key=lambda r: r["axis"])
+        dd = np.array([r["dd"] for r in res])
+        a = int(np.argmax(np.abs(dd)))
+        others = np.delete(np.abs(dd), a)
+        detail = ", ".join(f"{AXIS_NAMES[r['axis']]}: {r['dd']:+.1f} мм" for r in res)
+        if abs(dd[a]) < 0.6 * AUTOCAL_STEP_MM or others.max() > 0.35 * AUTOCAL_STEP_MM:
+            self._msg(f"Автокалибровка не удалась: ось к стене неясна ({detail}). Поверните камеру "
+                      "перпендикулярно стене или откалибруйте вручную.", "error")
+            return
+        if a == 2:
+            self._msg("Автокалибровка: к стене ведёт ось Z -- камера смотрит вниз/вверх? Используйте ручную калибровку.",
+                      "error")
+            return
+        start = s["start"]
+        sign = 1 if dd[a] > 0 else -1
+        right_axis = [i for i in (0, 1) if i != a][0]
+        r = res[right_axis]
+        # camera moved +axis: if the picture moved LEFT (dx < 0), +axis is "right"
+        right_sign, right_known = 1, False
+        if r["resp"] >= 0.08 and abs(r["shift"][0]) >= 3.0:
+            right_sign, right_known = (1 if r["shift"][0] < 0 else -1), True
+        self.controller.calibration = Calibration(axis=a, sign=sign, origin_mm=start[a],
+                                                  correlation=float(np.clip(dd[a] / AUTOCAL_STEP_MM, -1, 1)))
+        self.controller.state = STATE_READY
+        self.controller.fault_reason = ""
+        self.wall_cal.x = AxisCalibration(axis=right_axis, sign=right_sign, origin_mm=start[right_axis])
+        self.wall_cal.y = AxisCalibration(axis=2, sign=1, origin_mm=start[2])
+        self.wall_cal.step = "done"
+        try:
+            save_calibration(CALIBRATION_FILE, self.controller, self.wall_cal, self.arm.read_tcp_pose().as_tuple())
+        except Exception as e:
+            self._msg(f"Калибровка не сохранена: {e}", "warn")
+        self._replan()
+        self._msg(f"Автокалибровка готова: к стене {AXIS_NAMES[a]}{'+' if sign > 0 else '−'} (от стены), вверх Z+, "
+                  f"вправо {AXIS_NAMES[right_axis]}{'+' if right_sign > 0 else '−'}"
+                  + ("" if right_known else " (направление «вправо» не определено по картинке -- проверьте джогом)")
+                  + f". Замер: {detail}. Сохранено.")
+
+    def _cmd_cal_cancel(self):
+        c = self.controller
+        if c.state == STATE_CALIBRATING:
+            c.state = STATE_READY if c.calibration is not None else STATE_IDLE
+        if self.wall_cal.step in ("x", "y"):
+            self.wall_cal.step = "idle"
+        self._msg("Калибровка отменена")
+
+    def _saved_calibration_info(self):
+        try:
+            with open(CALIBRATION_FILE) as f:
+                d = json.load(f)
+            return dict(saved_at=d.get("saved_at"), distance_axis=AXIS_NAMES[d["distance"]["axis"]],
+                        x_axis=AXIS_NAMES[d["wall_x"]["axis"]], y_axis=AXIS_NAMES[d["wall_y"]["axis"]])
+        except Exception:
+            return None
+
+    def _fault(self, text: str):
+        self._msg(text, "error")
+        try:
+            if self.arm is not None:
+                self.arm.stop()
+        except Exception:
+            pass
+        if self._scan is not None:
+            self._scan = None
+            self._msg("Скан прерван", "error")
+        if self.controller.state in MOTION_STATES:
+            self.controller.state = STATE_FAULT
+            self.controller.fault_reason = text
+
+    def _require_ready(self):
+        if self._status != "ready":
+            raise RuntimeError("сначала подключитесь к роботу и камере")
+
+    # --- commands --------------------------------------------------------------
+
+    def _cmd_connect(self):
+        if self._status in ("ready", "connecting", "warming"):
+            return
+        self._status, self._error = "connecting", ""
+        self._update_snapshot(None, None, "")
+        try:
+            # Camera FIRST: if it isn't usable there's no point bringing the arm up (and down again).
+            self._msg("Подключение камеры...")
+            try:
+                self.cam = FerretCamera(depth_precision=OBDepthPrecisionLevel.ZERO_POINT_ZERO_FIVE_MM)
+            except RuntimeError as e:
+                if "No matching stream profile" in str(e):
+                    raise RuntimeError("камера подключена через USB 2.0 -- переткните её в синий порт USB 3.0 "
+                                       "(без хабов и удлинителей)") from e
+                if "No Ferret" in str(e):
+                    raise RuntimeError("камера не найдена -- проверьте USB-кабель") from e
+                raise
+            self._msg(f"Камера: {self.cam.device_name()}")
+            self._msg(f"Подключение к Elfin {self.host}:{self.port}...")
+            try:
+                self.arm = ElfinArm(self.host, self.port)
+            except ElfinError as e:
+                if "39503" not in str(e):
+                    raise
+                # The controller dropped the session right after connect -- seen right after a previous
+                # session was closed; give it a moment and try once more.
+                self._msg("Контроллер оборвал подключение, повтор через 3 с...", "warn")
+                time.sleep(3.0)
+                self.arm = ElfinArm(self.host, self.port)
+            self._msg("Робот подключён (рука стоит)")
+            self._status = "warming"
+            self._update_snapshot(None, None, "")
+            if self._pool is None:  # capture-processing workers: spawn now, not on the first scan frame
+                import concurrent.futures
+                self._pool = concurrent.futures.ProcessPoolExecutor(max_workers=PROCESS_WORKERS)
+                for _ in range(PROCESS_WORKERS):
+                    self._pool.submit(_warm_up_worker)
+            t_end = time.time() + WARMUP_SECONDS
+            while time.time() < t_end:
+                self.cam.read(timeout_ms=500)
+            self._status = "ready"
+            self._msg("Готово к работе")
+        except Exception as e:
+            self._error = str(e)
+            self._status = "error"
+            self._msg(f"Не удалось подключиться: {e}", "error")
+            self._disconnect(keep_status=True)
+
+    def _cmd_disconnect(self):
+        self._disconnect()
+        self._msg("Отключено")
+
+    def _disconnect(self, keep_status: bool = False):
+        self._scan = None
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
+        try:
+            if self.arm is not None:
+                self.arm.stop()
+                self.arm.close()
+        except Exception:
+            pass
+        try:
+            if self.cam is not None:
+                self.cam.stop()
+        except Exception:
+            pass
+        self.arm, self.cam = None, None
+        if self.controller.state in MOTION_STATES:
+            self.controller.state = STATE_READY
+        if not keep_status:
+            self._status = "disconnected"
+        with self._lock:
+            self._jpeg = None
+
+    def _cmd_stop(self):
+        if self.arm is not None:
+            self.arm.stop()
+        if self._scan is not None:
+            self._scan = None
+            self._msg("Скан остановлен кнопкой СТОП", "warn")
+        c = self.controller
+        if c.state in MOTION_STATES or c.state == STATE_CALIBRATING:
+            c.state = STATE_READY if c.calibration is not None else STATE_IDLE
+        self._msg("СТОП: рука остановлена")
+
+    def _cmd_cal_distance_start(self):
+        self._require_ready()
+        if self.controller.state in MOTION_STATES:
+            raise RuntimeError("сначала остановите удержание дистанции")
+        self.controller.begin_calibration()
+        self._msg("Калибровка дистанции: двигайте руку с пульта к стене и обратно, затем «Готово»")
+
+    def _cmd_cal_x_start(self):
+        self._require_ready()
+        if self.controller.state in MOTION_STATES:
+            raise RuntimeError("сначала остановите удержание дистанции")
+        self.wall_cal.begin_x()
+        self._msg("Калибровка оси X: двигайте руку с пульта влево-вправо, затем «Готово»")
+
+    def _cmd_cal_y_start(self):
+        self._require_ready()
+        if self.controller.state in MOTION_STATES:
+            raise RuntimeError("сначала остановите удержание дистанции")
+        self.wall_cal.begin_y()
+        self._msg("Калибровка оси Y: двигайте руку с пульта вверх-вниз, затем «Готово»")
+
+    def _cmd_cal_confirm(self):
+        self._require_ready()
+        pose = self.arm.read_tcp_pose().as_tuple()
+        c = self.controller
+        if c.state == STATE_CALIBRATING:
+            if c.confirm_calibration(pose):
+                cal = c.calibration
+                level = "info" if abs(cal.correlation) >= 0.85 else "warn"
+                self._msg(f"Дистанция: ось {AXIS_NAMES[cal.axis]}, знак {cal.sign:+d}, корреляция "
+                          f"{cal.correlation:+.2f}" + ("" if level == "info" else " -- низковата, лучше повторить"), level)
+            else:
+                self._msg("Калибровка дистанции не удалась: движение не связалось с дистанцией. Повторите.", "warn")
+        elif self.wall_cal.step == "x":
+            self.wall_cal.confirm_x()
+            self._msg(f"Ось X: {AXIS_NAMES[self.wall_cal.x.axis]}, знак {self.wall_cal.x.sign:+d}")
+        elif self.wall_cal.step == "y":
+            self.wall_cal.confirm_y()
+            self._msg(f"Ось Y: {AXIS_NAMES[self.wall_cal.y.axis]}, знак {self.wall_cal.y.sign:+d}")
+        else:
+            self._msg("Нечего подтверждать: калибровка не запущена", "warn")
+        self._replan()
+
+    def _cmd_save_calibration(self):
+        self._require_ready()
+        pose = self.arm.read_tcp_pose().as_tuple()
+        save_calibration(CALIBRATION_FILE, self.controller, self.wall_cal, pose)
+        self._msg("Калибровка сохранена")
+
+    def _cmd_load_calibration(self):
+        """Restores the AXES from the saved file without moving the arm
+        (unlike 'l' in the desktop script): the distance origin -- centre of
+        the +/-safety range -- becomes the CURRENT position."""
+        self._require_ready()
+        if self.controller.state in MOTION_STATES:
+            raise RuntimeError("сначала остановите удержание дистанции")
+        with open(CALIBRATION_FILE) as f:
+            d = json.load(f)
+        pose = self.arm.read_tcp_pose().as_tuple()
+        dd = d["distance"]
+        self.controller.calibration = Calibration(axis=dd["axis"], sign=dd["sign"], origin_mm=pose[dd["axis"]],
+                                                  correlation=dd.get("correlation", 0.0))
+        self.controller.target_mm = dd.get("target_mm", self.controller.target_mm)
+        self.controller.state = STATE_READY
+        self.controller.fault_reason = ""
+        wx, wy = d["wall_x"], d["wall_y"]
+        self.wall_cal.x = AxisCalibration(axis=wx["axis"], sign=wx["sign"], origin_mm=pose[wx["axis"]])
+        self.wall_cal.y = AxisCalibration(axis=wy["axis"], sign=wy["sign"], origin_mm=pose[wy["axis"]])
+        self.wall_cal.step = "done"
+        self._msg(f"Калибровка загружена (от {d.get('saved_at', '?')}), рука не двигалась. "
+                  "Если робот, камера или стена сдвигались -- откалибруйте заново.")
+        self._replan()
+
+    def _cmd_hold_start(self):
+        self._require_ready()
+        if self._scan is not None:
+            raise RuntimeError("идёт скан")
+        if self.controller.state != STATE_READY:
+            raise RuntimeError("сначала откалибруйте дистанцию (или загрузите калибровку)")
+        self.heartbeat()
+        self.controller.start()
+        self._msg("Удержание дистанции включено -- рука двигается сама")
+
+    def _cmd_reset_fault(self):
+        c = self.controller
+        if c.state == STATE_FAULT:
+            c.state = STATE_IDLE
+            c.calibration = None
+            self._replan()
+            self._msg("Ошибка сброшена -- нужна новая калибровка дистанции")
+
+
+def _save_heightmap_png(hm: dict, path: str):
+    """Heightmap as a PNG for the panel (no window -- Agg backend)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    h = hm["heightmap_mm"]
+    s = hm["stats"]
+    lim = float(np.nanpercentile(np.abs(h[np.isfinite(h)]), 98)) if np.isfinite(h).any() else 1.0
+    lim = max(lim, 0.5)
+    u0, u1, v0, v1 = hm["extent_mm"]
+    w_in = 8.0
+    h_in = max(3.0, min(10.0, w_in * (v1 - v0) / max(u1 - u0, 1.0) + 1.0))
+    fig, ax = plt.subplots(figsize=(w_in, h_in))
+    im = ax.imshow(h, extent=hm["extent_mm"], origin="lower", cmap="RdBu_r", vmin=-lim, vmax=lim,
+                   interpolation="nearest")
+    ax.set_title(f"std {s['std_mm']:.2f} mm   90%: {s['p05_mm']:+.1f} .. {s['p95_mm']:+.1f} mm")
+    ax.set_xlabel("вдоль стены, мм")
+    ax.set_ylabel("вверх, мм")
+    fig.colorbar(im, ax=ax, label="отклонение от плоскости, мм (+ к камере)")
+    fig.tight_layout()
+    fig.savefig(path, dpi=100)
+    plt.close(fig)

@@ -1,0 +1,438 @@
+"""Thin, safety-conscious wrapper around vendor/elfin-sdk/CPS.py's CPSClient
+for the Elfin robot arm. First piece of modules/elfin/ (see project
+CLAUDE.md roadmap step 2) -- deliberately small: connect/bring-up, read TCP
+pose, a bounded relative step along one TCP axis, and a stop. Scripts needing
+raw HRIF_* calls not wrapped here should still go through CPSClient directly
+(see vendor/elfin-sdk/CPS_API_REFERENCE.md) rather than extending this file
+speculatively -- grow it when a second caller actually needs the same thing.
+
+Deliberately does NOT use CPSClient's own waitMoveDone()/waitBlendingDone():
+those call os._exit(0) on an error/e-stop condition during the wait (see
+CPS_API_REFERENCE.md section 1's "Internal wait helpers" warning) -- killing
+the whole process, including whatever is driving the Ferret scanner in the
+same session, is not an acceptable failure mode here. This module raises
+ElfinError instead so a caller can catch it and decide what to do.
+"""
+import sys
+import time
+from dataclasses import dataclass
+from typing import Optional
+
+import os  # noqa: E402
+
+# vendor/elfin-sdk relative to this file (modules/elfin/ -> repo root), so the
+# repo works wherever it is checked out, not only at d:\rawshan
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                                "vendor", "elfin-sdk"))
+from CPS import CPSClient  # noqa: E402
+
+BOX_ID = 0
+ROBOT_ID = 0
+
+AXIS_X, AXIS_Y, AXIS_Z, AXIS_RX, AXIS_RY, AXIS_RZ = range(6)
+AXIS_NAMES = ("X", "Y", "Z", "Rx", "Ry", "Rz")
+
+DIR_NEGATIVE, DIR_POSITIVE = 0, 1
+TOOL_MOTION_UCS, TOOL_MOTION_TCP = 0, 1
+
+
+class ElfinError(RuntimeError):
+    """Raised on any HRIF_* nonzero return code, or on an unsafe robot state
+    noticed while polling -- never os._exit(). Callers get a normal Python
+    exception to catch/log/retry."""
+
+
+@dataclass
+class TcpPose:
+    x: float
+    y: float
+    z: float
+    rx: float
+    ry: float
+    rz: float
+
+    def as_tuple(self):
+        return (self.x, self.y, self.z, self.rx, self.ry, self.rz)
+
+    def __getitem__(self, axis: int) -> float:
+        return self.as_tuple()[axis]
+
+
+class ElfinArm:
+    """One Elfin control box/robot, opened and brought up to Enabled/StandBy
+    on construction, torn down with close()/the context manager. See
+    vendor/elfin-sdk/CPS_API_REFERENCE.md section 1 for the bring-up sequence
+    this follows (Connect -> Connect2Box -> Electrify -> Connect2Controller
+    -> GrpEnable).
+    """
+
+    def __init__(self, host: str, port: int = 10003, box_id: int = BOX_ID, rbt_id: int = ROBOT_ID,
+                 connect_timeout_s: float = 15.0):
+        self.host = host
+        self.port = port
+        self.box_id = box_id
+        self.rbt_id = rbt_id
+        self.cps = CPSClient()
+        self._connected = False
+        try:
+            self._bring_up(connect_timeout_s)
+        except Exception:
+            # A failed bring-up must not leave the CPS socket (and its
+            # heartbeat thread) open -- the caller never gets this object, so
+            # nobody else could close it, and a leaked connection was seen to
+            # block every following connect attempt from the same process.
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
+
+    def _check(self, nret: int, what: str):
+        if nret != 0:
+            result = []
+            self.cps.HRIF_GetErrorCodeStr(self.box_id, nret, result)
+            desc = result[0] if result else "?"
+            raise ElfinError(f"{what} failed: code={nret} ({desc})")
+
+    def _reset_sdk_client(self):
+        """Work-around for a vendor SDK bug that breaks a SECOND connect in
+        the same process (seen in the web server: a failed first attempt,
+        then every reconnect died with code 39503 / "'NoneType' object has
+        no attribute 'send'"). CPSClient keeps one RbtClient per box in a
+        CLASS-level list, and after HRIF_DisConnect that client still holds:
+          - fast_cmd_list from the previous session -> on reconnect,
+            Connect2CPS's own 'ReadFastCmdPort' is routed to the (closed,
+            None) fast socket, fails, and Connect2CPS returns 0 anyway without
+            opening a new fast socket -> every "fast" command (ReadCurFSM, ...)
+            then fails;
+          - hb_thread = the finished heartbeat thread -> no new heartbeat is
+            started, and stop_heartbeat stays True.
+        Reset those before connecting so every connect starts like the first
+        one in a fresh process. CPS.py itself is left untouched."""
+        try:
+            rc = self.cps.g_clients[self.box_id]
+        except (AttributeError, IndexError):
+            return
+        old = getattr(rc, "hb_thread", None)
+        if old is not None and old.is_alive():
+            rc.stop_heartbeat = True      # it exits on its next loop check (sleeps 1s between beats)
+            old.join(timeout=2.5)
+        rc.hb_thread = None
+        rc.stop_heartbeat = False
+        rc.fast_cmd_list = []
+        rc.fast_port = None
+        for name in ("tcp", "tcp_fast"):
+            sock = getattr(rc, name, None)
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            setattr(rc, name, None)
+
+    def _read_fsm(self) -> int:
+        result = []
+        self._check(self.cps.HRIF_ReadCurFSM(self.box_id, self.rbt_id, result), "ReadCurFSM")
+        return int(result[0])
+
+    def _bring_up(self, connect_timeout_s: float):
+        """Runs only the bring-up steps the robot actually still needs,
+        rather than blindly replaying the full Connect2Box->Electrify->
+        Connect2Controller->GrpEnable chain every time. A controller that's
+        already powered/connected (e.g. left running from a previous
+        session, or brought up from its own pendant) rejects steps it
+        considers already done -- e.g. Connect2Box returns error 20018
+        ("prohibited in current state") when the robot is already at
+        FSM 33 (StandBy, fully enabled) -- confirmed on real hardware. See
+        CPS_API_REFERENCE.md section 1's RbtFSM table for the full state
+        list this switches on.
+        """
+        self._reset_sdk_client()
+        self._check(self.cps.HRIF_Connect(self.box_id, self.host, self.port), "Connect")
+        self._connected = True
+
+        if not self.cps.HRIF_IsConnected(self.box_id):
+            raise ElfinError("Connect reported success but IsConnected is False")
+
+        fsm = self._read_fsm()
+        log_state = self.read_state()
+        if log_state.error or log_state.emergency_stop:
+            raise ElfinError(f"Robot is in an error/e-stop state (FSM={fsm}) -- clear it "
+                              f"from the pendant before connecting from this module")
+
+        if fsm in (0, 1, 2, 3):  # PreInitialize/Initialize/ElectricBoxDisconnect(ing)
+            self._check(self.cps.HRIF_Connect2Box(self.box_id), "Connect2Box")
+            fsm = self._read_fsm()
+        if fsm in (6, 7):  # Blackouting48V/Blackout48V -- box connected but not powered
+            self._check(self.cps.HRIF_Electrify(self.box_id), "Electrify")
+            fsm = self._read_fsm()
+        if fsm in (13, 14, 15, 16, 17):  # Controller(Disconnecting/Disconnect/Connecting/VersionError/EtherCATError)
+            self._check(self.cps.HRIF_Connect2Controller(self.box_id), "Connect2Controller")
+            fsm = self._read_fsm()
+        if fsm == 24:  # Disable -- connected/powered but not yet enabled
+            self._check(self.cps.HRIF_GrpEnable(self.box_id, self.rbt_id), "GrpEnable")
+
+        # Confirm we actually reached a sane enabled state rather than
+        # trusting whatever step ran last's nRet==0 alone -- see
+        # read_state()'s fields. Also covers the case where fsm was already
+        # 33 (StandBy) above and none of the steps ran at all.
+        deadline = time.monotonic() + connect_timeout_s
+        while time.monotonic() < deadline:
+            state = self.read_state()
+            if state.enabled and not state.error and not state.emergency_stop:
+                return
+            time.sleep(0.2)
+        raise ElfinError(f"Robot did not reach an enabled, error-free state within {connect_timeout_s:.0f}s "
+                          f"(FSM={self._read_fsm()}) -- last state: {self.read_state()}")
+
+    def close(self):
+        if self._connected:
+            try:
+                self.cps.HRIF_DisConnect(self.box_id)
+            finally:
+                self._connected = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    # --- Reads ---------------------------------------------------------
+
+    def read_tcp_pose(self) -> TcpPose:
+        result = []
+        self._check(self.cps.HRIF_ReadActTcpPos(self.box_id, self.rbt_id, result), "ReadActTcpPos")
+        return TcpPose(*(float(v) for v in result[0:6]))
+
+    def read_joint_pose(self) -> tuple:
+        """Current joint angles [J1..J6] in degrees -- used as the IK seed
+        for move_to_pose() (see HRIF_ReadActJointPos in CPS_API_REFERENCE.md
+        section 1), not generally needed outside that."""
+        result = []
+        self._check(self.cps.HRIF_ReadActJointPos(self.box_id, self.rbt_id, result), "ReadActJointPos")
+        return tuple(float(v) for v in result[0:6])
+
+    @dataclass
+    class RobotState:
+        moving: bool
+        enabled: bool
+        error: bool
+        error_code: int
+        brake_released: bool
+        paused: bool
+        emergency_stop: bool
+        light_curtain_tripped: bool
+        powered: bool
+        box_connected: bool
+
+    def read_state(self) -> "ElfinArm.RobotState":
+        """See CPS_API_REFERENCE.md section 1's HRIF_ReadRobotState table for
+        the full field layout this maps from."""
+        result = []
+        self._check(self.cps.HRIF_ReadRobotState(self.box_id, self.rbt_id, result), "ReadRobotState")
+        return ElfinArm.RobotState(
+            moving=result[0] == "1", enabled=result[1] == "1", error=result[2] == "1",
+            error_code=int(result[3]) if result[3] else 0,
+            brake_released=result[5] == "1", paused=result[6] == "1", emergency_stop=result[7] == "1",
+            light_curtain_tripped=result[8] == "1", powered=result[9] == "1", box_connected=result[10] == "1",
+        )
+
+    def is_motion_done(self) -> bool:
+        result = []
+        self._check(self.cps.HRIF_IsMotionDone(self.box_id, self.rbt_id, result), "IsMotionDone")
+        return bool(result[0])
+
+    # --- Motion ----------------------------------------------------------
+
+    def move_rel_tcp_axis(self, axis: int, distance_mm: float, tool_motion: int = TOOL_MOTION_UCS):
+        """One relative step of |distance_mm| along `axis` (AXIS_X..AXIS_RZ)
+        -- see HRIF_MoveRelL in CPS_API_REFERENCE.md part 4. Sign of
+        distance_mm picks DIR_POSITIVE/DIR_NEGATIVE; magnitude is sent as a
+        positive value either way (that's what the wire protocol expects).
+
+        Defaults to tool_motion=TOOL_MOTION_UCS (axis read in the robot's
+        base/UCS frame), NOT TCP. This matters: read_tcp_pose() (via
+        HRIF_ReadActTcpPos -> HRIF_ReadActPos's result[6:12], labelled just
+        "pose" in CPS.py, not the separate result[12:18] "TCP pose" block)
+        reports the Cartesian pose in the base/UCS frame, not the tool's own
+        rotated frame. Confirmed on real hardware: calibrating against a
+        UCS-frame reading while moving with tool_motion=TOOL_MOTION_TCP
+        picked the wrong-looking axis whenever the TCP frame was rotated
+        relative to the base -- "Y" in one frame isn't "Y" in the other.
+        Keep the axis used for calibration and the axis used for correction
+        in the same frame; TOOL_MOTION_TCP is only safe to pass here if the
+        caller's own calibration/reference reading is also expressed in the
+        TCP frame.
+
+        Fire-and-forget at the protocol level (HRIF_MoveRelL returns once
+        the command is accepted, not once the robot arrives) -- callers
+        doing repeated small steps in a control loop (this module's intended
+        use) don't need to wait_for_motion_done() between every single step,
+        but should before trusting a final/last position.
+        """
+        direction = DIR_POSITIVE if distance_mm >= 0 else DIR_NEGATIVE
+        self._check(
+            self.cps.HRIF_MoveRelL(self.box_id, self.rbt_id, axis, direction, abs(distance_mm), tool_motion),
+            f"MoveRelL(axis={AXIS_NAMES[axis]}, dist={distance_mm:+.2f}mm)",
+        )
+
+    def move_to_pose(self, pose, speed_mm_s: float = 50.0, acc_mm_s2: float = 50.0, radius_mm: float = 0.0):
+        """Absolute linear move (HRIF_MoveL, see CPS_API_REFERENCE.md part 4)
+        to a Cartesian pose in the base/UCS frame -- same frame
+        read_tcp_pose() reads from (see move_rel_tcp_axis()'s docstring for
+        why that match matters). pose: a 6-tuple/TcpPose-like
+        [X,Y,Z,Rx,Ry,Rz] (mm/degrees), e.g. a previously saved
+        read_tcp_pose().as_tuple().
+
+        Seeds the IK with the robot's own CURRENT joint angles
+        (read_joint_pose()) rather than a fixed guess -- the manual
+        recommends seeding close to the expected target to avoid an
+        unexpected elbow-up/down configuration jump near a singularity (see
+        CPS_API_REFERENCE.md's isJoint note); the current pose is normally
+        the best available estimate of that without maintaining a separate
+        saved joint seed per calibration point.
+
+        Fire-and-forget like move_rel_tcp_axis() -- call wait_motion_done()
+        after this to block until the robot actually arrives. radius_mm=0.0
+        means a full stop at the target (no blending into a next point),
+        the right default for a standalone move-to-saved-calibration call.
+        """
+        point = list(pose[0:6]) if not isinstance(pose, TcpPose) else list(pose.as_tuple())
+        seed = list(self.read_joint_pose())
+        # NB: this SDK's HRIF_MoveL signature (CPS.py) is
+        # (boxID, rbtID, points, RawACSpoints, tcp, ucs, speed, Acc, radius,
+        # isSeek, bit, state, cmdID) -- no separate isJoint parameter, unlike
+        # the PDF manual's generic HRIF_WayPoint table. isSeek=0 (no DI-based
+        # early stop) with bit/state left at 0.
+        self._check(
+            self.cps.HRIF_MoveL(self.box_id, self.rbt_id, point, seed, "TCP", "Base",
+                                 speed_mm_s, acc_mm_s2, radius_mm, 0, 0, 0, "0"),
+            f"MoveL(target={['%.1f' % v for v in point]})",
+        )
+
+    def set_speed_along_axis(self, axis: int, speed_mm_s: float, linear_acc: float = 500.0,
+                              angular_acc: float = 150.0, runtime_s: float = 0.5):
+        """Continuous velocity-mode motion along one base/UCS-frame axis
+        (AXIS_X..AXIS_RZ) -- see HRIF_SpeedL in CPS_API_REFERENCE.md part 5.
+        Unlike move_rel_tcp_axis()'s discrete HRIF_MoveRelL steps, this
+        commands a target velocity rather than a target displacement: the
+        robot ramps smoothly towards cmdVel using linear_acc/angular_acc
+        (mm/s^2 / deg/s^2) instead of starting and stopping for every step --
+        the right primitive for continuous standoff-hold correction instead
+        of the repeated-small-step jitter move_rel_tcp_axis() produces when
+        called every control cycle.
+
+        linear_acc defaults high enough (500 mm/s^2) to reach a ~75mm/s
+        target within one standoff_safety.StandoffController update cycle
+        (update_period_s=0.15s default -> 500*0.15=75mm/s) -- confirmed on
+        real hardware that the previous default (100 mm/s^2) left the robot
+        perpetually re-ramping from near-zero every cycle instead of ever
+        reaching the commanded speed, since a fresh (lower, re-chasing a
+        still-converging error) speed command arrives before the ramp
+        finishes. The ramp itself still makes each individual speed change
+        smooth -- this isn't disabling smoothing, just sizing it so cruising
+        speed is reachable at all within the control loop's own cadence.
+
+        Both acc params are validated by the controller even for a purely
+        linear move -- confirmed on real hardware (error 40034 "Input
+        parameter error") that an angular_acc above the pendant's configured
+        limit rejects the whole call, even though this module only ever
+        drives one linear axis at a time. Per this robot's pendant settings:
+        max linear accel 2500 mm/s^2, max linear speed 250 mm/s, max angular
+        accel 180 deg/s^2, max angular speed 100 deg/s -- angular_acc's
+        default (150) stays under that 180 ceiling with margin; don't push
+        either default near its respective limit without checking the
+        pendant's configured values first, they're not hardcoded physical
+        constants and may differ per robot/installation.
+
+        runtime_s is a built-in safety watchdog, not a duration to wait for:
+        per the manual, the controller stops this motion on its own if no
+        new HRIF_SpeedL call refreshes it within runtime_s. Callers doing
+        continuous correction (this module's intended use) should call this
+        again well before runtime_s elapses on every control cycle; calling
+        it again before the previous runtime_s expires smoothly updates the
+        target velocity rather than restarting the motion abruptly (per the
+        manual). To stop smoothly, call this again with speed_mm_s=0.0 --
+        the controller ramps down using the same linear_acc, rather than a
+        hard stop.
+
+        No tool_motion parameter exists for HRIF_SpeedL (unlike MoveRelL) --
+        it's always in the base/UCS frame, which conveniently matches
+        read_tcp_pose()'s frame (see move_rel_tcp_axis()'s docstring for why
+        that match matters).
+
+        HRIF_SpeedL and HRIF_MoveRelL/waypoint motions cannot be mixed while
+        one is active (per the manual) -- don't call move_rel_tcp_axis()
+        while a SpeedL motion is still ramping/running without stopping it
+        (speed_mm_s=0.0, then let runtime_s lapse or confirm via
+        is_motion_done()) first.
+        """
+        cmd_vel = [0.0] * 6
+        cmd_vel[axis] = speed_mm_s
+        self._check(
+            self.cps.HRIF_SpeedL(self.box_id, self.rbt_id, cmd_vel, linear_acc, angular_acc, runtime_s),
+            f"SpeedL(axis={AXIS_NAMES[axis]}, speed={speed_mm_s:+.2f}mm/s)",
+        )
+
+    def set_speed_vector(self, speeds: dict, linear_acc: float = 500.0, angular_acc: float = 150.0,
+                         runtime_s: float = 0.5):
+        """Like set_speed_along_axis(), but several axes in ONE HRIF_SpeedL
+        command, e.g. {AXIS_Z: -100.0, AXIS_X: 4.0}. Needed whenever two
+        things drive the arm at once (a row change in the wall scan moves
+        down AND holds distance): HRIF_SpeedL always sets the WHOLE velocity
+        vector, so two separate single-axis calls per cycle just overwrite
+        each other and the arm stutters between them. Same watchdog/limits
+        notes as set_speed_along_axis()."""
+        cmd_vel = [0.0] * 6
+        for axis, v in speeds.items():
+            cmd_vel[axis] = float(v)
+        self._check(
+            self.cps.HRIF_SpeedL(self.box_id, self.rbt_id, cmd_vel, linear_acc, angular_acc, runtime_s),
+            "SpeedL(" + ", ".join(f"{AXIS_NAMES[a]}={v:+.1f}" for a, v in speeds.items()) + " mm/s)",
+        )
+
+    def wait_motion_done(self, timeout_s: float = 10.0, poll_interval_s: float = 0.05):
+        """Polls is_motion_done() -- NOT CPSClient.waitMoveDone(), which
+        os._exit()s the process on error (see this module's docstring).
+        Raises ElfinError on timeout or on a state read showing error/e-stop
+        while waiting, instead of exiting."""
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            state = self.read_state()
+            if state.error or state.emergency_stop:
+                raise ElfinError(f"Motion aborted: robot state error/e-stop during wait: {state}")
+            if self.is_motion_done():
+                return
+            time.sleep(poll_interval_s)
+        raise ElfinError(f"wait_motion_done timed out after {timeout_s:.1f}s")
+
+    FSM_STANDBY = 33
+    FSM_FAULTS = {4: "EmergencyStopHandling", 5: "EmergencyStop", 9: "SafetyGuardErrorHandling",
+                  10: "SafetyGuardError", 20: "RobotOutofSafeSpace", 21: "RobotCollisionStop", 22: "Error"}
+
+    def wait_until_ready(self, timeout_s: float = 10.0, poll_interval_s: float = 0.05):
+        """Blocks until the controller is back in StandBy (FSM 33) -- the
+        only state that accepts a new motion command. Needed right after
+        stop(): HRIF_GrpStop returns immediately while the robot is still
+        decelerating (FSM 27 RobotStopping), and a MoveL sent then is
+        rejected with code 20018 "prohibited in the current robot state"
+        (confirmed on real hardware). Also covers a pendant jog that hasn't
+        finished yet (26 LongJogMoving / 25 Moving). Raises ElfinError on a
+        fault state, on Disable (24, servos off) or on timeout."""
+        deadline = time.monotonic() + timeout_s
+        fsm = self._read_fsm()
+        while time.monotonic() < deadline:
+            fsm = self._read_fsm()
+            if fsm == self.FSM_STANDBY:
+                return
+            if fsm in self.FSM_FAULTS:
+                raise ElfinError(f"Robot is in fault state {fsm} ({self.FSM_FAULTS[fsm]}) -- clear it from the pendant")
+            if fsm == 24:
+                raise ElfinError("Robot is disabled (FSM 24) -- servos are off, enable it from the pendant")
+            time.sleep(poll_interval_s)
+        raise ElfinError(f"Robot did not return to StandBy within {timeout_s:.0f}s (FSM={fsm})")
+
+    def stop(self):
+        """Hard stop (HRIF_GrpStop) -- call on any safety violation."""
+        self.cps.HRIF_GrpStop(self.box_id, self.rbt_id)  # best-effort; don't raise from a stop() call

@@ -179,6 +179,9 @@ def main():
                               "exclude edges/objects/frame borders from the target flat surface "
                               "(the paper's precision test used a dedicated flat target filling the frame)")
     parser.add_argument("--no-view", action="store_true", help="Skip opening the heatmap/3D viewers")
+    parser.add_argument("--save-raw", type=str, default=None,
+                         help="Save raw per-pixel arrays (std_map, dist_mm, mean_depth) to an .npz "
+                              "file for later offline plotting/reporting")
     args = parser.parse_args()
 
     with FerretCamera(depth_precision=OBDepthPrecisionLevel.ZERO_POINT_ZERO_FIVE_MM) as cam:
@@ -195,6 +198,19 @@ def main():
         return
 
     pcd, plane_model, dist_mm = run_accuracy_proxy(mean_depth, intr, args.plane_threshold)
+
+    if args.save_raw:
+        valid_mask = std_map > 0
+        save_kwargs = dict(
+            std_map=std_map, mean_depth=mean_depth, valid_mask=valid_mask,
+            roi=args.roi, scans=args.scans, frames=args.frames,
+            plane_threshold=args.plane_threshold,
+        )
+        if dist_mm is not None:
+            save_kwargs["dist_mm"] = dist_mm
+            save_kwargs["plane_model"] = np.array(plane_model)
+        np.savez_compressed(args.save_raw, **save_kwargs)
+        print(f"\nRaw data saved to {args.save_raw}")
 
     if not args.no_view:
         show_std_heatmap(std_map)

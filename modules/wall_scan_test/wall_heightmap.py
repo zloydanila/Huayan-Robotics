@@ -1,0 +1,217 @@
+"""Renders a stitched wall-scan point cloud as a 2D heightmap -- plane-
+deviation (mm, signed) rasterized onto a regular grid in the wall's own
+plane, with a labelled colourbar legend. This is the "final output" view
+checkpoint 1 (wall_scan_checkpoint1.py) hands back after a grid scan: not
+just "does the stitch look right" (the 3D point cloud viewer), but "what's
+the actual surface shape, in a form a human can read off directly in mm" --
+the thing an operator or a future finishing-pass planner actually needs
+(e.g. "what's the max depth the squeegee has to reach to clear this low
+spot").
+
+Deliberately separate from plane_deviation.py (modules/ferret/tests/single_shot/)
+rather than a copy -- that module fits a plane and colours a 3D point cloud
+by deviation (fit_plane()/signed_distances(), reused here directly, not
+duplicated). This module adds the missing piece for a MULTI-CAPTURE stitched
+scan: projecting the (now large, wide) cloud into the plane's own 2D
+coordinate frame and rasterizing it into a flat image, which a single-shot
+capture's point cloud viewer alone doesn't need (a single frame is small
+enough that "look at the coloured 3D cloud" is already a fine top-down
+view; a stitched multi-row grid is wide enough that a flat 2D map reads
+more clearly than rotating a 3D view).
+"""
+import sys
+import os
+
+import numpy as np
+import open3d as o3d
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                 "ferret", "tests", "single_shot"))
+from plane_deviation import fit_plane, signed_distances  # noqa: E402
+
+CELL_SIZE_MM = 2.0  # heightmap resolution -- each pixel covers this much of the wall
+RANSAC_DISTANCE_THRESHOLD_M = 0.01  # looser than plane_deviation.py's 5mm default -- a stitched multi-capture cloud carries more residual noise (registration error on top of sensor noise) than a single frame, so a tighter threshold would reject genuinely on-plane points as outliers and bias the fit
+
+
+def build_plane_basis(normal: np.ndarray) -> tuple:
+    """Returns two unit vectors (u, v) spanning the plane perpendicular to
+    `normal`, picked so they're stable regardless of the plane's exact
+    orientation (no hardcoded "wall is roughly vertical" assumption,
+    despite that being true here -- keeps this function reusable if a
+    future scan target isn't a flat vertical wall). u is normal x
+    (whichever world axis is LEAST aligned with normal, avoiding the
+    near-parallel case that would make a naive cross product nearly zero),
+    v completes a right-handed basis.
+    """
+    normal = normal / np.linalg.norm(normal)
+    world_axes = np.eye(3)
+    least_aligned = world_axes[np.argmin(np.abs(world_axes @ normal))]
+    u = np.cross(normal, least_aligned)
+    u /= np.linalg.norm(u)
+    v = np.cross(normal, u)
+    return u, v
+
+
+def project_to_plane_2d(points: np.ndarray, plane_model: tuple, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Projects 3D points onto the plane's own 2D (u, v) coordinate system,
+    in millimetres, centred on the point cloud's own centroid (not the
+    plane's arbitrary origin -- centroid keeps the resulting heightmap
+    centred on actual scanned content instead of wherever RANSAC's plane
+    equation happens to put (0,0)).
+    """
+    a, b, c, d = plane_model
+    normal = np.array([a, b, c]) / np.linalg.norm([a, b, c])
+    centroid = points.mean(axis=0)
+    centered = points - centroid
+    # Remove any out-of-plane component before projecting onto u/v, so
+    # points that deviate from the plane still land at their correct
+    # along-plane position (not shifted by their own deviation).
+    out_of_plane = (centered @ normal)[:, None] * normal[None, :]
+    in_plane = centered - out_of_plane
+    coords_u = in_plane @ u
+    coords_v = in_plane @ v
+    return np.stack([coords_u, coords_v], axis=1) * 1000.0  # m -> mm
+
+
+def rasterize_heightmap(coords_2d_mm: np.ndarray, values_mm: np.ndarray,
+                         cell_size_mm: float = CELL_SIZE_MM) -> tuple:
+    """Bins (coords_2d_mm, values_mm) into a regular grid, cell_size_mm per
+    pixel, aggregating by MEDIAN within each cell (not mean -- robust
+    against the occasional leftover registration/sensor outlier a single
+    bad point would otherwise skew). Returns (heightmap, extent) where
+    heightmap is a 2D array (NaN where no points fell in that cell) and
+    extent is (u_min, u_max, v_min, v_max) in mm, for axis labelling.
+
+    Pure numpy (no scipy.stats.binned_statistic_2d -- not installed in this
+    project's venv, see CLAUDE.md's shared single-.venv note) -- groups
+    points by their flat cell index via np.argsort, then takes the median
+    within each contiguous run. O(n log n), fine at the point counts this
+    module deals with (single-digit millions at most).
+    """
+    u_min, u_max = coords_2d_mm[:, 0].min(), coords_2d_mm[:, 0].max()
+    v_min, v_max = coords_2d_mm[:, 1].min(), coords_2d_mm[:, 1].max()
+
+    n_cols = max(1, int(np.ceil((u_max - u_min) / cell_size_mm)) + 1)
+    n_rows = max(1, int(np.ceil((v_max - v_min) / cell_size_mm)) + 1)
+
+    col_idx = np.clip(((coords_2d_mm[:, 0] - u_min) / cell_size_mm).astype(np.int64), 0, n_cols - 1)
+    row_idx = np.clip(((coords_2d_mm[:, 1] - v_min) / cell_size_mm).astype(np.int64), 0, n_rows - 1)
+    flat_idx = row_idx * n_cols + col_idx
+
+    order = np.argsort(flat_idx)
+    flat_idx_sorted = flat_idx[order]
+    values_sorted = values_mm[order]
+
+    unique_idx, start_pos = np.unique(flat_idx_sorted, return_index=True)
+    end_pos = np.append(start_pos[1:], len(flat_idx_sorted))
+
+    heightmap = np.full(n_rows * n_cols, np.nan, dtype=np.float64)
+    for idx, s, e in zip(unique_idx, start_pos, end_pos):
+        heightmap[idx] = np.median(values_sorted[s:e])
+    heightmap = heightmap.reshape(n_rows, n_cols)
+
+    return heightmap, (u_min, u_max, v_min, v_max)
+
+
+def compute_wall_heightmap(pcd: o3d.geometry.PointCloud, cell_size_mm: float = CELL_SIZE_MM,
+                            ransac_distance_threshold_m: float = RANSAC_DISTANCE_THRESHOLD_M) -> dict:
+    """Top-level entry point: fits a plane through pcd, projects every point
+    into the plane's own 2D frame, and rasterizes signed deviation (mm)
+    into a heightmap grid. Returns a dict with everything a caller needs to
+    display or save the result (see show_heightmap()/save_heightmap_png()):
+      heightmap_mm: 2D array, NaN where no data, mm deviation elsewhere
+      extent_mm: (u_min, u_max, v_min, v_max) for axis labelling
+      plane_model, stats: the underlying fit and summary numbers, same
+        shape as plane_deviation.py's console output, for logging
+    """
+    points = np.asarray(pcd.points)
+    if len(points) < 100:
+        raise ValueError(f"Too few points ({len(points)}) for a plane fit")
+
+    plane_model, inliers, outliers = fit_plane(pcd, distance_threshold=ransac_distance_threshold_m)
+    dist_mm = signed_distances(points, plane_model) * 1000.0
+
+    a, b, c, d = plane_model
+    normal = np.array([a, b, c])
+    u, v = build_plane_basis(normal)
+    coords_2d_mm = project_to_plane_2d(points, plane_model, u, v)
+
+    heightmap_mm, extent_mm = rasterize_heightmap(coords_2d_mm, dist_mm, cell_size_mm)
+
+    stats = dict(
+        n_points=len(points), n_inliers=len(inliers.points),
+        inlier_fraction=len(inliers.points) / len(points),
+        mean_mm=float(dist_mm.mean()), std_mm=float(dist_mm.std()),
+        min_mm=float(dist_mm.min()), max_mm=float(dist_mm.max()),
+        p05_mm=float(np.percentile(dist_mm, 5)), p95_mm=float(np.percentile(dist_mm, 95)),
+    )
+
+    return dict(heightmap_mm=heightmap_mm, extent_mm=extent_mm, plane_model=plane_model, stats=stats)
+
+
+def show_heightmap(result: dict, title: str = "Wall heightmap (deviation from fitted plane)"):
+    """Displays the heightmap via matplotlib with a labelled mm colourbar
+    and mm-scale axes -- unlike plane_deviation.py's 3D-cloud colouring
+    (green=flat/red=deviation, no numeric scale beyond console text), this
+    is meant to be read directly off the image: axis ticks in mm along the
+    wall, colourbar in mm of deviation. Symmetric colour range (vmin=-cap,
+    vmax=+cap, diverging colormap) so "bulges out" and "dips in" are
+    visually distinguishable, not just "deviates" -- RdBu_r puts red on the
+    positive (towards viewer / protruding) side and blue on negative
+    (recessed), the same sense a wall inspector would expect ("hot spots"
+    being the parts sticking out).
+    """
+    import matplotlib.pyplot as plt
+
+    heightmap_mm = result["heightmap_mm"]
+    u_min, u_max, v_min, v_max = result["extent_mm"]
+    stats = result["stats"]
+
+    cap = max(np.nanpercentile(np.abs(heightmap_mm), 98), 1e-6)
+
+    fig, ax = plt.subplots(figsize=(10, 7))
+    # v is "up" in the wall's own frame, but image row 0 is the TOP of the
+    # array as rasterize_heightmap() built it (row index grows with v) --
+    # origin='lower' keeps increasing v pointing up on screen, matching the
+    # physical "up the wall" sense instead of an inverted image.
+    im = ax.imshow(heightmap_mm, origin="lower", extent=(u_min, u_max, v_min, v_max),
+                    cmap="RdBu_r", vmin=-cap, vmax=cap, aspect="equal")
+    cbar = fig.colorbar(im, ax=ax)
+    cbar.set_label("Deviation from fitted plane (mm)")
+    ax.set_xlabel("Along wall (mm)")
+    ax.set_ylabel("Up wall (mm)")
+    ax.set_title(f"{title}\n"
+                 f"std={stats['std_mm']:.2f}mm  p05/p95={stats['p05_mm']:+.1f}/{stats['p95_mm']:+.1f}mm  "
+                 f"range={stats['min_mm']:+.1f}/{stats['max_mm']:+.1f}mm")
+    fig.tight_layout()
+    plt.show()
+
+
+def save_heightmap_png(result: dict, path: str, title: str = "Wall heightmap (deviation from fitted plane)"):
+    """Same rendering as show_heightmap() but saves to disk instead of
+    opening an interactive window -- for offline/debug_dir output where no
+    one is watching the screen live (e.g. an automated checkpoint-1 run).
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    heightmap_mm = result["heightmap_mm"]
+    u_min, u_max, v_min, v_max = result["extent_mm"]
+    stats = result["stats"]
+
+    cap = max(np.nanpercentile(np.abs(heightmap_mm), 98), 1e-6)
+
+    fig, ax = plt.subplots(figsize=(10, 7))
+    im = ax.imshow(heightmap_mm, origin="lower", extent=(u_min, u_max, v_min, v_max),
+                    cmap="RdBu_r", vmin=-cap, vmax=cap, aspect="equal")
+    cbar = fig.colorbar(im, ax=ax)
+    cbar.set_label("Deviation from fitted plane (mm)")
+    ax.set_xlabel("Along wall (mm)")
+    ax.set_ylabel("Up wall (mm)")
+    ax.set_title(f"{title}\n"
+                 f"std={stats['std_mm']:.2f}mm  p05/p95={stats['p05_mm']:+.1f}/{stats['p95_mm']:+.1f}mm  "
+                 f"range={stats['min_mm']:+.1f}/{stats['max_mm']:+.1f}mm")
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)

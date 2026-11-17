@@ -11,6 +11,12 @@ scans/
 *.ply
 *.pcd
 
+# Checkpoint 1 debug dumps (per-run raw depth/cloud/meta captures) and the
+# saved distance/X/Y calibration -- both are per-installation/per-run
+# outputs tied to a specific physical robot+wall setup, not source
+modules/wall_scan_test/tests/debug_runs/
+modules/wall_scan_test/tests/saved_calibration.json
+
 # Runtime logs / Open3D viewer screenshot exports
 Log/
 ScreenCamera_*.json

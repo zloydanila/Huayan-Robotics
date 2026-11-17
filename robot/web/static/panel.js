@@ -1,0 +1,806 @@
+// Rawshan -- injected on top of the Huayan web pendant (/ui/ on our server).
+//
+// On OUR site the pendant is trimmed to what the scanning workflow needs:
+// tabs "Готовность" (first tile, always) and "Движение" stay, plus our
+// "Rawshan" tab; the rest of the tile row and "Руководство" are hidden
+// (display:none -- the controller's own /dist is untouched).
+//
+// The Rawshan page is self-contained -- no tab switching:
+//   left : live camera (distance on the picture) + hold-to-move JOG pad
+//          (base axes before calibration, wall directions after)
+//   right: 1 Калибровка (auto / load / manual / hold check)
+//          2 Область     (corner 1 / corner 2 / overlap / grid summary)
+//          3 Скан        (dry run / scan / progress)
+//          result + history
+// A small floating card shows scan progress while another pendant tab is open.
+// Look: the pendant's dark chrome + its active-tile blue (#3790fc).
+(function () {
+  if (window.__rawshanPanel) return;
+  window.__rawshanPanel = true;
+
+  // ---- configuration ------------------------------------------------------------------
+  var KEEP_TAB_LABELS = ["Готовность", "Ready", "Движение", "Move", "Motion"];
+  var HIDE_EXTRA_LABELS = ["Руководство", "Guide", "User Guide", "Manual"];
+  var ANCHOR_TAB_LABELS = ["HRApp"];   // our tile is cloned from this one (then it is hidden)
+  var JOG_REPEAT_MS = 100;
+
+  var API = "/rawshan/api";
+  var open = false, autoOpened = false;
+  var coachOn = false;
+  var state = {}, runs = [], lastResultRun = null;
+  var jogSpeed = 20;
+  try { jogSpeed = +localStorage.getItem("rawshan.jog.speed") || 20; } catch (e) {}
+  var fillLayer = 5, shownRun = null, fillKey = "";   // plaster plan: min layer (mm), scan picked in history
+  var tab = "scan", newResult = false;                // page tab: "scan" | "results"
+  try { fillLayer = +localStorage.getItem("rawshan.fill.layer") || 5; } catch (e) {}
+  var autoArmUntil = 0;              // two-step confirm for auto-calibration
+  var MOTION = { RUNNING: 1, RECOVERING: 1, AVOIDING: 1 };
+
+  var C = { blue: "#3790fc", blueHover: "#5ea6fd", green: "#4cc192", red: "#ff4066", redHover: "#ff6683",
+            orange: "#e6a23c", bg: "#2b3038", surface: "#343a43", surface2: "#3d444f", border: "#4b5360",
+            text: "#e8eaed", text2: "#b9bfc8", text3: "#8b929d" };
+  var FONT = "'Helvetica Neue',Helvetica,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',Arial,sans-serif";
+
+  var ICON = '<svg class="rs-icon" viewBox="0 0 32 32" width="30" height="30" fill="none" stroke="currentColor" ' +
+    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M4 10V5h5M23 5h5v5M28 22v5h-5M9 27H4v-5"/>' +
+    '<path d="M9 12h14M9 16h14M9 20h9" stroke-dasharray="2.5 2.5"/></svg>';
+
+  var css = [
+    "#rawshan-root{all:initial}",
+    "#rawshan-root *,.rs-tile *{box-sizing:border-box}",
+    ".rs-tile{cursor:pointer}",
+    ".rs-tile.rs-on{background:" + C.blue + " !important}",
+    ".rs-dimmed{background:transparent !important}",
+    ".rs-tile .rs-icon{display:block;margin:0 auto;color:#fff}",
+    ".rs-tile .rs-dot{position:absolute;top:8px;left:calc(50% + 14px);width:8px;height:8px;border-radius:50%;background:#8b929d}",
+    ".rs-ui{font-family:" + FONT + ";font-size:14px;line-height:1.5;color:" + C.text + "}",
+    // buttons / tags
+    ".rs-b{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:34px;padding:0 14px;font-size:14px;font-family:" + FONT + ";",
+    " border-radius:4px;border:1px solid " + C.border + ";background:" + C.surface2 + ";color:" + C.text + ";cursor:pointer;white-space:nowrap;user-select:none}",
+    ".rs-b:hover{border-color:" + C.blue + ";color:#fff}",
+    ".rs-b.primary{background:" + C.blue + ";border-color:" + C.blue + ";color:#fff}",
+    ".rs-b.primary:hover{background:" + C.blueHover + ";border-color:" + C.blueHover + "}",
+    ".rs-b.success{background:" + C.green + ";border-color:" + C.green + ";color:#fff}",
+    ".rs-b.warn{background:" + C.orange + ";border-color:" + C.orange + ";color:#fff}",
+    ".rs-b.danger{background:" + C.red + ";border-color:" + C.red + ";color:#fff;font-weight:500}",
+    ".rs-b.danger:hover{background:" + C.redHover + ";border-color:" + C.redHover + "}",
+    ".rs-b.stop{background:#fff;border-color:#fff;color:" + C.red + ";font-weight:700;height:36px;padding:0 22px;letter-spacing:1px}",
+    ".rs-b.ghost{background:transparent;border-color:rgba(255,255,255,.6);color:#fff}",
+    ".rs-b.small{height:28px;padding:0 10px;font-size:13px}",
+    ".rs-b.wide{flex:1}",
+    ".rs-b:disabled,.rs-b:disabled:hover{opacity:.38;cursor:not-allowed;border-color:" + C.border + ";color:" + C.text2 + "}",
+    ".rs-b.primary:disabled,.rs-b.primary:disabled:hover{background:" + C.blue + ";color:#fff}",
+    ".rs-tag{display:inline-block;height:22px;line-height:20px;padding:0 8px;font-size:12px;border-radius:4px;border:1px solid;white-space:nowrap}",
+    ".rs-tag.info{color:" + C.text2 + ";background:rgba(255,255,255,.05);border-color:" + C.border + "}",
+    ".rs-tag.ok{color:" + C.green + ";background:rgba(76,193,146,.12);border-color:rgba(76,193,146,.4)}",
+    ".rs-tag.warn{color:" + C.orange + ";background:rgba(230,162,60,.12);border-color:rgba(230,162,60,.4)}",
+    ".rs-tag.err{color:" + C.red + ";background:rgba(255,64,102,.12);border-color:rgba(255,64,102,.4)}",
+    ".rs-tag.hd{color:#fff;background:rgba(255,255,255,.18);border-color:rgba(255,255,255,.35)}",
+    ".rs-muted{color:" + C.text3 + ";font-size:12px}",
+    ".rs-err{color:" + C.red + "}",
+    ".rs-row{display:flex;align-items:center;gap:8px;margin:8px 0;flex-wrap:wrap}",
+    ".rs-bar{height:6px;border-radius:3px;background:" + C.surface2 + ";overflow:hidden;margin:6px 0}",
+    ".rs-bar i{display:block;height:100%;background:" + C.blue + ";width:0;transition:width .25s}",
+    ".rs-seg{display:inline-flex;border:1px solid " + C.border + ";border-radius:4px;overflow:hidden}",
+    ".rs-seg button{height:28px;padding:0 10px;border:0;background:" + C.surface2 + ";color:" + C.text2 + ";font-family:" + FONT + ";font-size:13px;cursor:pointer}",
+    ".rs-seg button+button{border-left:1px solid " + C.border + "}",
+    ".rs-seg button.on{background:" + C.blue + ";color:#fff}",
+    // page
+    "#rawshan-page{position:fixed;left:0;right:0;bottom:0;z-index:1500;background:" + C.bg + ";display:none;flex-direction:column}",
+    "#rawshan-page.open{display:flex}",
+    ".rs-top{display:flex;align-items:center;gap:10px;height:54px;flex:0 0 auto;padding:0 16px;background:" + C.blue + ";color:#fff}",
+    ".rs-top .t{font-size:16px;font-weight:500;margin-right:6px}",
+    ".rs-top .sp{flex:1}",
+    ".rs-x{background:none;border:0;color:#fff;opacity:.85;font-size:18px;cursor:pointer;padding:0 4px;line-height:1}",
+    ".rs-x:hover{opacity:1}",
+    ".rs-body{flex:1;overflow:auto;padding:16px 20px 28px;display:grid;grid-template-columns:minmax(0,1.25fr) minmax(380px,1fr);gap:18px;align-items:start}",
+    "@media (max-width:1000px){.rs-body{grid-template-columns:1fr;padding:12px}}",
+    ".rs-col{min-width:0;display:flex;flex-direction:column;gap:14px}",
+    ".rs-box{background:" + C.surface + ";border:1px solid " + C.border + ";border-radius:6px;overflow:hidden}",
+    ".rs-box>.h{display:flex;align-items:center;gap:8px;padding:8px 12px;font-size:13px;font-weight:500;color:#fff;background:rgba(55,144,252,.85)}",
+    ".rs-box>.in{padding:12px}",
+    // camera
+    ".rs-camwrap{position:relative;background:#1f2329}",
+    ".rs-cam{width:100%;max-height:52vh;object-fit:contain;display:block;min-height:180px}",
+    ".rs-camdist{position:absolute;left:10px;top:8px;padding:4px 10px;border-radius:4px;background:rgba(0,0,0,.55);color:#fff;font-size:22px;font-weight:500}",
+    ".rs-camdist small{font-size:12px;color:" + C.text2 + ";font-weight:400;margin-left:6px}",
+    ".rs-camwarn{position:absolute;left:10px;right:10px;bottom:8px;padding:5px 10px;border-radius:4px;background:rgba(255,64,102,.9);color:#fff;font-size:13px;display:none}",
+    ".rs-camstate{position:absolute;right:10px;top:8px}",
+    // jog
+    ".rs-jog{display:grid;grid-template-columns:auto auto;gap:18px;align-items:center;justify-content:center;padding:12px}",
+    ".rs-cross{display:grid;grid-template-columns:repeat(3,64px);grid-template-rows:repeat(3,48px);gap:6px}",
+    ".rs-depth{display:grid;grid-template-rows:48px 48px;gap:6px;width:116px}",
+    ".rs-jb{border-radius:6px;border:1px solid " + C.border + ";background:" + C.surface2 + ";color:#fff;font-family:" + FONT + ";font-size:13px;",
+    " cursor:pointer;user-select:none;touch-action:none;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.15}",
+    ".rs-jb .ar{font-size:18px}",
+    ".rs-jb:hover{border-color:" + C.blue + "}",
+    ".rs-jb.held{background:" + C.blue + ";border-color:" + C.blue + "}",
+    ".rs-jb:disabled{opacity:.35;cursor:not-allowed}",
+    ".rs-jb.ctr{background:transparent;border:1px dashed " + C.border + ";color:" + C.text3 + ";font-size:11px;cursor:default}",
+    ".rs-jogfoot{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 12px 12px;flex-wrap:wrap}",
+    // steps
+    ".rs-step{background:" + C.surface + ";border:1px solid " + C.border + ";border-radius:6px;overflow:hidden}",
+    ".rs-step.locked{opacity:.55}",
+    ".rs-step>.h{display:flex;align-items:center;gap:10px;padding:10px 12px;border-bottom:1px solid " + C.border + "}",
+    ".rs-step>.h .n{width:24px;height:24px;border-radius:50%;flex:0 0 24px;display:inline-flex;align-items:center;justify-content:center;",
+    " font-size:13px;font-weight:700;background:" + C.surface2 + ";color:" + C.text2 + ";border:1px solid " + C.border + "}",
+    ".rs-step.cur>.h .n{background:" + C.blue + ";border-color:" + C.blue + ";color:#fff}",
+    ".rs-step.done>.h .n{background:" + C.green + ";border-color:" + C.green + ";color:#fff}",
+    ".rs-step>.h .t{flex:1;font-weight:500;color:#fff}",
+    ".rs-step>.in{padding:10px 12px 12px}",
+    ".rs-sum{color:" + C.text + ";margin-bottom:8px}",
+    ".rs-sum b{color:#fff}",
+    "details.rs-more{margin-top:8px;border-top:1px solid " + C.border + ";padding-top:6px}",
+    "details.rs-more>summary{cursor:pointer;color:" + C.text2 + ";font-size:13px;list-style:none}",
+    "details.rs-more>summary::before{content:'▸ ';color:" + C.text3 + "}",
+    "details.rs-more[open]>summary::before{content:'▾ '}",
+    ".rs-check{display:flex;align-items:center;gap:8px;margin:5px 0;color:" + C.text2 + ";font-size:13px}",
+    ".rs-check .ic{width:18px;height:18px;border-radius:50%;flex:0 0 18px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;color:#fff;background:" + C.border + "}",
+    ".rs-check.ok .ic{background:" + C.green + "}",
+    ".rs-check.warn .ic{background:" + C.orange + "}",
+    ".rs-cbtn{display:flex;gap:8px}",
+    ".rs-cbtn .rs-b{flex:1;height:44px;flex-direction:column;gap:0;line-height:1.2}",
+    ".rs-cbtn .rs-b small{font-size:11px;opacity:.8}",
+    // result & history
+    // tabs in the blue bar
+    ".rs-tabs{display:inline-flex;gap:2px;height:54px;margin-right:6px}",
+    ".rs-tabs button{position:relative;height:54px;padding:0 16px;border:0;background:transparent;color:rgba(255,255,255,.75);",
+    " font-family:" + FONT + ";font-size:15px;cursor:pointer;border-bottom:3px solid transparent}",
+    ".rs-tabs button:hover{color:#fff}",
+    ".rs-tabs button.on{color:#fff;font-weight:500;border-bottom-color:#fff;background:rgba(255,255,255,.1)}",
+    ".rs-new{display:none;margin-left:6px;padding:0 6px;border-radius:9px;background:" + C.green + ";color:#fff;font-size:11px;line-height:18px;vertical-align:2px}",
+    ".rs-new.on{display:inline-block}",
+    "#rawshan-page.tab-results .rs-body{display:none}",
+    "#rawshan-page.tab-results .rs-res{display:grid}",
+    // results tab
+    ".rs-res{flex:1;overflow:auto;padding:16px 20px 28px;display:none;grid-template-columns:250px minmax(0,1fr);gap:18px;align-items:start}",
+    "@media (max-width:1000px){.rs-res{grid-template-columns:1fr;padding:12px}}",
+    ".rs-runs .in{padding:6px;display:flex;flex-direction:column;gap:4px;max-height:calc(100vh - 200px);overflow:auto}",
+    ".rs-run{display:block;width:100%;text-align:left;padding:8px 10px;border-radius:4px;border:1px solid transparent;background:transparent;",
+    " color:" + C.text2 + ";font-family:" + FONT + ";font-size:13px;cursor:pointer;line-height:1.45}",
+    ".rs-run b{color:#fff;font-weight:500;font-size:14px}",
+    ".rs-run:hover{background:" + C.surface2 + "}",
+    ".rs-run.on{background:rgba(55,144,252,.18);border-color:" + C.blue + "}",
+    ".rs-result{min-width:0;display:flex;flex-direction:column;gap:14px}",
+    ".rs-rhead{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}",
+    ".rs-rhead .d{font-size:20px;font-weight:500;color:#fff}",
+    ".rs-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}",
+    ".rs-kpi{background:" + C.surface + ";border:1px solid " + C.border + ";border-radius:6px;padding:10px 12px}",
+    ".rs-kpi .l{font-size:12px;color:" + C.text3 + "}",
+    ".rs-kpi .v{font-size:20px;font-weight:500;color:#fff;line-height:1.3;white-space:nowrap}",
+    ".rs-kpi .s{font-size:12px;color:" + C.text2 + "}",
+    ".rs-pair{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start}",
+    "@media (max-width:1300px){.rs-pair{grid-template-columns:1fr}}",
+    ".rs-pair .rs-box>.h{height:42px}",
+    ".rs-pair .rs-box>.h .sp{flex:1}",
+    ".rs-pair .in{padding:8px}",
+    ".rs-pair img{width:100%;max-height:calc(100vh - 330px);min-height:200px;object-fit:contain;border-radius:4px;background:#fff;cursor:zoom-in;display:block}",
+    ".rs-pair .rs-seg button{height:24px;font-size:12px}",
+    ".rs-last{margin-top:10px;padding-top:10px;border-top:1px solid " + C.border + ";display:flex;align-items:center;gap:8px;flex-wrap:wrap}",
+    ".rs-hist{width:100%;border-collapse:collapse;font-size:13px;margin-top:6px}",
+    ".rs-hist td,.rs-hist th{padding:5px 6px;border-bottom:1px solid " + C.border + ";text-align:left;color:" + C.text2 + "}",
+    ".rs-hist th{color:" + C.text3 + ";font-weight:400;font-size:12px}",
+    ".rs-hist a{color:" + C.blue + ";text-decoration:none}",
+    ".rs-msg{font-size:12px;margin:2px 0;color:" + C.text2 + "}",
+    ".rs-msg.warn{color:" + C.orange + "}.rs-msg.error{color:" + C.red + "}",
+    // floating progress card (scan running while another pendant tab is open)
+    "#rawshan-coach{position:fixed;right:16px;bottom:90px;width:min(340px,calc(100vw - 32px));z-index:3001;background:" + C.bg + ";",
+    " border:1px solid " + C.border + ";border-radius:6px;box-shadow:0 4px 18px rgba(0,0,0,.45);display:none;overflow:hidden}",
+    "#rawshan-coach.open{display:block}",
+    "#rawshan-coach .hd{display:flex;align-items:center;gap:8px;height:38px;padding:0 12px;background:" + C.blue + ";color:#fff;font-weight:500}",
+    "#rawshan-coach .hd .t{flex:1}",
+    "#rawshan-coach .bd{padding:10px 12px}",
+    "#rawshan-coach .ft{display:flex;gap:8px;justify-content:flex-end;padding:0 12px 12px}"
+  ].join("\n");
+
+  function el(html) { var d = document.createElement("div"); d.innerHTML = html.trim(); return d.firstChild; }
+
+  var root = el('<div id="rawshan-root"></div>');
+  var style = document.createElement("style"); style.textContent = css; root.appendChild(style);
+
+  function step(n, id, title, inner) {
+    return '<div class="rs-step" id="' + id + '"><div class="h"><span class="n">' + n + '</span><span class="t">' + title +
+      '</span><span id="' + id + '-tag"></span></div><div class="in">' + inner + "</div></div>";
+  }
+  function jb(dir, cls, html) { return '<button class="rs-jb ' + (cls || "") + '" data-jog="' + dir + '">' + html + "</button>"; }
+
+  var page = el(
+    '<div id="rawshan-page" class="rs-ui">' +
+    ' <div class="rs-top"><span class="t">Rawshan</span>' +
+    '  <span class="rs-tabs"><button data-tab="scan">Сканирование</button>' +
+    '   <button data-tab="results">Результаты<span class="rs-new" id="rs-new">новый</span></button></span>' +
+    '  <span class="rs-tag hd" id="rs-conn">—</span><span class="sp"></span>' +
+    '  <button class="rs-b ghost" data-cmd="connect" id="rs-connect">Подключить</button>' +
+    '  <button class="rs-b ghost" data-cmd="disconnect" id="rs-disconnect">Отключить</button>' +
+    '  <button class="rs-b stop" data-cmd="stop">СТОП</button>' +
+    '  <button class="rs-x" id="rs-close" title="Закрыть">&#x2715;</button></div>' +
+    ' <div class="rs-body" id="rs-tab-scan">' +
+    '  <div class="rs-col">' +
+    '   <div class="rs-box"><div class="rs-camwrap"><img class="rs-cam" id="rs-img" alt="">' +
+    '    <div class="rs-camdist" id="rs-dist">— см<small>цель 26.0</small></div>' +
+    '    <span class="rs-camstate" id="rs-camstate"></span>' +
+    '    <div class="rs-camwarn" id="rs-obstacle"></div></div>' +
+    '    <div class="rs-jog">' +
+    '     <div class="rs-cross">' +
+    '      <span></span>' + jb("up", "", '<span class="ar">&#9650;</span><span id="jl-up">вверх</span>') + '<span></span>' +
+    jb("left", "", '<span class="ar">&#9664;</span><span id="jl-left">влево</span>') +
+    '      <button class="rs-jb ctr" disabled id="jl-mode">оси<br>стены</button>' +
+    jb("right", "", '<span class="ar">&#9654;</span><span id="jl-right">вправо</span>') +
+    '      <span></span>' + jb("down", "", '<span class="ar">&#9660;</span><span id="jl-down">вниз</span>') + '<span></span>' +
+    '     </div>' +
+    '     <div class="rs-depth">' + jb("toward", "", '<span id="jl-toward">к стене</span>') +
+    jb("away", "", '<span id="jl-away">от стены</span>') + '</div>' +
+    '    </div>' +
+    '    <div class="rs-jogfoot"><span class="rs-muted" id="rs-jognote">Держите кнопку — рука едет; отпустили — стоит.</span>' +
+    '     <span class="rs-seg" id="rs-speed"><button data-speed="5">5</button><button data-speed="20">20</button>' +
+    '      <button data-speed="50">50 мм/с</button></span></div>' +
+    '   </div>' +
+    '   <div class="rs-box"><div class="h">Сообщения</div><div class="in" id="rs-msgs"></div></div>' +
+    '  </div>' +
+    '  <div class="rs-col">' +
+    step(1, "rs-s1", "Калибровка",
+      '<div class="rs-sum" id="rs-cal-sum">—</div>' +
+      '<div class="rs-row"><button class="rs-b primary wide" id="rs-auto">Автокалибровка</button>' +
+      '<button class="rs-b" data-cmd="load_calibration" id="rs-load">Загрузить сохранённую</button></div>' +
+      '<div class="rs-muted" id="rs-auto-note">Поставьте камеру ~26 см перпендикулярно стене. Рука сама сдвинется на 15 мм по каждой оси и вернётся.</div>' +
+      '<div id="rs-autoprog"></div>' +
+      '<details class="rs-more" id="rs-manual"><summary>Вручную (если автокалибровка не справилась)</summary>' +
+      ' <div class="rs-row"><button class="rs-b small" data-cmd="cal_distance_start">К стене</button>' +
+      '  <button class="rs-b small" data-cmd="cal_x_start">Влево-вправо</button>' +
+      '  <button class="rs-b small" data-cmd="cal_y_start">Вверх-вниз</button></div>' +
+      ' <div id="rs-man-live"></div>' +
+      ' <div class="rs-row" id="rs-man-act"><button class="rs-b primary" data-cmd="cal_confirm" id="rs-man-ok">Готово</button>' +
+      '  <button class="rs-b" data-cmd="cal_cancel">Отмена</button></div>' +
+      ' <div class="rs-row"><button class="rs-b small" data-cmd="save_calibration" id="rs-save">Сохранить калибровку</button></div>' +
+      '</details>' +
+      '<details class="rs-more"><summary>Проверка удержания дистанции</summary>' +
+      ' <div class="rs-row"><span class="rs-tag info" id="rs-hold-state">—</span>' +
+      '  <button class="rs-b small primary" data-cmd="hold_start" id="rs-hold">Старт</button>' +
+      '  <button class="rs-b small" data-cmd="stop">Стоп</button>' +
+      '  <button class="rs-b small" data-cmd="reset_fault" id="rs-reset">Сбросить ошибку</button></div>' +
+      ' <div class="rs-muted">Рука сама держит 26 см. Без связи со страницей > 3 с рука встаёт.</div>' +
+      '</details>') +
+    step(2, "rs-s2", "Область скана",
+      '<div class="rs-muted" style="margin-bottom:8px">Джогом наведите жёлтый крестик на угол области и нажмите кнопку угла. Затем — на противоположный угол.</div>' +
+      '<div class="rs-cbtn"><button class="rs-b" data-corner="1" id="rs-c1">Угол 1<small id="rs-c1s">не задан</small></button>' +
+      '<button class="rs-b" data-corner="2" id="rs-c2">Угол 2<small id="rs-c2s">не задан</small></button></div>' +
+      '<div class="rs-row"><span class="rs-muted">Перекрытие</span><span class="rs-seg" id="rs-overlap">' +
+      '<button data-ov="0.65">65%</button><button data-ov="0.5">50%</button></span>' +
+      '<span style="flex:1"></span><button class="rs-b small" data-cmd="corners_clear">Сбросить углы</button></div>' +
+      '<div class="rs-sum" id="rs-plan">—</div>') +
+    step(3, "rs-s3", "Скан",
+      '<div class="rs-row"><button class="rs-b" data-cmd="dry_run" id="rs-dry">Сухой прогон</button>' +
+      '<button class="rs-b primary wide" data-cmd="scan" id="rs-scan">Скан</button></div>' +
+      '<div id="rs-progress" class="rs-muted">Сухой прогон проезжает точки медленно, без съёмки — для проверки маршрута.</div>' +
+      '<div id="rs-last"></div>') +
+    '  </div>' +
+    ' </div>' +
+    ' <div class="rs-res" id="rs-tab-results">' +
+    '  <div class="rs-box rs-runs"><div class="h">Сканы</div><div class="in" id="rs-history"><span class="rs-muted">—</span></div></div>' +
+    '  <div class="rs-result" id="rs-result"><div class="rs-box"><div class="in rs-muted">Сканов ещё не было.</div></div></div>' +
+    ' </div>' +
+    '</div>');
+
+  var coach = el(
+    '<div id="rawshan-coach" class="rs-ui"><div class="hd"><span class="t" id="rc-title">Скан</span></div>' +
+    ' <div class="bd" id="rc-body"></div><div class="ft" id="rc-foot"></div></div>');
+  root.appendChild(page);
+  root.appendChild(coach);
+
+  function $(id) { return root.querySelector("#" + id); }
+
+  // --- pendant DOM: our tile, trimmed tab row ------------------------------------------
+  function navBar() { return document.querySelector(".nav-wrap"); }
+  function leafWithText(scope, labels) {
+    var all = scope.querySelectorAll("*");
+    for (var i = 0; i < all.length; i++) {
+      var e = all[i];
+      if (e.children.length === 0 && labels.indexOf((e.textContent || "").trim()) >= 0) return e;
+    }
+    return null;
+  }
+  function tileOf(label, nav) {
+    var t = label;
+    while (t.parentElement && t.parentElement !== nav && t.parentElement.children.length < 4) t = t.parentElement;
+    return t;
+  }
+  function findTile(labels) {
+    var nav = navBar();
+    if (!nav) return null;
+    var lab = leafWithText(nav, labels);
+    return lab ? tileOf(lab, nav) : null;
+  }
+
+  var tile = null, tileRow = null;
+  function buildTile(ref) {
+    var t = ref.cloneNode(true);
+    t.classList.add("rs-tile");
+    Array.prototype.slice.call(t.classList).forEach(function (c) { if (/active|current|select/i.test(c)) t.classList.remove(c); });
+    t.removeAttribute("href"); t.removeAttribute("id"); t.style.display = "";
+    t.querySelectorAll("[href]").forEach(function (a) { a.removeAttribute("href"); });
+    var lab = leafWithText(t, ANCHOR_TAB_LABELS);
+    if (lab) lab.textContent = "Rawshan";
+    t.title = "Rawshan: калибровка и скан стены";
+    if (getComputedStyle(ref).position === "static") t.style.position = "relative";
+    t.appendChild(el('<span class="rs-dot"></span>'));
+    t.addEventListener("click", function (e) { e.preventDefault(); e.stopPropagation(); setOpen(true); }, true);
+    return t;
+  }
+  function swapIcon(t) {
+    if (t.__rsIcon) return;
+    var icon = el(ICON), done = false;
+    var imgs = t.querySelectorAll("img,svg:not(.rs-icon)");
+    if (imgs.length) { imgs[0].parentNode.replaceChild(icon, imgs[0]); done = true; }
+    var all = t.querySelectorAll("*");
+    for (var i = 0; i < all.length; i++) {
+      var e = all[i];
+      if (e.classList.contains("rs-dot") || e === icon || icon.contains(e)) continue;
+      var cs = getComputedStyle(e);
+      if (cs.backgroundImage && cs.backgroundImage !== "none") {
+        e.style.backgroundImage = "none";
+        if (!done) { e.appendChild(icon); done = true; }
+      }
+      var before = getComputedStyle(e, "::before").content;
+      if (before && before !== "none" && before !== "normal" && before !== '""' && e.children.length === 0 && !(e.textContent || "").trim()) {
+        e.style.display = "none";
+        if (!done) { e.parentNode.insertBefore(icon, e); done = true; }
+      }
+    }
+    if (!done) t.insertBefore(icon, t.firstChild);
+    t.__rsIcon = true;
+  }
+  function tidyNav() {
+    if (!tileRow) return;
+    var kids = tileRow.children;
+    for (var i = 0; i < kids.length; i++) {
+      var k = kids[i];
+      if (k === tile) continue;
+      // first tile = robot state ("Готовность"); its caption may change, so keep it by position
+      var keep = i === 0 || KEEP_TAB_LABELS.indexOf((k.textContent || "").trim()) >= 0;
+      if (!keep && k.style.display !== "none") k.style.display = "none";
+    }
+    var extra = findTile(HIDE_EXTRA_LABELS);
+    if (extra && extra.style.display !== "none") extra.style.display = "none";
+  }
+  function placeTile() {
+    var nav = navBar();
+    if (!nav) {
+      if (tile && tile.parentNode) tile.parentNode.removeChild(tile);
+      tile = null; tileRow = null;
+      if (open) setOpen(false);
+      showCoach(false);
+      autoOpened = false;
+      return;
+    }
+    if (!(tile && nav.contains(tile))) {
+      var ref = findTile(ANCHOR_TAB_LABELS);
+      if (!ref) return;
+      tile = buildTile(ref);
+      tileRow = ref.parentNode;
+      tileRow.insertBefore(tile, ref.nextSibling);
+      swapIcon(tile);
+      if (!autoOpened) { autoOpened = true; setOpen(true); }
+    }
+    tidyNav();
+    page.style.top = Math.max(0, nav.getBoundingClientRect().bottom) + "px";
+    renderTile();
+  }
+  var placeQueued = false;
+  new MutationObserver(function () {
+    if (placeQueued) return;
+    placeQueued = true;
+    requestAnimationFrame(function () { placeQueued = false; placeTile(); });
+  }).observe(document.documentElement, { childList: true, subtree: true });
+  window.addEventListener("resize", placeTile);
+  document.addEventListener("click", function (e) {   // their tab clicked -> leave our page
+    if (!open || !tileRow) return;
+    if (tileRow.contains(e.target) && !(tile && tile.contains(e.target))) setOpen(false);
+  }, true);
+  function dimTheirActive(on) {
+    if (!tileRow) return;
+    var kids = tileRow.children;
+    for (var i = 0; i < kids.length; i++) {
+      var k = kids[i];
+      if (k === tile) continue;
+      if (!on) { k.classList.remove("rs-dimmed"); continue; }
+      if (/rgb\(\s*55,\s*144,\s*252/.test(getComputedStyle(k).backgroundColor)) k.classList.add("rs-dimmed");
+    }
+  }
+
+  // --- open / close / commands ---------------------------------------------------------------
+  function setOpen(v) {
+    open = v;
+    page.classList.toggle("open", v);
+    dimTheirActive(v);
+    var img = $("rs-img");
+    if (v) { img.src = API + "/stream.mjpg?t=" + Date.now(); loadRuns(); showCoach(false); } else { img.removeAttribute("src"); stopJog(); }
+    renderTile();
+    poll();
+  }
+  function showCoach(v) { coachOn = v; coach.classList.toggle("open", v); }
+  function setTab(t) {
+    tab = t === "results" ? "results" : "scan";
+    page.classList.toggle("tab-results", tab === "results");
+    page.querySelectorAll("[data-tab]").forEach(function (b) {
+      if (b.parentNode.className === "rs-tabs") b.classList.toggle("on", b.getAttribute("data-tab") === tab);
+    });
+    if (tab === "results") { newResult = false; loadRuns(); }
+    $("rs-new").classList.toggle("on", newResult);
+  }
+
+  function send(cmd, args, quiet) {
+    var opt = { method: "POST" };
+    if (args) { opt.headers = { "Content-Type": "application/json" }; opt.body = JSON.stringify(args); }
+    return fetch(API + "/cmd/" + cmd, opt).then(function () { if (!quiet) poll(); })["catch"](function () {});
+  }
+
+  root.addEventListener("click", function (e) {
+    var b = e.target.closest("[data-cmd]");
+    if (b && !b.disabled) send(b.getAttribute("data-cmd"));
+    var c = e.target.closest("[data-corner]");
+    if (c && !c.disabled) send("corner", { n: +c.getAttribute("data-corner") });
+    var ov = e.target.closest("[data-ov]");
+    if (ov && !ov.disabled) send("set_overlap", { value: +ov.getAttribute("data-ov") });
+    var sp = e.target.closest("[data-speed]");
+    if (sp) { jogSpeed = +sp.getAttribute("data-speed"); try { localStorage.setItem("rawshan.jog.speed", jogSpeed); } catch (x) {} render(); }
+    var fl = e.target.closest("[data-layer]");
+    if (fl) { fillLayer = +fl.getAttribute("data-layer"); try { localStorage.setItem("rawshan.fill.layer", fillLayer); } catch (x) {} loadFill(); }
+    var pick = e.target.closest("[data-run]");
+    if (pick) { e.preventDefault(); shownRun = pick.getAttribute("data-run"); renderResult(state || {}); renderHistory(true); }
+    var tb = e.target.closest("[data-tab]");
+    if (tb) setTab(tb.getAttribute("data-tab"));
+    if (e.target.closest("#rs-close")) setOpen(false);
+    if (e.target.closest("[data-open]")) setOpen(true);
+    if (e.target.closest("#rs-auto")) {
+      var btn = $("rs-auto");
+      if (btn.disabled) return;
+      if (Date.now() < autoArmUntil) { autoArmUntil = 0; send("auto_calibrate"); }
+      else { autoArmUntil = Date.now() + 5000; render(); setTimeout(render, 5100); }
+    }
+  });
+
+  // --- hold-to-move jog ------------------------------------------------------------------------
+  var jogTimer = null, jogBtn = null;
+  function jogDir(btn) {
+    var d = btn.getAttribute("data-jog");
+    var s = state || {};
+    if (wallJog(s)) return d;
+    return { up: "z+", down: "z-", left: "x-", right: "x+", toward: "y+", away: "y-" }[d];
+  }
+  function wallJog(s) { return !!(s.distance_cal && s.wall_x && s.wall_y); }
+  function startJog(btn) {
+    stopJog();
+    var dir = jogDir(btn);
+    if (!dir) return;
+    jogBtn = btn; btn.classList.add("held");
+    var tick = function () { send("jog", { dir: dir, speed: jogSpeed }, true); };
+    tick();
+    jogTimer = setInterval(tick, JOG_REPEAT_MS);
+  }
+  function stopJog() {
+    if (!jogTimer) return;
+    clearInterval(jogTimer); jogTimer = null;
+    if (jogBtn) jogBtn.classList.remove("held");
+    jogBtn = null;
+    send("jog_stop");
+  }
+  page.addEventListener("pointerdown", function (e) {
+    var b = e.target.closest("[data-jog]");
+    if (!b || b.disabled) return;
+    e.preventDefault();
+    try { b.setPointerCapture(e.pointerId); } catch (x) {}
+    startJog(b);
+  });
+  ["pointerup", "pointercancel", "lostpointercapture"].forEach(function (t) {
+    page.addEventListener(t, function () { stopJog(); });
+  });
+  window.addEventListener("blur", stopJog);
+  document.addEventListener("visibilitychange", function () { if (document.hidden) stopJog(); });
+
+  // --- rendering -----------------------------------------------------------------------------
+  function guard(node) {
+    var o = {};
+    Object.defineProperty(o, "innerHTML", { set: function (h) { if (node.__rsHtml !== h) { node.__rsHtml = h; node.innerHTML = h; } } });
+    return o;
+  }
+  function tag(node, cls, text) { node.className = "rs-tag " + cls; node.textContent = text; }
+  function cm(mm) { return (mm / 10).toFixed(1) + " см"; }
+  function fmtTime(s) { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2); }
+  function runDate(name) {
+    var m = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})/.exec(name || "");
+    return m ? m[3] + "." + m[2] + " " + m[4] + ":" + m[5] : name;
+  }
+  function check(ok, warn, text) {
+    return '<div class="rs-check ' + (ok ? "ok" : warn ? "warn" : "") + '"><span class="ic">' +
+      (ok ? "&#10003;" : warn ? "!" : "&middot;") + "</span><span>" + text + "</span></div>";
+  }
+  function bar(pct) { return '<div class="rs-bar"><i style="width:' + Math.max(0, Math.min(100, pct)) + '%"></i></div>'; }
+  function ax(cal, sgn) { return cal.axis + ((sgn > 0) ? "+" : "−"); }
+  function stepState(node, st) {
+    node.classList.toggle("done", st === "done"); node.classList.toggle("cur", st === "cur"); node.classList.toggle("locked", st === "locked");
+  }
+
+  function renderTile() {
+    if (!tile) return;
+    var s = state || {};
+    tile.classList.toggle("rs-on", open);
+    var moving = !!MOTION[s.state] || !!s.scan;
+    var dot = s.state === "FAULT" || s.status === "error" ? C.red :
+      s.status === "ready" ? (moving ? C.orange : C.green) : (s.status === "warming" || s.status === "connecting") ? C.orange : "#8b929d";
+    var d = tile.querySelector(".rs-dot");
+    if (d) d.style.background = dot;
+  }
+
+  function renderCoach() {
+    var s = state || {}, sc = s.scan;
+    if (!coachOn) return;
+    var body = guard($("rc-body")), foot = guard($("rc-foot"));
+    if (sc) {
+      $("rc-title").textContent = sc.kind === "autocal" ? "Автокалибровка" : sc.kind === "dry" ? "Сухой прогон" : "Скан";
+      body.innerHTML = "<div><b>" + sc.phase_ru + "</b>" + (sc.row ? " · ряд " + sc.row + " из " + sc.rows : "") + "</div>" +
+        '<div class="rs-muted">' + sc.done + " из " + sc.total + " · " + fmtTime(sc.elapsed_s) + "</div>" + bar(sc.total ? 100 * sc.done / sc.total : 0);
+      foot.innerHTML = '<button class="rs-b small" data-open>Rawshan</button><button class="rs-b small danger" data-cmd="stop">СТОП</button>';
+    } else {
+      var r = s.result;
+      $("rc-title").textContent = "Готово";
+      body.innerHTML = r ? "Скан готов за " + fmtTime(r.seconds) + (r.p05_mm != null ? '<div class="rs-muted">90%: ' + r.p05_mm + " … " + r.p95_mm + " мм</div>" : "") : "Завершено.";
+      foot.innerHTML = '<button class="rs-b small primary" data-open data-tab="results">Открыть результат</button>';
+    }
+  }
+
+  function shownResult(s) {
+    if (shownRun) for (var i = 0; i < runs.length; i++) if (runs[i].run === shownRun) return runs[i];
+    return s.result || (runs.length ? runs[0] : null);
+  }
+  function renderResult(s) {
+    var r = shownResult(s), box = $("rs-result");
+    var key = r ? r.run + (r.heightmap || "") : "";
+    if (box.getAttribute("data-key") === key) return;
+    box.setAttribute("data-key", key);
+    if (!r) { box.innerHTML = '<div class="rs-box"><div class="in rs-muted">Сканов ещё не было.</div></div>'; return; }
+    if (r.error) { box.innerHTML = '<div class="rs-box"><div class="in rs-err">Скан ' + runDate(r.run) + ": " + r.error + "</div></div>"; return; }
+    function kpi(id, label, value, sub) {
+      return '<div class="rs-kpi"' + (id ? ' id="' + id + '"' : "") + '><div class="l">' + label + '</div><div class="v">' + value +
+        '</div><div class="s">' + (sub || "&nbsp;") + "</div></div>";
+    }
+    box.innerHTML =
+      '<div class="rs-rhead"><span class="d">Скан ' + runDate(r.run) + "</span>" +
+      '<span class="rs-muted">' + (r.grid ? "сетка " + r.grid + " · " : "") + (r.frames ? r.frames + " кадров · " : "") +
+      (r.seconds != null ? fmtTime(r.seconds) : "") + "</span></div>" +
+      '<div class="rs-kpis">' +
+      kpi("", "Неровность стены", r.p05_mm != null ? r.p05_mm + " … +" + r.p95_mm + " мм" : "—", "90% поверхности" + (r.std_mm != null ? " · std " + r.std_mm + " мм" : "")) +
+      kpi("rs-k-layer", "Слой штукатурки", "…", "") +
+      kpi("rs-k-mat", "Материал", "…", "") +
+      kpi("rs-k-plumb", "Отвес (по роботу)", "…", "") +
+      kpi("rs-k-area", "Площадь", "…", r.area_mm ? "центры кадров: " + (r.area_mm[0] / 10).toFixed(0) + "×" + (r.area_mm[1] / 10).toFixed(0) + " см" : "") +
+      "</div>" +
+      '<div id="rs-fill-warn"></div>' +
+      (r.heightmap ?
+        '<div class="rs-pair">' +
+        '<div class="rs-box"><div class="h">Карта высот<span class="sp"></span><span style="font-weight:400;opacity:.85">красное — бугры, синее — ямы</span></div>' +
+        '<div class="in"><a href="' + r.heightmap + '" target="_blank" rel="noopener"><img src="' + r.heightmap + "?v=" +
+        encodeURIComponent(r.run) + '" alt="Карта высот"></a></div></div>' +
+        '<div class="rs-box"><div class="h">План штукатурки<span class="sp"></span><span style="font-weight:400;opacity:.85">мин. слой</span>' +
+        '<span class="rs-seg"><button data-layer="2">2</button><button data-layer="5">5</button><button data-layer="10">10 мм</button></span></div>' +
+        '<div class="in" id="rs-fill-img"><div class="rs-muted" style="padding:20px">Считаю…</div></div></div>' +
+        "</div>" +
+        '<div class="rs-muted">Гипсовая штукатурка, ~0.85 кг на 1 л слоя. Плоскость готовой стены — параллельно средней плоскости скана ' +
+        "(не по отвесу). Отвес считается по позам руки и замерам дистанции — верен, если основание робота стоит по уровню.</div>" : "");
+    fillKey = "";
+    if (r.heightmap) loadFill();
+  }
+  function setKpi(id, value, sub) {
+    var k = $(id);
+    if (k) { k.querySelector(".v").innerHTML = value; k.querySelector(".s").innerHTML = sub || "&nbsp;"; }
+  }
+  function loadFill() {
+    var r = shownResult(state || {});
+    page.querySelectorAll("[data-layer]").forEach(function (b) { b.classList.toggle("on", +b.getAttribute("data-layer") === fillLayer); });
+    if (!r || !$("rs-fill-img")) return;
+    var key = r.run + "/" + fillLayer;
+    if (key === fillKey) return;
+    fillKey = key;
+    setKpi("rs-k-layer", "…"); setKpi("rs-k-mat", "…");
+    fetch(API + "/fill?run=" + encodeURIComponent(r.run) + "&layer=" + fillLayer, { cache: "no-store" })
+      .then(function (x) { return x.json(); })
+      .then(function (f) {
+        if (fillKey !== key || !$("rs-fill-img")) return;
+        if (f.error) { $("rs-fill-img").innerHTML = '<div class="rs-err" style="padding:20px">' + f.error + "</div>"; return; }
+        setKpi("rs-k-layer", f.t_min_mm + " … " + f.t_max_mm + " мм", "в среднем " + f.t_mean_mm + " мм");
+        setKpi("rs-k-mat", f.litres + " л ≈ " + f.kg + " кг", f.kg_per_m2 + " кг/м²");
+        var ka = $("rs-k-area"); if (ka) ka.querySelector(".v").innerHTML = f.area_m2 + " м²";
+        var pl = f.plumb;
+        if (pl) setKpi("rs-k-plumb", Math.abs(pl.lean_mm_per_m).toFixed(1) + " мм/м " + (pl.lean_mm_per_m > 0 ? "от" : "на") + " робота",
+          "верх стены · ±" + pl.lean_se_mm_per_m + " мм/м (по " + pl.span_up_mm + " мм высоты)");
+        else setKpi("rs-k-plumb", "—", "нужен скан в 2+ ряда");
+        var warn = [];
+        if (f.protrusion_cm2 > 0) warn.push('<span class="rs-tag warn">Выступы ' + f.protrusion_cm2 + " см²: тоньше " + f.min_layer_mm +
+          " мм на ≤ " + f.protrusion_max_mm + " мм — срезать или принять тоньше (розовым)</span>");
+        if (f.thick_cm2 > 0) warn.push('<span class="rs-tag warn">Толще ' + f.max_layer_mm + " мм: " + f.thick_cm2 + " см² — в два слоя</span>");
+        $("rs-fill-warn").innerHTML = warn.length ? '<div class="rs-row" style="margin:0">' + warn.join("") + "</div>" : "";
+        $("rs-fill-img").innerHTML = '<a href="' + f.png_url + '" target="_blank" rel="noopener"><img src="' + f.png_url + "?v=" +
+          encodeURIComponent(key) + '" alt="Толщина слоя"></a>';
+      })["catch"](function () {
+        if (fillKey === key) { fillKey = ""; if ($("rs-fill-img")) $("rs-fill-img").innerHTML = '<div class="rs-err" style="padding:20px">Не удалось посчитать</div>'; }
+      });
+  }
+  function renderHistory(force) {
+    var box = $("rs-history");
+    var key = runs.map(function (r) { return r.run; }).join(",") + "|" + (shownRun || "");
+    if (!force && box.getAttribute("data-key") === key) return;
+    box.setAttribute("data-key", key);
+    if (!runs.length) { box.innerHTML = '<span class="rs-muted" style="padding:6px">Пока пусто.</span>'; return; }
+    var cur = shownResult(state || {});
+    box.innerHTML = runs.map(function (r) {
+      return '<button class="rs-run' + (cur && cur.run === r.run ? " on" : "") + '" data-run="' + r.run + '"><b>' + runDate(r.run) + "</b><br>" +
+        (r.grid ? "сетка " + r.grid + " · " : "") + (r.seconds != null ? fmtTime(r.seconds) : "") +
+        (r.p05_mm != null ? "<br>" + r.p05_mm + " … +" + r.p95_mm + " мм" : r.error ? '<br><span class="rs-err">ошибка</span>' : "") + "</button>";
+    }).join("");
+  }
+  function loadRuns() {
+    fetch(API + "/runs", { cache: "no-store" }).then(function (r) { return r.json(); })
+      .then(function (list) { runs = list || []; renderHistory(); renderResult(state || {}); })["catch"](function () {});
+  }
+
+  function manualLive(s) {
+    var cp = s.calib;
+    if (!cp) return "";
+    var travel = cp.travel_mm || 0, need = cp.need_travel_mm || 30, h = "";
+    if (cp.kind === "distance") {
+      h += '<div class="rs-sum">Джогом: <b>к стене и обратно</b> на 3–5 см, 2–3 раза.</div>';
+      h += check(travel >= need, false, "Ход " + travel.toFixed(0) + " из " + need + " мм" + (cp.axis ? " (ось " + cp.axis + ")" : "")) + bar(100 * travel / need);
+      var corrOk = cp.corr != null && Math.abs(cp.corr) >= cp.need_corr;
+      h += check(corrOk, cp.corr != null && !corrOk, "Дистанция меняется вместе с ходом" + (cp.corr != null ? " (" + Math.abs(cp.corr).toFixed(2) + ")" : ""));
+    } else {
+      var isX = cp.kind === "x", second = cp.phase === "waiting_second_move";
+      h += '<div class="rs-sum">' + (second ? "Короткий толчок <b>" + (isX ? "вправо" : "вверх") + "</b>." :
+        "Джогом: <b>" + (isX ? "влево-вправо" : "вверх-вниз") + "</b> на 2–3 см.") + "</div>";
+      h += check(travel >= need, false, "Ход " + travel.toFixed(0) + " из " + need + " мм" + (cp.axis ? " (ось " + cp.axis + ")" : "")) + bar(100 * travel / need);
+      h += check(second, false, "Последнее движение — " + (isX ? "вправо" : "вверх"));
+    }
+    if (cp.n > 10 && !cp.single_axis) h += check(false, true, "Двигаются сразу несколько осей — одной кнопкой");
+    return h;
+  }
+
+  function render() {
+    var s = state || {};
+    renderTile();
+    if (s.result && s.result.run !== lastResultRun) {
+      var fresh = lastResultRun !== null;   // the first state after page load is not "new"
+      lastResultRun = s.result.run; shownRun = null; loadRuns();
+      if (fresh && tab !== "results") { newResult = true; $("rs-new").classList.add("on"); }
+      if (!open && coachOn) renderCoach();
+    }
+    if (!open) {
+      if (s.scan && !coachOn) showCoach(true);
+      renderCoach();
+      return;
+    }
+    var ready = s.status === "ready";
+    var calibrating = s.state === "CALIBRATING" || !!s.wall_step;
+    var scanBusy = !!s.scan, holding = !!MOTION[s.state];
+    var busy = scanBusy || holding;
+
+    // top bar
+    var st = { ready: "подключено", warming: "прогрев камеры…", connecting: "подключение…", error: "ошибка подключения",
+               disconnected: "не подключено", offline: "нет связи с сервером" }[s.status] || (s.status || "—");
+    $("rs-conn").textContent = scanBusy ? (s.scan.kind === "autocal" ? "автокалибровка" : s.scan.kind === "dry" ? "сухой прогон" : "скан") +
+      " " + s.scan.done + "/" + s.scan.total : s.state === "FAULT" ? "ошибка удержания" : holding ? "удержание дистанции" : st;
+    $("rs-connect").style.display = ready ? "none" : "";
+    $("rs-connect").disabled = s.status === "connecting" || s.status === "warming";
+    $("rs-disconnect").style.display = ready ? "" : "none";
+    $("rs-disconnect").disabled = busy;
+
+    // camera overlay
+    $("rs-dist").innerHTML = (s.distance_mm != null ? cm(s.distance_mm) : "— см") + "<small>цель " + cm(s.target_mm || 260) + "</small>";
+    var ob = $("rs-obstacle"); ob.textContent = s.obstacle || ""; ob.style.display = s.obstacle ? "block" : "none";
+    var cs = $("rs-camstate");
+    if (!ready) tag(cs, "info", s.status === "warming" ? "прогрев…" : "камера не подключена"); else { cs.className = ""; cs.textContent = ""; }
+
+    // jog pad
+    var wj = wallJog(s);
+    $("jl-mode").innerHTML = wj ? "оси<br>стены" : "оси<br>базы";
+    var labels = wj ? { up: "вверх", down: "вниз", left: "влево", right: "вправо", toward: "к стене", away: "от стены" } :
+                      { up: "Z+", down: "Z−", left: "X−", right: "X+", toward: "Y+", away: "Y−" };
+    Object.keys(labels).forEach(function (k) { $("jl-" + k).textContent = labels[k]; });
+    var jogOk = ready && !busy;
+    page.querySelectorAll("[data-jog]").forEach(function (b) { b.disabled = !jogOk; });
+    if (!jogOk && jogTimer) stopJog();
+    $("rs-jognote").textContent = !ready ? "Подключитесь, чтобы двигать руку отсюда." : busy ? "Рука занята (скан/удержание)." :
+      wj ? "Держите кнопку — рука едет; отпустили — стоит." : "Пока нет калибровки — кнопки по осям базы робота.";
+    page.querySelectorAll("[data-speed]").forEach(function (b) { b.classList.toggle("on", +b.getAttribute("data-speed") === jogSpeed); });
+
+    // step 1: calibration
+    var calOk = !!s.calibrated, dc = s.distance_cal, wx = s.wall_x, wy = s.wall_y;
+    stepState($("rs-s1"), !ready ? "locked" : calOk ? "done" : "cur");
+    var t1 = $("rs-s1-tag");
+    if (scanBusy && s.scan.kind === "autocal") tag(t1, "warn", "идёт"); else if (calOk) tag(t1, "ok", "готово"); else { t1.className = ""; t1.textContent = ""; }
+    guard($("rs-cal-sum")).innerHTML = calOk ?
+      "К стене: <b>" + ax(dc, -dc.sign) + "</b> · вправо: <b>" + ax(wx, wx.sign) + "</b> · вверх: <b>" + ax(wy, wy.sign) + "</b>" +
+      (dc.correlation != null && Math.abs(dc.correlation) < 0.85 ? ' <span class="rs-tag warn">точность низкая</span>' : "") :
+      (s.saved_calibration ? 'Не откалибровано. Есть сохранённая от <b>' + s.saved_calibration.saved_at + "</b>." : "Не откалибровано.");
+    var autoArmed = Date.now() < autoArmUntil;
+    var ab = $("rs-auto");
+    ab.disabled = !ready || busy || calibrating;
+    ab.className = "rs-b wide " + (autoArmed ? "warn" : "primary");
+    ab.textContent = autoArmed ? "Подтвердить: рука сдвинется на 15 мм" : (calOk ? "Автокалибровка заново" : "Автокалибровка");
+    $("rs-load").disabled = !ready || busy || !s.saved_calibration;
+    guard($("rs-autoprog")).innerHTML = scanBusy && s.scan.kind === "autocal" ?
+      '<div class="rs-muted">Ось ' + (s.scan.done + 1) + " из 3: " + s.scan.phase_ru + "</div>" + bar(100 * s.scan.done / 3) : "";
+    page.querySelectorAll('#rs-manual [data-cmd^="cal_"]').forEach(function (b) {
+      var isAct = b.getAttribute("data-cmd") === "cal_confirm" || b.getAttribute("data-cmd") === "cal_cancel";
+      b.disabled = !ready || busy || (isAct ? !calibrating : calibrating);
+    });
+    $("rs-man-act").style.display = calibrating ? "" : "none";
+    if (calibrating) $("rs-manual").open = true;
+    guard($("rs-man-live")).innerHTML = calibrating ? manualLive(s) : "";
+    $("rs-man-ok").className = "rs-b " + (s.calib && s.calib.ok ? "success" : "primary");
+    $("rs-save").disabled = !ready || !calOk || busy;
+    var hs = $("rs-hold-state");
+    tag(hs, s.state === "FAULT" ? "err" : holding ? "warn" : s.state === "READY" ? "ok" : "info",
+      { IDLE: "нет калибровки", CALIBRATING: "калибровка", READY: "готово", RUNNING: "держит дистанцию", RECOVERING: "поиск стены",
+        AVOIDING: "уход от препятствия", FAULT: "ошибка: " + (s.fault_reason || "") }[s.state] || (s.state || "—"));
+    $("rs-hold").disabled = !ready || s.state !== "READY" || scanBusy;
+    $("rs-reset").style.display = s.state === "FAULT" ? "" : "none";
+
+    // step 2: area
+    var c = s.corners || [null, null], planOk = !!s.plan;
+    stepState($("rs-s2"), !ready || !calOk ? "locked" : planOk ? "done" : "cur");
+    var t2 = $("rs-s2-tag");
+    if (planOk) tag(t2, "ok", s.plan.cols + "×" + s.plan.rows); else { t2.className = ""; t2.textContent = ""; }
+    [1, 2].forEach(function (n) {
+      var btn = $("rs-c" + n);
+      btn.disabled = !ready || !calOk || busy;
+      btn.className = "rs-b" + (c[n - 1] ? " success" : (!c[0] && n === 1) || (c[0] && !c[1] && n === 2) ? " primary" : "");
+      $("rs-c" + n + "s").textContent = c[n - 1] ? "задан — нажать ещё раз, чтобы переписать" : "не задан";
+    });
+    page.querySelectorAll("[data-ov]").forEach(function (b) {
+      b.classList.toggle("on", Math.abs(+b.getAttribute("data-ov") - (s.overlap || 0.65)) < 0.01);
+      b.disabled = scanBusy;
+    });
+    var plan = s.plan;
+    guard($("rs-plan")).innerHTML = s.plan_error ? '<span class="rs-err">' + s.plan_error + "</span>" :
+      plan ? "Сетка <b>" + plan.cols + "×" + plan.rows + "</b> = " + plan.frames + " кадров · область <b>" + plan.span_x_mm + "×" +
+        plan.span_y_mm + "</b> мм (по центру камеры) · ≈ <b>" + fmtTime(plan.estimate_s) + "</b>" :
+        '<span class="rs-muted">Задайте оба угла.</span>';
+
+    // step 3: scan
+    stepState($("rs-s3"), !ready || !planOk ? "locked" : scanBusy && s.scan.kind !== "autocal" ? "cur" : s.result ? "done" : "cur");
+    var t3 = $("rs-s3-tag");
+    if (scanBusy && s.scan.kind !== "autocal") tag(t3, "warn", s.scan.done + "/" + s.scan.total); else { t3.className = ""; t3.textContent = ""; }
+    $("rs-dry").disabled = $("rs-scan").disabled = !ready || !planOk || busy;
+    var sc = s.scan;
+    guard($("rs-progress")).innerHTML = sc && sc.kind !== "autocal" ?
+      "<b style=\"color:#fff\">" + (sc.kind === "dry" ? "Сухой прогон" : "Скан") + ": " + sc.phase_ru + "</b>" +
+      (sc.row ? " · ряд " + sc.row + " из " + sc.rows : "") + " · " + (sc.kind === "dry" ? "точка " : "кадр ") + sc.done + " из " +
+      sc.total + " · " + fmtTime(sc.elapsed_s) + bar(sc.total ? 100 * sc.done / sc.total : 0) +
+      '<div class="rs-muted">Не сворачивайте вкладку — без связи со страницей рука остановится.</div>' :
+      "Сухой прогон проезжает точки медленно, без съёмки — для проверки маршрута.";
+
+    var last = s.result || (runs.length ? runs[0] : null);
+    guard($("rs-last")).innerHTML = last && !(sc && sc.kind !== "autocal") ?
+      '<div class="rs-last"><span class="rs-tag ' + (last.error ? "err" : "ok") + '">' + (s.result ? "Готов" : "Последний") + " · " +
+      runDate(last.run) + "</span>" + (last.p05_mm != null ? '<span class="rs-muted">' + last.p05_mm + " … +" + last.p95_mm + " мм</span>" : "") +
+      '<span style="flex:1"></span><button class="rs-b small primary" data-tab="results">Результаты &rarr;</button></div>' : "";
+    renderResult(s);
+    guard($("rs-msgs")).innerHTML = (s.messages || []).slice(-8).reverse().map(function (m) {
+      return '<div class="rs-msg ' + m.level + '">' + m.t + "  " + String(m.text).replace(/</g, "&lt;") + "</div>";
+    }).join("") || '<span class="rs-muted">—</span>';
+  }
+
+  var pollTimer = null;
+  function poll() {
+    clearTimeout(pollTimer);
+    fetch(API + "/state", { cache: "no-store" }).then(function (r) { return r.json(); })
+      .then(function (s) { state = s; render(); })
+      ["catch"](function () { state = { status: "offline" }; render(); })
+      .then(function () { pollTimer = setTimeout(poll, (open || coachOn) ? 300 : 1500); });
+  }
+
+  // Heartbeat: the server stops the arm if this goes quiet while it drives the arm.
+  setInterval(function () { fetch(API + "/heartbeat", { method: "POST" })["catch"](function () {}); }, 1000);
+
+  function attach() { document.body.appendChild(root); setTab("scan"); placeTile(); poll(); }
+  if (document.body) attach(); else document.addEventListener("DOMContentLoaded", attach);
+})();

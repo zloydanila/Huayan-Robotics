@@ -28,7 +28,41 @@ from pyorbbecsdk import OBDepthPrecisionLevel
 from ferret_camera import FerretCamera, Intrinsics
 
 
-def average_depth_frames(cam: FerretCamera, n_frames: int, warmup_seconds: float = 8.0):
+def _reject_glitched_frames(depth_stack: np.ndarray, max_bad_fraction: float = 0.15,
+                             glitch_mm: float = 50.0) -> np.ndarray:
+    """Flags whole frames as glitched and excludes them from averaging.
+
+    Observed on live preview: depth occasionally flashes solid red (near-zero
+    bogus distance) for a single frame, then recovers -- a transient sensor/
+    USB sync glitch, not a real measurement. A plain running-mean average
+    can't detect this (no way to compare a frame against "the rest" without
+    first collecting them all), so this takes the whole (n_frames, h, w)
+    stack, computes a per-pixel median across frames as a robust reference
+    (median tolerates a few bad frames per pixel, unlike mean), and discards
+    any frame where too large a fraction of its valid pixels disagree with
+    that reference by more than glitch_mm.
+
+    Returns a boolean mask of shape (n_frames,): True = keep this frame.
+    """
+    n_frames = depth_stack.shape[0]
+    valid = depth_stack > 0
+    median_ref = np.median(np.where(valid, depth_stack, np.nan), axis=0)
+
+    keep = np.ones(n_frames, dtype=bool)
+    for i in range(n_frames):
+        frame_valid = valid[i]
+        if not frame_valid.any():
+            keep[i] = False
+            continue
+        diff = np.abs(depth_stack[i][frame_valid] - median_ref[frame_valid])
+        bad_fraction = np.nanmean(diff > glitch_mm)
+        if bad_fraction > max_bad_fraction:
+            keep[i] = False
+    return keep
+
+
+def average_depth_frames(cam: FerretCamera, n_frames: int, warmup_seconds: float = 8.0,
+                          reject_glitches: bool = True):
     """Captures n_frames depth maps (camera assumed static) and averages them
     pixel-wise, ignoring invalid (0) pixels per-pixel rather than dragging the
     mean toward zero. Reduces the sensor's per-pixel temporal noise, which is
@@ -41,6 +75,10 @@ def average_depth_frames(cam: FerretCamera, n_frames: int, warmup_seconds: float
     returns the color frame from the last capture in the series (color isn't
     averaged -- only depth/IR benefit from this, color noise isn't the
     bottleneck here and the scene is static anyway).
+
+    If reject_glitches, whole frames hit by a transient sensor glitch (see
+    _reject_glitched_frames()) are excluded before averaging instead of
+    silently corrupting the mean on affected pixels.
     """
     print(f"Warming up ({warmup_seconds:.1f}s -- Ferret's IR projector needs time to reach full depth coverage)...")
     warmup_deadline = time.time() + warmup_seconds
@@ -48,8 +86,7 @@ def average_depth_frames(cam: FerretCamera, n_frames: int, warmup_seconds: float
         cam.read(timeout_ms=500)
 
     h, w = cam.intrinsics.height, cam.intrinsics.width
-    accum = np.zeros((h, w), dtype=np.float64)
-    valid_count = np.zeros((h, w), dtype=np.int32)
+    depth_stack = np.zeros((n_frames, h, w), dtype=np.float64)
     ir_accum = np.zeros((h, w), dtype=np.float64)
     last_color_bgr = None
 
@@ -59,26 +96,34 @@ def average_depth_frames(cam: FerretCamera, n_frames: int, warmup_seconds: float
         frame = cam.read(timeout_ms=500)
         if frame is None:
             continue
-        depth = frame.depth_mm.astype(np.float64)
-        mask = depth > 0
-        accum[mask] += depth[mask]
-        valid_count[mask] += 1
+        depth_stack[captured] = frame.depth_mm.astype(np.float64)
         ir_accum += frame.ir_gray.astype(np.float64)
         last_color_bgr = frame.color_bgr
         captured += 1
         if captured % 10 == 0:
             print(f"  {captured}/{n_frames}")
 
+    if reject_glitches:
+        keep = _reject_glitched_frames(depth_stack)
+        n_rejected = (~keep).sum()
+        if n_rejected > 0:
+            print(f"Rejected {n_rejected}/{n_frames} glitched frame(s) before averaging.")
+        depth_stack = depth_stack[keep]
+
+    valid = depth_stack > 0
+    valid_count = valid.sum(axis=0)
+    accum = np.where(valid, depth_stack, 0).sum(axis=0)
+
     # float32, not uint16: depth may carry sub-mm precision if FerretCamera
     # was opened with a finer OB_PROP_DEPTH_PRECISION_LEVEL_INT than the
     # 1mm default (see ferret_camera.py's get_depth_scale() handling) --
     # rounding to uint16 here would silently throw that precision away.
     averaged = np.zeros((h, w), dtype=np.float32)
-    valid = valid_count > 0
-    averaged[valid] = (accum[valid] / valid_count[valid]).astype(np.float32)
+    has_valid = valid_count > 0
+    averaged[has_valid] = (accum[has_valid] / valid_count[has_valid]).astype(np.float32)
     ir_averaged = (ir_accum / captured).astype(np.uint8)
 
-    coverage = valid.sum() / valid.size * 100
+    coverage = has_valid.sum() / has_valid.size * 100
     print(f"Averaging done. Pixel coverage with >=1 valid sample: {coverage:.1f}%")
     return averaged, last_color_bgr, ir_averaged
 
