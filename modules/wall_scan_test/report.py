@@ -79,4 +79,32 @@ def build_report(folder: str, title: str, subtitle: str, layer_mm: float = 5.0, 
         pdf.savefig(fig)
         fig.savefig(os.path.join(folder, "report.png"), dpi=80)   # preview of the same page
         plt.close(fig)
+
+        # page 2: small defects (big shape removed), full width -- details need the size
+        from relief import save_relief_png
+        ri = save_relief_png(folder)
+        fig = plt.figure(figsize=(11.69, 8.27))
+        fig.text(0.04, 0.95, "Мелкие неровности", fontsize=20, weight="bold")
+        fig.text(0.04, 0.915, title + " · " + subtitle, fontsize=11, color="#555")
+        fig.text(0.04, 0.875, f"Ямы до {ri['dip_mm']:+.1f} мм, бугры до {ri['bump_mm']:+.1f} мм "
+                              f"(без крупной формы стены: выпуклостей, ступенек, завала)", fontsize=11)
+        notes = ["Видны ямки, бугорки, трещины и их кромки глубиной от ~0.3 мм и шириной до ~3 см "
+                 f"(крупная форма вычтена скользящей медианой по окну {ri['window_mm']:.0f} мм)."]
+        if ri.get("edge_cm2"):
+            notes.append(f"Серое ({ri['edge_cm2']} см²) — край крупной ступеньки/выпуклости, его глубина на первой странице.")
+        notes.append("Стена или след сшивки? Переснимите то же место со сдвигом области: деталь стены останется на месте, "
+                     "след сшивки переедет вместе с краями кадров.")
+        import textwrap
+        y = 0.84
+        for n in notes:
+            for k, line in enumerate(textwrap.wrap(n, 115)):
+                fig.text(0.04 if k == 0 else 0.052, y, ("• " if k == 0 else "") + line, fontsize=9.5, color="#555")
+                y -= 0.026
+        ax = fig.add_axes([0.04, 0.03, 0.92, y - 0.05])
+        ax.imshow(plt.imread(os.path.join(folder, ri["png"])))
+        ax.set_axis_off()
+        fig.text(0.96, 0.015, "Rawshan · " + time.strftime("%Y-%m-%d %H:%M"), fontsize=8, color="#888", ha="right")
+        pdf.savefig(fig)
+        fig.savefig(os.path.join(folder, "report_p2.png"), dpi=80)
+        plt.close(fig)
     return out
