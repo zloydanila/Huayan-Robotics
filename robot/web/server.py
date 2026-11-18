@@ -274,6 +274,35 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
             return _wall_error(e)
         return JSONResponse(dict(out, png_url=f"/rawshan/walls/{wid}/{out['png']}"), headers={"Cache-Control": "no-store"})
 
+    @app.get("/rawshan/api/relief")
+    async def api_relief(run: str = "", wall: str = ""):
+        """Small-detail map (big shape removed) of a scan or a wall; cached as relief.png."""
+        from relief import save_relief_png
+        if run:
+            if not RUN_NAME_RE.match(run) or not os.path.isdir(os.path.join(RUNS_DIR, run)):
+                return JSONResponse({"error": "нет такого скана"}, status_code=404)
+            folder, base = os.path.join(RUNS_DIR, run), f"/rawshan/runs/{run}/"
+        elif wall:
+            import wall_project as WP
+            try:
+                folder, base = WP._wall_dir(wall), f"/rawshan/walls/{wall}/"
+            except ValueError as e:
+                return JSONResponse({"error": str(e)}, status_code=400)
+        else:
+            return JSONResponse({"error": "укажите run или wall"}, status_code=400)
+        png = os.path.join(folder, "relief.png")
+        hm = os.path.join(folder, "heightmap.npz")
+        try:
+            if not os.path.isfile(png) or (os.path.isfile(hm) and os.path.getmtime(hm) > os.path.getmtime(png)):
+                info = await asyncio.to_thread(save_relief_png, folder)
+            else:
+                info = {"png": "relief.png"}
+        except Exception as e:
+            log.exception("relief failed")
+            return JSONResponse({"error": str(e)}, status_code=400)
+        return JSONResponse(dict(info, png_url=base + "relief.png", v=int(os.path.getmtime(png))),
+                            headers={"Cache-Control": "no-store"})
+
     @app.get("/rawshan/api/report")
     async def api_report(run: str = "", wall: str = "", layer: float = 5.0):
         """One-page PDF of a scan (?run=) or a wall (?wall=), same numbers as the page."""

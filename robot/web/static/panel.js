@@ -30,6 +30,8 @@
   var state = {}, runs = [], lastResultRun = null;
   var jogSpeed = 20;
   try { jogSpeed = +localStorage.getItem("rawshan.jog.speed") || 20; } catch (e) {}
+  var mapMode = "shape";                              // heightmap view: "shape" (whole wall) | "detail" (small defects)
+  try { mapMode = localStorage.getItem("rawshan.map.mode") === "detail" ? "detail" : "shape"; } catch (e) {}
   var fillLayer = 5, shownRun = null, fillKey = "";   // plaster plan: min layer (mm), scan picked in history
   var tab = "scan", newResult = false;                // page tab: "scan" | "results"
   try { fillLayer = +localStorage.getItem("rawshan.fill.layer") || 5; } catch (e) {}
@@ -537,15 +539,16 @@
         kpiBox("rs-wk-relief", "Неровность стены", r.p05_mm + " … +" + r.p95_mm + " мм", "90% поверхности · std " + r.std_mm + " мм") +
         kpiBox("rs-wk-layer", "Слой штукатурки", "…", "") + kpiBox("rs-wk-mat", "Материал", "…", "") +
         kpiBox("rs-wk-area", "Размер", (r.size_mm[0] / 10).toFixed(0) + "×" + (r.size_mm[1] / 10).toFixed(0) + " см", "") + "</div>" +
-        '<div class="rs-pair"><div class="rs-box"><div class="h">Карта высот стены</div><div class="in"><a href="' + r.heightmap + '" target="_blank" rel="noopener">' +
-        '<img src="' + r.heightmap + "?v=" + encodeURIComponent(r.updated) + '" alt=""></a></div></div>' +
+        '<div class="rs-pair"><div class="rs-box"><div class="h">Карта высот стены<span class="sp"></span>' + mapModeSeg() + '</div>' +
+        '<div class="in" id="rs-wmap" data-src="wall=' + encodeURIComponent(w.id) + '" data-shape="' + r.heightmap + "?v=" +
+        encodeURIComponent(r.updated) + '"></div></div>' +
         '<div class="rs-box"><div class="h">План штукатурки<span class="sp"></span><span style="font-weight:400;opacity:.85">мин. слой</span><span class="rs-seg">' +
         [2, 5, 10].map(function (l) { return '<button data-wlayer="' + l + '"' + (l === fillLayer ? ' class="on"' : "") + ">" + l + (l === 10 ? " мм" : "") + "</button>"; }).join("") +
         '</span></div><div class="in" id="rs-wfill"><div class="rs-muted" style="padding:20px">Считаю…</div></div></div></div>' : "");
     var mv = $("rs-wmoved");
     if (mv) mv.addEventListener("change", function () { $("rs-wwhere").style.display = mv.checked ? "" : "none"; });
     wallFillKey = "";
-    if (r) loadWallFill();
+    if (r) { loadWallFill(); showMap("rs-wmap"); }
   }
   function setWKpi(id, v, s) { var k = $(id); if (k) { k.querySelector(".v").innerHTML = v; k.querySelector(".s").innerHTML = s || "&nbsp;"; } }
   function loadWallFill() {
@@ -621,6 +624,12 @@
     if (fl) { fillLayer = +fl.getAttribute("data-layer"); try { localStorage.setItem("rawshan.fill.layer", fillLayer); } catch (x) {} loadFill(); }
     var pick = e.target.closest("[data-run]");
     if (pick) { e.preventDefault(); shownRun = pick.getAttribute("data-run"); renderResult(state || {}); renderHistory(true); }
+    var mm = e.target.closest("[data-mapmode]");
+    if (mm) {
+      mapMode = mm.getAttribute("data-mapmode");
+      try { localStorage.setItem("rawshan.map.mode", mapMode); } catch (x) {}
+      showMap(tab === "wall" ? "rs-wmap" : "rs-map");
+    }
     var rp = e.target.closest("[data-report]");
     if (rp) { e.preventDefault(); window.open(API + "/report?" + rp.getAttribute("data-report") + "&layer=" + fillLayer, "_blank"); }
     var tb = e.target.closest("[data-tab]");
@@ -754,9 +763,9 @@
       '<div id="rs-fill-warn"></div>' +
       (r.heightmap ?
         '<div class="rs-pair">' +
-        '<div class="rs-box"><div class="h">Карта высот<span class="sp"></span><span style="font-weight:400;opacity:.85">красное — бугры, синее — ямы</span></div>' +
-        '<div class="in"><a href="' + r.heightmap + '" target="_blank" rel="noopener"><img src="' + r.heightmap + "?v=" +
-        encodeURIComponent(r.run) + '" alt="Карта высот"></a></div></div>' +
+        '<div class="rs-box"><div class="h">Карта высот<span class="sp"></span>' + mapModeSeg() + '</div>' +
+        '<div class="in" id="rs-map" data-src="run=' + encodeURIComponent(r.run) + '" data-shape="' + r.heightmap + "?v=" +
+        encodeURIComponent(r.run) + '"></div></div>' +
         '<div class="rs-box"><div class="h">План штукатурки<span class="sp"></span><span style="font-weight:400;opacity:.85">мин. слой</span>' +
         '<span class="rs-seg"><button data-layer="2">2</button><button data-layer="5">5</button><button data-layer="10">10 мм</button></span></div>' +
         '<div class="in" id="rs-fill-img"><div class="rs-muted" style="padding:20px">Считаю…</div></div></div>' +
@@ -764,7 +773,32 @@
         '<div class="rs-muted">Гипсовая штукатурка, ~0.85 кг на 1 л слоя. Плоскость готовой стены — параллельно средней плоскости скана ' +
         "(не по отвесу). Отвес считается по позам руки и замерам дистанции — верен, если основание робота стоит по уровню.</div>" : "");
     fillKey = "";
-    if (r.heightmap) loadFill();
+    if (r.heightmap) { loadFill(); showMap("rs-map"); }
+  }
+  function mapModeSeg() {
+    return '<span class="rs-seg"><button data-mapmode="shape"' + (mapMode === "shape" ? ' class="on"' : "") + '>вся форма</button>' +
+      '<button data-mapmode="detail"' + (mapMode === "detail" ? ' class="on"' : "") + '>мелкие неровности</button></span>';
+  }
+  function showMap(id) {
+    var box = $(id);
+    if (!box) return;
+    page.querySelectorAll("[data-mapmode]").forEach(function (b) { b.classList.toggle("on", b.getAttribute("data-mapmode") === mapMode); });
+    if (mapMode === "shape") {
+      var u = box.getAttribute("data-shape");
+      box.innerHTML = '<a href="' + u + '" target="_blank" rel="noopener"><img src="' + u + '" alt=""></a>' +
+        '<div class="rs-muted" style="margin-top:4px">Красное — бугры, синее — ямы относительно средней плоскости.</div>';
+      return;
+    }
+    box.innerHTML = '<div class="rs-muted" style="padding:20px">Считаю мелкие неровности…</div>';
+    var q = box.getAttribute("data-src");
+    fetch(API + "/relief?" + q, { cache: "no-store" }).then(function (x) { return x.json(); }).then(function (f) {
+      if (!$(id) || $(id).getAttribute("data-src") !== q || mapMode !== "detail") return;
+      if (f.error) { $(id).innerHTML = '<div class="rs-err" style="padding:20px">' + f.error + "</div>"; return; }
+      var u = f.png_url + "?v=" + f.v;
+      $(id).innerHTML = '<a href="' + u + '" target="_blank" rel="noopener"><img src="' + u + '" alt=""></a>' +
+        '<div class="rs-muted" style="margin-top:4px">Крупная форма (выпуклости, ступеньки, завал) убрана — видны ямки и бугорки ' +
+        'от ~0.3 мм размером до ~3 см. Прямые полосы на стыках кадров до ~0.5–0.8 мм — следы сшивки, не стена.</div>';
+    })["catch"](function () {});
   }
   function setKpi(id, value, sub) {
     var k = $(id);
