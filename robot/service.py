@@ -58,7 +58,7 @@ from run_wall_scan import (  # noqa: E402
 )
 
 RUNS_DIR = os.path.join(_MODULES, "wall_scan_test", "tests", "debug_runs")
-MOVE_TO_START_SPEED_MM_S = 50.0
+MOVE_TO_START_SPEED_MM_S = 30.0
 DRY_RUN_SPEED_MM_S = 30.0
 APPROACH_STABLE_FRAMES = 15
 APPROACH_TIMEOUT_S = 60.0
@@ -66,7 +66,9 @@ JOG_MIN_SPEED, JOG_MAX_SPEED = 2.0, 60.0
 JOG_WATCHDOG_S = 0.3  # SpeedL runtime for jog commands: release / lost connection -> the controller stops by itself
 # Jog wall guard: towards the wall the speed is capped to (gap - STOP) * SLOW_PER_MM (never below NEAR_SPEED),
 # so 50 mm/s is allowed from ~22 cm out and it's a crawl at the end; at STOP the move is refused.
-SHIFT_MAX_MM = 300.0      # "shift area" buttons: max shift per click
+SHIFT_MAX_MM = 300.0      # "shift area" buttons: max TOTAL shift from the marked corners
+LONG_MOVE_MM = 150.0      # dry run / scan whose first leg is longer than this needs a second click
+CONFIRM_WINDOW_S = 10.0
 JOG_STOP_MM = 170.0      # also the nearest distance the camera still measures reliably
 JOG_SLOW_PER_MM = 1.0     # mm/s of allowed speed per mm of gap beyond JOG_STOP_MM
 JOG_NEAR_SPEED = 5.0
@@ -127,6 +129,8 @@ class RawshanService:
         self._jog: Optional[dict] = None       # live jog (axis, sign, towards, until)
         self._jog_warned = 0.0
         self._jog_blocked = None               # (axis, sign) found to close on the wall before calibration
+        self._shift = [0.0, 0.0]               # total "shift area" since the corners were marked (mm)
+        self._confirm = None                   # pending long first move: dict(kind, dist_mm, until)
         self._update_snapshot(None, None, "")
 
     # --- public API (any thread) ------------------------------------------------
@@ -306,6 +310,9 @@ class RawshanService:
             calibrated=self._fully_calibrated(),
             corners=[None if p is None else [round(float(v), 1) for v in p[:3]] for p in self._corners],
             overlap=self._overlap,
+            shift_mm=[round(self._shift[0]), round(self._shift[1])],
+            confirm=(dict(kind=self._confirm["kind"], dist_cm=round(self._confirm["dist_mm"] / 10))
+                     if self._confirm and time.monotonic() < self._confirm["until"] else None),
             plan=None if self._plan is None else dict(
                 cols=self._plan.cols, rows=self._plan.rows, frames=self._plan.frames,
                 span_x_mm=round(self._plan.span_x_mm), span_y_mm=round(self._plan.span_y_mm),
@@ -407,11 +414,15 @@ class RawshanService:
         n = 1 if int(n) == 1 else 2
         pose = self.arm.read_tcp_pose().as_tuple()
         self._corners[n - 1] = pose
+        self._shift = [0.0, 0.0]
+        self._confirm = None
         self._replan()
         self._msg(f"Угол {n} отмечен")
 
     def _cmd_corners_clear(self):
         self._corners = [None, None]
+        self._shift = [0.0, 0.0]
+        self._confirm = None
         self._replan()
 
     def _cmd_shift_area(self, dx: float = 0.0, dy: float = 0.0):
@@ -424,7 +435,13 @@ class RawshanService:
             raise RuntimeError("сначала задайте оба угла")
         if not self._fully_calibrated():
             raise RuntimeError("нужна калибровка")
-        dx, dy = float(np.clip(dx, -SHIFT_MAX_MM, SHIFT_MAX_MM)), float(np.clip(dy, -SHIFT_MAX_MM, SHIFT_MAX_MM))
+        dx, dy = float(dx), float(dy)
+        tx, ty = self._shift[0] + dx, self._shift[1] + dy
+        if abs(tx) > SHIFT_MAX_MM + 1e-6 or abs(ty) > SHIFT_MAX_MM + 1e-6:
+            raise RuntimeError(f"дальше {SHIFT_MAX_MM / 10:.0f} см от отмеченных углов сдвигать нельзя -- "
+                               "для дальнего участка отметьте углы заново")
+        self._shift = [tx, ty]
+        self._confirm = None
         wx, wy = self.wall_cal.x, self.wall_cal.y
         new = []
         for c in self._corners:
@@ -439,7 +456,9 @@ class RawshanService:
             parts.append(f"{'вправо' if dx > 0 else 'влево'} на {abs(dx) / 10:.0f} см")
         if dy:
             parts.append(f"{'вверх' if dy > 0 else 'вниз'} на {abs(dy) / 10:.0f} см")
-        self._msg("Область сдвинута " + " и ".join(parts) + " -- сначала «Сухой прогон», потом «Скан»")
+        self._msg("Область сдвинута " + " и ".join(parts) +
+                  f" (всего от углов: вбок {self._shift[0] / 10:+.0f} см, вверх {self._shift[1] / 10:+.0f} см)"
+                  " -- сначала «Сухой прогон», потом «Скан»")
 
     def _cmd_set_overlap(self, value: float = OVERLAP_FRACTION):
         v = float(value)
@@ -464,6 +483,15 @@ class RawshanService:
             raise RuntimeError("сначала отметьте оба угла области" + (f" ({self._plan_error})" if self._plan_error else ""))
         if self.controller.state not in (STATE_READY, STATE_RUNNING):
             raise RuntimeError("удержание в ошибке или калибровка не завершена")
+        cur = self.arm.read_tcp_pose().as_tuple()
+        dist = float(np.linalg.norm(np.subtract(self._plan.start_pose[:3], cur[:3])))
+        c = self._confirm
+        if dist > LONG_MOVE_MM and not (c and c["kind"] == kind and time.monotonic() < c["until"]):
+            self._confirm = dict(kind=kind, dist_mm=dist, until=time.monotonic() + CONFIRM_WINDOW_S)
+            self._msg(f"Рука уедет на {dist / 10:.0f} см в угол 1. Проверьте, что путь свободен, и нажмите кнопку "
+                      f"ещё раз в течение {CONFIRM_WINDOW_S:.0f} с", "warn")
+            return
+        self._confirm = None
         self.heartbeat()
         self.arm.stop()
         self.controller.state = STATE_READY

@@ -282,7 +282,8 @@
       '<div class="rs-sum" id="rs-plan">—</div>' +
       '<div class="rs-row" id="rs-shift"><span class="rs-muted">Соседний участок — сдвинуть область:</span>' +
       '<span class="rs-seg"><button data-shift="-100,0">&larr; 10 см</button><button data-shift="100,0">10 см &rarr;</button>' +
-      '<button data-shift="0,100">&uarr; 10 см</button><button data-shift="0,-100">&darr; 10 см</button></span></div>') +
+      '<button data-shift="0,100">&uarr; 10 см</button><button data-shift="0,-100">&darr; 10 см</button></span>' +
+      '<span class="rs-muted" id="rs-shift-tot"></span></div>') +
     step(3, "rs-s3", "Скан",
       '<div class="rs-row"><button class="rs-b" data-cmd="dry_run" id="rs-dry">Сухой прогон</button>' +
       '<button class="rs-b primary wide" data-cmd="scan" id="rs-scan">Скан</button></div>' +
@@ -924,6 +925,9 @@
       $("rs-c" + n + "s").textContent = c[n - 1] ? "задан — нажать ещё раз, чтобы переписать" : "не задан";
     });
     $("rs-shift").style.display = c[0] && c[1] ? "" : "none";
+    var sm = s.shift_mm || [0, 0];
+    $("rs-shift-tot").textContent = sm[0] || sm[1] ? "сейчас: вбок " + (sm[0] > 0 ? "+" : "") + sm[0] / 10 + " см, вверх " +
+      (sm[1] > 0 ? "+" : "") + sm[1] / 10 + " см (макс. ±30)" : "";
     page.querySelectorAll("[data-shift]").forEach(function (b) { b.disabled = scanBusy; });
     page.querySelectorAll("[data-ov]").forEach(function (b) {
       b.classList.toggle("on", Math.abs(+b.getAttribute("data-ov") - (s.overlap || 0.65)) < 0.01);
@@ -940,6 +944,12 @@
     var t3 = $("rs-s3-tag");
     if (scanBusy && s.scan.kind !== "autocal") tag(t3, "warn", s.scan.done + "/" + s.scan.total); else { t3.className = ""; t3.textContent = ""; }
     $("rs-dry").disabled = $("rs-scan").disabled = !ready || !planOk || busy;
+    // long first move: the server asked for a second click -- make the button say so
+    var cf = s.confirm;
+    $("rs-dry").className = "rs-b" + (cf && cf.kind === "dry" ? " warn" : "");
+    $("rs-dry").textContent = cf && cf.kind === "dry" ? "Подтвердить: рука уедет на " + cf.dist_cm + " см" : "Сухой прогон";
+    $("rs-scan").className = "rs-b wide " + (cf && cf.kind === "scan" ? "warn" : "primary");
+    $("rs-scan").textContent = cf && cf.kind === "scan" ? "Подтвердить: рука уедет на " + cf.dist_cm + " см" : "Скан";
     var sc = s.scan;
     guard($("rs-progress")).innerHTML = sc && sc.kind !== "autocal" ?
       "<b style=\"color:#fff\">" + (sc.kind === "dry" ? "Сухой прогон" : "Скан") + ": " + sc.phase_ru + "</b>" +
