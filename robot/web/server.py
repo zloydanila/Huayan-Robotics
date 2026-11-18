@@ -56,6 +56,7 @@ JOG_DIRECTIONS = {"x+", "x-", "y+", "y-", "z+", "z-", "toward", "away", "left", 
 WALL_SCAN_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                              "modules", "wall_scan_test")
 RUNS_DIR = os.path.join(WALL_SCAN_DIR, "tests", "debug_runs")
+WALLS_DIR = os.path.join(WALL_SCAN_DIR, "tests", "walls")
 RUN_NAME_RE = re.compile(r"^\d{8}_\d{6}$")
 FILL_LAYERS_MM = (2.0, 5.0, 10.0)
 sys.path.insert(0, WALL_SCAN_DIR)  # fill_plan.py, wall_heightmap.py
@@ -135,11 +136,20 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
     app.mount("/rawshan/static", StaticFiles(directory=STATIC_DIR), name="rawshan-static")
     os.makedirs(RUNS_DIR, exist_ok=True)
     app.mount("/rawshan/runs", StaticFiles(directory=RUNS_DIR), name="rawshan-runs")  # scan results (heightmap.png, ...)
+    os.makedirs(WALLS_DIR, exist_ok=True)
+    app.mount("/rawshan/walls", StaticFiles(directory=WALLS_DIR), name="rawshan-walls")  # merged walls
 
     # --- Rawshan API (must be registered before the catch-all pass-through) ---
 
     def _service(request: Request):
         return request.app.state.service
+
+    async def _json(request: Request) -> dict:
+        try:
+            body = await request.json()
+        except Exception:
+            return {}
+        return body if isinstance(body, dict) else {}
 
     @app.get("/rawshan/api/state")
     async def api_state(request: Request):
@@ -191,6 +201,78 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
         except Exception:
             log.exception("plumb failed")
         return JSONResponse(out, headers={"Cache-Control": "no-store"})
+
+    # --- walls: several scans merged into one (modules/wall_scan_test/wall_project.py) ---
+    wall_lock = asyncio.Lock()   # one merge at a time (CPU + files)
+
+    def _wall_error(e: Exception):
+        return JSONResponse({"error": str(e)}, status_code=400)
+
+    @app.get("/rawshan/api/walls")
+    async def api_walls():
+        import wall_project as WP
+        return JSONResponse(await asyncio.to_thread(WP.list_walls), headers={"Cache-Control": "no-store"})
+
+    @app.post("/rawshan/api/walls")
+    async def api_wall_create(request: Request):
+        import wall_project as WP
+        body = await _json(request)
+        return JSONResponse(WP.create_wall(str(body.get("name", ""))))
+
+    @app.get("/rawshan/api/walls/{wid}")
+    async def api_wall_get(wid: str):
+        import wall_project as WP
+        try:
+            return JSONResponse(WP.summary(WP.load_wall(wid)) | {"joint": WP.load_wall(wid).get("joint")},
+                                headers={"Cache-Control": "no-store"})
+        except Exception as e:
+            return _wall_error(e)
+
+    @app.post("/rawshan/api/walls/{wid}/add")
+    async def api_wall_add(wid: str, request: Request):
+        import wall_project as WP
+        body = await _json(request)
+        run = str(body.get("run", ""))
+        if not RUN_NAME_RE.match(run):
+            return _wall_error(ValueError("нет такого скана"))
+        if wall_lock.locked():
+            return _wall_error(RuntimeError("идёт склейка другого участка -- подождите"))
+        async with wall_lock:
+            try:
+                out = await asyncio.to_thread(WP.add_patch, wid, run, bool(body.get("moved", False)),
+                                              int(body.get("neighbor", -1)), str(body.get("dir", "right")))
+            except ValueError as e:   # expected refusals ("already in the wall", ...)
+                return _wall_error(e)
+            except Exception as e:
+                log.exception("wall add failed")
+                return _wall_error(e)
+        return JSONResponse(out)
+
+    @app.post("/rawshan/api/walls/{wid}/remove")
+    async def api_wall_remove(wid: str, request: Request):
+        import wall_project as WP
+        body = await _json(request)
+        if wall_lock.locked():
+            return _wall_error(RuntimeError("идёт склейка -- подождите"))
+        async with wall_lock:
+            try:
+                out = await asyncio.to_thread(WP.remove_patch, wid, int(body.get("index", -1)))
+            except Exception as e:
+                return _wall_error(e)
+        return JSONResponse(out)
+
+    @app.get("/rawshan/api/walls/{wid}/fill")
+    async def api_wall_fill(wid: str, layer: float = 5.0):
+        import wall_project as WP
+        from fill_plan import fill_plan_for_run
+        if layer not in FILL_LAYERS_MM:
+            return _wall_error(ValueError("толщина слоя: 2, 5 или 10 мм"))
+        try:
+            d = WP._wall_dir(wid)
+            out = await asyncio.to_thread(fill_plan_for_run, d, layer)
+        except Exception as e:
+            return _wall_error(e)
+        return JSONResponse(dict(out, png_url=f"/rawshan/walls/{wid}/{out['png']}"), headers={"Cache-Control": "no-store"})
 
     @app.post("/rawshan/api/heartbeat")
     async def api_heartbeat(request: Request):

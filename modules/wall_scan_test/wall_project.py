@@ -1,0 +1,304 @@
+"""A wall bigger than one scan: several scans ("patches") placed into one
+frame and merged into one heightmap / fill plan.
+
+Folder: tests/walls/<id>/
+    wall.json       name, patches [{run, station, placed_by, T (4x4, patch -> wall), info}]
+    merged.ply      all patches in the wall frame (downsampled)
+    heightmap.npz / heightmap.png   -- the same files a single scan has, so
+    fill_plan.fill_plan_for_run() works on a wall folder unchanged
+
+How a patch is placed:
+  * the first one defines the wall frame (T = identity);
+  * same robot STATION as an already placed patch (the robot wasn't moved):
+    by the robot poses, like the grid inside a scan -- tested to agree with
+    the wall-based join within ~1 mm (PROJECT_LOG 2026-11-18). Needs the same
+    tool orientation; otherwise it falls back to the wall-based join;
+  * a new station (robot moved): by the wall itself (patch_merge.register_patches)
+    against everything placed so far, starting from "next to patch N on the
+    left/right/above/below". Overlap with the neighbour should be >= 10 cm.
+After every change all patches' depth offset/tilt are re-solved together from
+all overlaps at once (seam_adjust.solve_corrections, patches = frames), so a
+patch with two neighbours gets its tilt from both.
+"""
+import json
+import os
+import re
+import time
+
+import numpy as np
+import open3d as o3d
+
+from patch_merge import register_patches, plane_frame
+
+WALLS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests", "walls")
+RUNS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests", "debug_runs")
+VOXEL_M = 0.0015
+ORIENT_TOL_DEG = 0.3          # same station: tool orientation must match this well for pose placement
+MIN_OVERLAP_WARN_MM = 100.0
+DIRECTIONS = ("right", "left", "up", "down")
+
+
+def _wall_dir(wid):
+    if not re.match(r"^[A-Za-z0-9_-]{1,40}$", wid):
+        raise ValueError("bad wall id")
+    return os.path.join(WALLS_DIR, wid)
+
+
+def list_walls():
+    os.makedirs(WALLS_DIR, exist_ok=True)
+    out = []
+    for wid in sorted(os.listdir(WALLS_DIR), reverse=True):
+        p = os.path.join(WALLS_DIR, wid, "wall.json")
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8") as f:
+                w = json.load(f)
+            out.append(summary(w))
+    return out
+
+
+def summary(w):
+    return {k: w.get(k) for k in ("id", "name", "created", "stations", "result")} | {
+        "patches": [{k: p.get(k) for k in ("run", "station", "placed_by", "info")} for p in w["patches"]]}
+
+
+def create_wall(name: str):
+    wid = time.strftime("%Y%m%d_%H%M%S")
+    d = _wall_dir(wid)
+    os.makedirs(d, exist_ok=True)
+    w = dict(id=wid, name=(name or "Стена").strip()[:60], created=time.strftime("%Y-%m-%d %H:%M"),
+             stations=1, patches=[], result=None)
+    _save(w)
+    return summary(w)
+
+
+def load_wall(wid):
+    with open(os.path.join(_wall_dir(wid), "wall.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _save(w):
+    with open(os.path.join(_wall_dir(w["id"]), "wall.json"), "w", encoding="utf-8") as f:
+        json.dump(w, f, indent=2, ensure_ascii=False)
+
+
+def _run_info(run):
+    d = os.path.join(RUNS_DIR, run)
+    plan = json.load(open(os.path.join(d, "scan_plan.json"), encoding="utf-8"))
+    pose0 = json.load(open(os.path.join(d, "shot_01", "meta.json")))["pose"]
+    return plan, pose0
+
+
+def _load_patch(run):
+    pcd = o3d.io.read_point_cloud(os.path.join(RUNS_DIR, run, "stitched.ply"))
+    return pcd.voxel_down_sample(VOXEL_M)
+
+
+def _pose_transform(run_b, run_a, check_orientation: bool = True):
+    """B -> A from the robot poses (same station). None if not applicable."""
+    plan_a, pose_a = _run_info(run_a)
+    plan_b, pose_b = _run_info(run_b)
+    ca, cb = plan_a["calibration"], plan_b["calibration"]
+    if (ca["distance"]["axis"], ca["distance"]["sign"]) != (cb["distance"]["axis"], cb["distance"]["sign"]):
+        return None, "разная калибровка дистанции"
+    if (plan_a["plan"]["x_axis"], plan_a["plan"]["y_axis"]) != (plan_b["plan"]["x_axis"], plan_b["plan"]["y_axis"]):
+        return None, "разные оси скана"
+    dang = max(abs((pose_a[k] - pose_b[k] + 180) % 360 - 180) for k in (3, 4, 5))
+    if check_orientation and dang > ORIENT_TOL_DEG:
+        return None, f"ориентация руки отличается на {dang:.1f}°"
+    xa, ya, da, ds = plan_a["plan"]["x_axis"], plan_a["plan"]["y_axis"], ca["distance"]["axis"], ca["distance"]["sign"]
+    T = np.eye(4)
+    T[:3, 3] = np.array([-(pose_b[xa] - pose_a[xa]), -(pose_b[ya] - pose_a[ya]), -ds * (pose_b[da] - pose_a[da])]) / 1000.0
+    return T, ""
+
+
+def _merged(w, clouds, exclude=None):
+    m = o3d.geometry.PointCloud()
+    for i, (p, c) in enumerate(zip(w["patches"], clouds)):
+        if i == exclude:
+            continue
+        cc = o3d.geometry.PointCloud(c)
+        cc.transform(np.array(p["T"]))
+        m += cc
+    return m
+
+
+def _adjacent_init(w, clouds, neighbor: int, direction: str, new_cloud):
+    """Rough placement: the new patch beside `neighbor`, overlapping ~MIN_OVERLAP_WARN_MM (searched +-250 mm)."""
+    nb = o3d.geometry.PointCloud(clouds[neighbor])
+    nb.transform(np.array(w["patches"][neighbor]["T"]))
+    o, n, u, v = plane_frame(np.asarray(nb.points))
+    pn = (np.asarray(nb.points) - o)
+    pb = np.asarray(new_cloud.points)
+    # camera orientation roughly the same at every station (perpendicular to the wall, not rolled):
+    # B's extent measured along the wall's own u / v
+    nu, nv = pn @ u * 1000, pn @ v * 1000
+    bu, bv = (pb - pb.mean(axis=0)) @ u * 1000, (pb - pb.mean(axis=0)) @ v * 1000
+    bw = np.percentile(bu, 99) - np.percentile(bu, 1)
+    bh = np.percentile(bv, 99) - np.percentile(bv, 1)
+    cu, cv = np.median(nu), np.median(nv)
+    if direction == "right":
+        cu = np.percentile(nu, 99) - MIN_OVERLAP_WARN_MM + bw / 2
+    elif direction == "left":
+        cu = np.percentile(nu, 1) + MIN_OVERLAP_WARN_MM - bw / 2
+    elif direction == "up":
+        cv = np.percentile(nv, 99) - MIN_OVERLAP_WARN_MM + bh / 2
+    elif direction == "down":
+        cv = np.percentile(nv, 1) + MIN_OVERLAP_WARN_MM - bh / 2
+    target = o + (u * cu + v * cv) / 1000.0
+    T = np.eye(4)
+    T[:3, 3] = target - pb.mean(axis=0)
+    return T
+
+
+def add_patch(wid, run, moved: bool = False, neighbor: int = -1, direction: str = "right"):
+    w = load_wall(wid)
+    if any(p["run"] == run for p in w["patches"]):
+        raise ValueError("этот скан уже в стене")
+    if not os.path.isfile(os.path.join(RUNS_DIR, run, "stitched.ply")):
+        raise ValueError("у скана нет stitched.ply")
+    if direction not in DIRECTIONS:
+        raise ValueError("направление: right/left/up/down")
+    clouds = [_load_patch(p["run"]) for p in w["patches"]]
+    new = _load_patch(run)
+    if moved and w["patches"]:
+        w["stations"] = int(w.get("stations", 1)) + 1
+    station = int(w.get("stations", 1))
+    info, placed_by = {}, "first"
+    if not w["patches"]:
+        T = np.eye(4)
+    else:
+        same = [i for i, p in enumerate(w["patches"]) if p["station"] == station]
+        T = None
+        if same and not moved:
+            ref = same[-1]
+            Tp, why = _pose_transform(run, w["patches"][ref]["run"])
+            if Tp is not None:
+                T, placed_by = np.array(w["patches"][ref]["T"]) @ Tp, "poses"
+            else:
+                info["note"] = f"по позам нельзя ({why}) -- склейка по стене"
+        if T is None:
+            nbi = neighbor if 0 <= neighbor < len(w["patches"]) else len(w["patches"]) - 1
+            Tp = None
+            if same and not moved:   # same station, only the orientation changed: poses still give a close start
+                Tp, _ = _pose_transform(run, w["patches"][same[-1]]["run"], check_orientation=False)
+            if Tp is not None:
+                init, search = np.array(w["patches"][same[-1]]["T"]) @ Tp, 80.0
+            else:
+                init, search = _adjacent_init(w, clouds, nbi, direction, new), 250.0
+            T, reg = register_patches(_merged(w, clouds), new, init, search_mm=search, rot_deg=4.0)
+            placed_by = "wall"
+            info.update(reg)
+    w["patches"].append(dict(run=run, station=station, placed_by=placed_by, T=np.asarray(T).tolist(), info=info))
+    clouds.append(new)
+    _rebuild(w, clouds)
+    return summary(w)
+
+
+def remove_patch(wid, index: int):
+    w = load_wall(wid)
+    if not 0 <= index < len(w["patches"]):
+        raise ValueError("нет такого участка")
+    if index == 0 and len(w["patches"]) > 1:
+        raise ValueError("первый участок задаёт систему координат стены -- удалите сначала остальные")
+    w["patches"].pop(index)
+    clouds = [_load_patch(p["run"]) for p in w["patches"]]
+    _rebuild(w, clouds)
+    return summary(w)
+
+
+def _rebuild(w, clouds):
+    """Joint depth offset/tilt over all overlaps, then the merged cloud, heightmap and stats."""
+    d = _wall_dir(w["id"])
+    for name in os.listdir(d):
+        if name.startswith("fill_"):
+            os.remove(os.path.join(d, name))   # plans of the old geometry
+    if not clouds:
+        w["result"] = None
+        _save(w)
+        return
+    placed = []
+    for p, c in zip(w["patches"], clouds):
+        cc = o3d.geometry.PointCloud(c)
+        cc.transform(np.array(p["T"]))
+        placed.append(cc)
+    if len(placed) > 1:
+        try:
+            placed = _joint_depth(w, placed)
+        except Exception as e:
+            w.setdefault("warnings", []).append(f"общее выравнивание пропущено: {e}")
+    merged = o3d.geometry.PointCloud()
+    for c in placed:
+        merged += c
+    o3d.io.write_point_cloud(os.path.join(d, "merged.ply"), merged)
+    from wall_heightmap import compute_wall_heightmap, CELL_SIZE_MM
+    from fill_plan import save_heightmap_npz
+    hm = compute_wall_heightmap(merged)
+    save_heightmap_npz(hm, os.path.join(d, "heightmap.npz"), CELL_SIZE_MM)
+    _save_png(hm, os.path.join(d, "heightmap.png"))
+    st = hm["stats"]
+    u0, u1, v0, v1 = hm["extent_mm"]
+    w["result"] = dict(heightmap=f"/rawshan/walls/{w['id']}/heightmap.png", std_mm=round(st["std_mm"], 2),
+                       p05_mm=round(st["p05_mm"], 2), p95_mm=round(st["p95_mm"], 2),
+                       size_mm=[round(u1 - u0), round(v1 - v0)], updated=time.strftime("%Y-%m-%d %H:%M"))
+    _save(w)
+
+
+def _joint_depth(w, placed):
+    """All patches' offset/tilt along the wall normal from all overlaps at once (patch 0 fixed by the gauge)."""
+    from seam_adjust import _plane_basis, solve_corrections, CELL_MM
+    pts = [np.asarray(c.points) for c in placed]
+    o, n, u, v = _plane_basis(np.vstack(pts))
+    cells, centers = [], []
+    allst = np.vstack([np.c_[(p - o) @ u, (p - o) @ v] for p in pts]) * 1000
+    lo = allst.min(axis=0)
+    shape = (int((allst[:, 1].max() - lo[1]) / CELL_MM) + 1, int((allst[:, 0].max() - lo[0]) / CELL_MM) + 1)
+    for p in pts:
+        d = p - o
+        s, t, h = (d @ u) * 1000, (d @ v) * 1000, (d @ n) * 1000
+        iu = ((s - lo[0]) / CELL_MM).astype(np.int64)
+        iv = ((t - lo[1]) / CELL_MM).astype(np.int64)
+        flat = iv * shape[1] + iu
+        cnt = np.bincount(flat, minlength=shape[0] * shape[1])
+        hs = np.bincount(flat, weights=h, minlength=shape[0] * shape[1])
+        ss = np.bincount(flat, weights=s, minlength=shape[0] * shape[1])
+        ts = np.bincount(flat, weights=t, minlength=shape[0] * shape[1])
+        keep = np.nonzero(cnt >= 3)[0]
+        cells.append({int(k): (hs[k] / cnt[k], ss[k] / cnt[k], ts[k] / cnt[k], 0.0, 0.0) for k in keep})
+        centers.append((float(s.mean()), float(t.mean())))
+    params, _, stats = solve_corrections(cells, centers, shared_bowl=False)
+    # gauge in solve_corrections is "mean correction = 0"; re-reference to patch 0 (the wall frame)
+    a0, b0, c0 = params[0]
+    out = []
+    for c, p, (a, b, cc), sc in zip(placed, pts, params, centers):
+        d = p - o
+        s, t = (d @ u) * 1000, (d @ v) * 1000
+        sc0 = centers[0]
+        corr = (a + b * (s - sc[0]) / 100 + cc * (t - sc[1]) / 100) - (a0 + b0 * (s - sc0[0]) / 100 + c0 * (t - sc0[1]) / 100)
+        q = o3d.geometry.PointCloud()
+        q.points = o3d.utility.Vector3dVector(p + (corr / 1000.0)[:, None] * n[None, :])
+        if c.has_colors():
+            q.colors = c.colors
+        out.append(q)
+    w["joint"] = dict(pairs=stats["pairs"], before_rms_mm=round(stats["before_rms_mm"], 3), after_rms_mm=round(stats["after_rms_mm"], 3))
+    return out
+
+
+def _save_png(hm, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    h = hm["heightmap_mm"]
+    lim = max(float(np.nanpercentile(np.abs(h[np.isfinite(h)]), 98)), 0.5)
+    u0, u1, v0, v1 = hm["extent_mm"]
+    w_in = 9.0
+    h_in = max(3.0, min(10.0, w_in * (v1 - v0) / max(u1 - u0, 1.0) + 1.0))
+    fig, ax = plt.subplots(figsize=(w_in, h_in))
+    im = ax.imshow(h, extent=hm["extent_mm"], origin="lower", cmap="RdBu_r", vmin=-lim, vmax=lim, interpolation="nearest")
+    s = hm["stats"]
+    ax.set_title(f"стена {u1 - u0:.0f}×{v1 - v0:.0f} мм   std {s['std_mm']:.2f} мм   90%: {s['p05_mm']:+.1f} .. {s['p95_mm']:+.1f} мм")
+    ax.set_xlabel("вдоль стены, мм")
+    ax.set_ylabel("вверх, мм")
+    fig.colorbar(im, ax=ax, label="отклонение от плоскости, мм (+ к камере)")
+    fig.tight_layout()
+    fig.savefig(path, dpi=100)
+    plt.close(fig)

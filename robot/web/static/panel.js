@@ -151,8 +151,18 @@
     ".rs-tabs button.on{color:#fff;font-weight:500;border-bottom-color:#fff;background:rgba(255,255,255,.1)}",
     ".rs-new{display:none;margin-left:6px;padding:0 6px;border-radius:9px;background:" + C.green + ";color:#fff;font-size:11px;line-height:18px;vertical-align:2px}",
     ".rs-new.on{display:inline-block}",
-    "#rawshan-page.tab-results .rs-body{display:none}",
-    "#rawshan-page.tab-results .rs-res{display:grid}",
+    "#rawshan-page.tab-results .rs-body,#rawshan-page.tab-wall .rs-body{display:none}",
+    "#rawshan-page.tab-results #rs-tab-results{display:grid}",
+    "#rawshan-page.tab-wall #rs-tab-wall{display:grid}",
+    ".rs-wallres{grid-template-columns:300px minmax(0,1fr)}",
+    ".rs-inp{flex:1;min-width:120px;height:34px;padding:0 10px;border-radius:4px;border:1px solid " + C.border + ";background:" + C.surface2 + ";",
+    " color:" + C.text + ";font-family:" + FONT + ";font-size:14px}",
+    ".rs-inp:focus{outline:none;border-color:" + C.blue + "}",
+    "select.rs-inp{height:34px}",
+    ".rs-chk{display:flex;align-items:center;gap:8px;color:" + C.text2 + ";font-size:13px;cursor:pointer}",
+    ".rs-patch td{vertical-align:middle}",
+    ".rs-x2{background:none;border:0;color:" + C.text3 + ";cursor:pointer;font-size:15px}",
+    ".rs-x2:hover{color:" + C.red + "}",
     // results tab
     ".rs-res{flex:1;overflow:auto;padding:16px 20px 28px;display:none;grid-template-columns:250px minmax(0,1fr);gap:18px;align-items:start}",
     "@media (max-width:1000px){.rs-res{grid-template-columns:1fr;padding:12px}}",
@@ -209,7 +219,8 @@
     '<div id="rawshan-page" class="rs-ui">' +
     ' <div class="rs-top"><span class="t">Rawshan</span>' +
     '  <span class="rs-tabs"><button data-tab="scan">Сканирование</button>' +
-    '   <button data-tab="results">Результаты<span class="rs-new" id="rs-new">новый</span></button></span>' +
+    '   <button data-tab="results">Результаты<span class="rs-new" id="rs-new">новый</span></button>' +
+    '   <button data-tab="wall">Стена</button></span>' +
     '  <span class="rs-tag hd" id="rs-conn">—</span><span class="sp"></span>' +
     '  <button class="rs-b ghost" data-cmd="connect" id="rs-connect">Подключить</button>' +
     '  <button class="rs-b ghost" data-cmd="disconnect" id="rs-disconnect">Отключить</button>' +
@@ -279,6 +290,15 @@
     ' <div class="rs-res" id="rs-tab-results">' +
     '  <div class="rs-box rs-runs"><div class="h">Сканы</div><div class="in" id="rs-history"><span class="rs-muted">—</span></div></div>' +
     '  <div class="rs-result" id="rs-result"><div class="rs-box"><div class="in rs-muted">Сканов ещё не было.</div></div></div>' +
+    ' </div>' +
+    ' <div class="rs-res rs-wallres" id="rs-tab-wall">' +
+    '  <div class="rs-col">' +
+    '   <div class="rs-box rs-runs"><div class="h">Стены</div><div class="in" id="rs-walls"><span class="rs-muted">—</span></div></div>' +
+    '   <div class="rs-box"><div class="in"><div class="rs-row" style="margin:0">' +
+    '    <input class="rs-inp" id="rs-wname" placeholder="Название, напр. «Кухня, левая»" maxlength="60">' +
+    '    <button class="rs-b primary" id="rs-wcreate">Новая стена</button></div></div></div>' +
+    '  </div>' +
+    '  <div class="rs-result" id="rs-wall"></div>' +
     ' </div>' +
     '</div>');
 
@@ -420,14 +440,151 @@
   }
   function showCoach(v) { coachOn = v; coach.classList.toggle("open", v); }
   function setTab(t) {
-    tab = t === "results" ? "results" : "scan";
+    tab = t === "results" || t === "wall" ? t : "scan";
     page.classList.toggle("tab-results", tab === "results");
+    page.classList.toggle("tab-wall", tab === "wall");
     page.querySelectorAll("[data-tab]").forEach(function (b) {
       if (b.parentNode.className === "rs-tabs") b.classList.toggle("on", b.getAttribute("data-tab") === tab);
     });
     if (tab === "results") { newResult = false; loadRuns(); }
+    if (tab === "wall") { loadRuns(); loadWalls(); }
     $("rs-new").classList.toggle("on", newResult);
   }
+
+  // --- wall tab: several scans merged into one wall ------------------------------------------
+  var walls = [], curWall = null, wallDir = "right", wallBusy = false, wallFillKey = "";
+  try { curWall = localStorage.getItem("rawshan.wall") || null; } catch (e) {}
+  function api(method, path, body) {
+    var opt = { method: method, cache: "no-store" };
+    if (body) { opt.headers = { "Content-Type": "application/json" }; opt.body = JSON.stringify(body); }
+    return fetch(API + path, opt).then(function (r) { return r.json(); });
+  }
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+  function kpiBox(id, label, value, sub) {
+    return '<div class="rs-kpi"' + (id ? ' id="' + id + '"' : "") + '><div class="l">' + label + '</div><div class="v">' + value +
+      '</div><div class="s">' + (sub || "&nbsp;") + "</div></div>";
+  }
+  function loadWalls() {
+    api("GET", "/walls").then(function (list) {
+      walls = list || [];
+      if (curWall && !walls.some(function (w) { return w.id === curWall; })) curWall = null;
+      if (!curWall && walls.length) curWall = walls[0].id;
+      renderWalls(); renderWall();
+    })["catch"](function () {});
+  }
+  function curWallObj() { for (var i = 0; i < walls.length; i++) if (walls[i].id === curWall) return walls[i]; return null; }
+  function renderWalls() {
+    var box = $("rs-walls");
+    if (!walls.length) { box.innerHTML = '<span class="rs-muted" style="padding:6px">Стен пока нет — создайте ниже.</span>'; return; }
+    box.innerHTML = walls.map(function (w) {
+      var r = w.result;
+      return '<button class="rs-run' + (w.id === curWall ? " on" : "") + '" data-wall="' + w.id + '"><b>' + esc(w.name) + "</b><br>" +
+        w.patches.length + " уч. · станций " + (w.stations || 1) + (r ? "<br>" + (r.size_mm[0] / 10).toFixed(0) + "×" + (r.size_mm[1] / 10).toFixed(0) + " см" : "") +
+        "</button>";
+    }).join("");
+  }
+  function placedTag(p) {
+    if (p.placed_by === "first") return '<span class="rs-tag info">основа</span>';
+    if (p.placed_by === "poses") return '<span class="rs-tag ok">по позам руки</span>';
+    var inf = p.info || {}, weak = inf.score < 0.3 || (inf.second && inf.second / inf.score > 0.85);
+    return '<span class="rs-tag ' + (weak ? "warn" : "ok") + '">по стене · ' + (inf.score != null ? inf.score.toFixed(2) : "?") + "</span>" +
+      (weak ? ' <span class="rs-muted">ненадёжно: мало перекрытия или стена без рельефа</span>' : "") +
+      (inf.overlap_rms_mm != null ? ' <span class="rs-muted">шов ' + inf.overlap_rms_mm.toFixed(2) + " мм</span>" : "");
+  }
+  function renderWall() {
+    var box = $("rs-wall"), w = curWallObj();
+    if (!w) {
+      box.innerHTML = '<div class="rs-box"><div class="in"><b style="color:#fff">Стена из нескольких сканов</b>' +
+        '<div class="rs-muted" style="margin-top:6px">Для стены больше, чем рука достаёт с одного места. Снимите участок, добавьте его в стену, ' +
+        "снимите соседний (с перекрытием ≥ 10 см) и добавьте его. Пока робот стоит на месте, участки ставятся по позам руки; " +
+        "после перестановки робота — по рельефу самой стены.</div></div></div>";
+      return;
+    }
+    try { localStorage.setItem("rawshan.wall", w.id); } catch (e) {}
+    var used = {}; w.patches.forEach(function (p) { used[p.run] = 1; });
+    var cand = runs.filter(function (r) { return r.heightmap && !used[r.run]; });
+    var r = w.result;
+    var rows = w.patches.map(function (p, i) {
+      return '<tr class="rs-patch"><td>' + (i + 1) + "</td><td>" + runDate(p.run) + "</td><td>ст. " + p.station + "</td><td>" + placedTag(p) +
+        (p.info && p.info.note ? '<div class="rs-muted">' + esc(p.info.note) + "</div>" : "") + "</td><td>" +
+        (i > 0 || w.patches.length === 1 ? '<button class="rs-x2" data-wremove="' + i + '" title="Убрать из стены">&#x2715;</button>' : "") + "</td></tr>";
+    }).join("");
+    var nb = w.patches.map(function (p, i) { return '<option value="' + i + '"' + (i === w.patches.length - 1 ? " selected" : "") + ">участка " + (i + 1) + " (" + runDate(p.run) + ")</option>"; }).join("");
+    box.innerHTML =
+      '<div class="rs-rhead"><span class="d">' + esc(w.name) + '</span><span class="rs-muted">' + w.patches.length + " участков · станций " + (w.stations || 1) + "</span></div>" +
+      '<div class="rs-box"><div class="h">Участки</div><div class="in">' +
+      (rows ? '<table class="rs-hist">' + rows + "</table>" : '<div class="rs-muted">Пока пусто. Добавьте первый скан — он станет основой стены.</div>') +
+      '<div class="rs-row" style="margin-top:12px"><select class="rs-inp" id="rs-wrun">' +
+      (cand.length ? cand.map(function (c) { return '<option value="' + c.run + '">' + runDate(c.run) + (c.grid ? " · " + c.grid : "") + "</option>"; }).join("") :
+        "<option value=''>нет новых сканов</option>") + "</select>" +
+      '<button class="rs-b primary" id="rs-wadd"' + (cand.length && !wallBusy ? "" : " disabled") + ">" + (wallBusy ? "Склеиваю…" : "Добавить участок") + "</button></div>" +
+      (w.patches.length ? '<label class="rs-chk"><input type="checkbox" id="rs-wmoved"> Робота передвигали после прошлого участка</label>' +
+        '<div class="rs-row" id="rs-wwhere" style="display:none"><span class="rs-muted">Новый участок</span><span class="rs-seg">' +
+        ["left", "right", "up", "down"].map(function (d) {
+          return '<button data-wdir="' + d + '"' + (d === wallDir ? ' class="on"' : "") + ">" + { left: "&larr; слева", right: "справа &rarr;", up: "&uarr; сверху", down: "&darr; снизу" }[d] + "</button>";
+        }).join("") + '</span><span class="rs-muted">от</span><select class="rs-inp" id="rs-wnb" style="flex:0 1 220px">' + nb + "</select></div>" : "") +
+      '<div class="rs-muted" id="rs-wstatus"></div></div></div>' +
+      (r ? '<div class="rs-kpis">' +
+        kpiBox("", "Неровность стены", r.p05_mm + " … +" + r.p95_mm + " мм", "90% поверхности · std " + r.std_mm + " мм") +
+        kpiBox("rs-wk-layer", "Слой штукатурки", "…", "") + kpiBox("rs-wk-mat", "Материал", "…", "") +
+        kpiBox("rs-wk-area", "Размер", (r.size_mm[0] / 10).toFixed(0) + "×" + (r.size_mm[1] / 10).toFixed(0) + " см", "") + "</div>" +
+        '<div class="rs-pair"><div class="rs-box"><div class="h">Карта высот стены</div><div class="in"><a href="' + r.heightmap + '" target="_blank" rel="noopener">' +
+        '<img src="' + r.heightmap + "?v=" + encodeURIComponent(r.updated) + '" alt=""></a></div></div>' +
+        '<div class="rs-box"><div class="h">План штукатурки<span class="sp"></span><span style="font-weight:400;opacity:.85">мин. слой</span><span class="rs-seg">' +
+        [2, 5, 10].map(function (l) { return '<button data-wlayer="' + l + '"' + (l === fillLayer ? ' class="on"' : "") + ">" + l + (l === 10 ? " мм" : "") + "</button>"; }).join("") +
+        '</span></div><div class="in" id="rs-wfill"><div class="rs-muted" style="padding:20px">Считаю…</div></div></div></div>' : "");
+    var mv = $("rs-wmoved");
+    if (mv) mv.addEventListener("change", function () { $("rs-wwhere").style.display = mv.checked ? "" : "none"; });
+    wallFillKey = "";
+    if (r) loadWallFill();
+  }
+  function setWKpi(id, v, s) { var k = $(id); if (k) { k.querySelector(".v").innerHTML = v; k.querySelector(".s").innerHTML = s || "&nbsp;"; } }
+  function loadWallFill() {
+    var w = curWallObj();
+    if (!w || !w.result || !$("rs-wfill")) return;
+    var key = w.id + "/" + w.result.updated + "/" + fillLayer;
+    if (key === wallFillKey) return;
+    wallFillKey = key;
+    page.querySelectorAll("[data-wlayer]").forEach(function (b) { b.classList.toggle("on", +b.getAttribute("data-wlayer") === fillLayer); });
+    api("GET", "/walls/" + w.id + "/fill?layer=" + fillLayer).then(function (f) {
+      if (wallFillKey !== key || !$("rs-wfill")) return;
+      if (f.error) { $("rs-wfill").innerHTML = '<div class="rs-err" style="padding:20px">' + esc(f.error) + "</div>"; return; }
+      setWKpi("rs-wk-layer", f.t_min_mm + " … " + f.t_max_mm + " мм", "в среднем " + f.t_mean_mm + " мм");
+      setWKpi("rs-wk-mat", f.litres + " л ≈ " + f.kg + " кг", f.kg_per_m2 + " кг/м² на " + f.area_m2 + " м²");
+      $("rs-wfill").innerHTML = '<a href="' + f.png_url + '" target="_blank" rel="noopener"><img src="' + f.png_url + "?v=" + encodeURIComponent(key) + '" alt=""></a>';
+    })["catch"](function () { wallFillKey = ""; });
+  }
+  function wallAction(promise, doneText) {
+    wallBusy = true; renderWall();
+    var st = $("rs-wstatus"); if (st) st.textContent = "Склеиваю участки… (10–30 с)";
+    promise.then(function (res) {
+      wallBusy = false;
+      if (res && res.error) { loadWalls(); setTimeout(function () { var s = $("rs-wstatus"); if (s) s.innerHTML = '<span class="rs-err">' + esc(res.error) + "</span>"; }, 300); return; }
+      loadWalls();
+      setTimeout(function () { var s = $("rs-wstatus"); if (s) s.textContent = doneText; }, 300);
+    })["catch"](function () { wallBusy = false; loadWalls(); });
+  }
+  root.addEventListener("click", function (e) {
+    var wb = e.target.closest("[data-wall]");
+    if (wb) { curWall = wb.getAttribute("data-wall"); renderWalls(); renderWall(); }
+    var wd = e.target.closest("[data-wdir]");
+    if (wd) { wallDir = wd.getAttribute("data-wdir"); page.querySelectorAll("[data-wdir]").forEach(function (b) { b.classList.toggle("on", b === wd); }); }
+    var wl = e.target.closest("[data-wlayer]");
+    if (wl) { fillLayer = +wl.getAttribute("data-wlayer"); try { localStorage.setItem("rawshan.fill.layer", fillLayer); } catch (x) {} loadWallFill(); }
+    if (e.target.closest("#rs-wcreate")) {
+      api("POST", "/walls", { name: $("rs-wname").value }).then(function (w) { curWall = w.id; $("rs-wname").value = ""; loadWalls(); });
+    }
+    var add = e.target.closest("#rs-wadd");
+    if (add && !add.disabled && curWall) {
+      var mv = $("rs-wmoved");
+      var body = { run: $("rs-wrun").value, moved: !!(mv && mv.checked), neighbor: $("rs-wnb") ? +$("rs-wnb").value : -1, dir: wallDir };
+      if (body.run) wallAction(api("POST", "/walls/" + curWall + "/add", body), "Участок добавлен.");
+    }
+    var rm = e.target.closest("[data-wremove]");
+    if (rm && curWall && !wallBusy && window.confirm("Убрать участок " + (+rm.getAttribute("data-wremove") + 1) + " из стены?")) {
+      wallAction(api("POST", "/walls/" + curWall + "/remove", { index: +rm.getAttribute("data-wremove") }), "Участок убран.");
+    }
+  });
 
   function send(cmd, args, quiet) {
     var opt = { method: "POST" };
@@ -640,7 +797,10 @@
   }
   function loadRuns() {
     fetch(API + "/runs", { cache: "no-store" }).then(function (r) { return r.json(); })
-      .then(function (list) { runs = list || []; renderHistory(); renderResult(state || {}); })["catch"](function () {});
+      .then(function (list) {
+        runs = list || []; renderHistory(); renderResult(state || {});
+        if (tab === "wall" && !wallBusy) renderWall();
+      })["catch"](function () {});
   }
 
   function manualLive(s) {
