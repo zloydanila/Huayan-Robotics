@@ -73,8 +73,11 @@ def project_to_plane_2d(points: np.ndarray, plane_model: tuple, u: np.ndarray, v
     return np.stack([coords_u, coords_v], axis=1) * 1000.0  # m -> mm
 
 
+OUTLIER_MM = 3.0  # weighted mode: points farther than this from their cell's median are dropped first
+
+
 def rasterize_heightmap(coords_2d_mm: np.ndarray, values_mm: np.ndarray,
-                         cell_size_mm: float = CELL_SIZE_MM) -> tuple:
+                         cell_size_mm: float = CELL_SIZE_MM, weights: np.ndarray = None) -> tuple:
     """Bins (coords_2d_mm, values_mm) into a regular grid, cell_size_mm per
     pixel, aggregating by MEDIAN within each cell (not mean -- robust
     against the occasional leftover registration/sensor outlier a single
@@ -108,13 +111,24 @@ def rasterize_heightmap(coords_2d_mm: np.ndarray, values_mm: np.ndarray,
     heightmap = np.full(n_rows * n_cols, np.nan, dtype=np.float64)
     for idx, s, e in zip(unique_idx, start_pos, end_pos):
         heightmap[idx] = np.median(values_sorted[s:e])
+    if weights is not None:
+        # feathered frames (seam_adjust.frame_edge_weights): weighted mean of the points near the
+        # median -- a smooth cross-fade where frames overlap, instead of a median that flips at a line
+        w_sorted = np.asarray(weights, dtype=np.float64)[order]
+        med = heightmap[flat_idx_sorted]
+        keep = np.abs(values_sorted - med) <= OUTLIER_MM
+        n = n_rows * n_cols
+        sw = np.bincount(flat_idx_sorted[keep], weights=w_sorted[keep], minlength=n)
+        swv = np.bincount(flat_idx_sorted[keep], weights=w_sorted[keep] * values_sorted[keep], minlength=n)
+        heightmap = np.where(sw > 0, swv / np.maximum(sw, 1e-12), heightmap)
     heightmap = heightmap.reshape(n_rows, n_cols)
 
     return heightmap, (u_min, u_max, v_min, v_max)
 
 
 def compute_wall_heightmap(pcd: o3d.geometry.PointCloud, cell_size_mm: float = CELL_SIZE_MM,
-                            ransac_distance_threshold_m: float = RANSAC_DISTANCE_THRESHOLD_M) -> dict:
+                            ransac_distance_threshold_m: float = RANSAC_DISTANCE_THRESHOLD_M,
+                            weights: np.ndarray = None) -> dict:
     """Top-level entry point: fits a plane through pcd, projects every point
     into the plane's own 2D frame, and rasterizes signed deviation (mm)
     into a heightmap grid. Returns a dict with everything a caller needs to
@@ -136,7 +150,9 @@ def compute_wall_heightmap(pcd: o3d.geometry.PointCloud, cell_size_mm: float = C
     u, v = build_plane_basis(normal)
     coords_2d_mm = project_to_plane_2d(points, plane_model, u, v)
 
-    heightmap_mm, extent_mm = rasterize_heightmap(coords_2d_mm, dist_mm, cell_size_mm)
+    if weights is not None and len(weights) != len(points):
+        weights = None   # stale weights file -- plain median rather than a wrong blend
+    heightmap_mm, extent_mm = rasterize_heightmap(coords_2d_mm, dist_mm, cell_size_mm, weights)
 
     stats = dict(
         n_points=len(points), n_inliers=len(inliers.points),

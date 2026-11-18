@@ -140,7 +140,9 @@ def load_heightmap(run_dir: str):
             raise FileNotFoundError("в папке скана нет ни heightmap.npz, ни stitched.ply")
         import open3d as o3d
         from wall_heightmap import compute_wall_heightmap, CELL_SIZE_MM
-        hm = compute_wall_heightmap(o3d.io.read_point_cloud(ply))
+        wf = os.path.join(run_dir, "stitched_weights.npy")
+        hm = compute_wall_heightmap(o3d.io.read_point_cloud(ply),
+                                    weights=np.load(wf).astype(np.float32) if os.path.isfile(wf) else None)
         save_heightmap_npz(hm, npz, CELL_SIZE_MM)
     d = np.load(npz)
     return d["heightmap_mm"], tuple(float(x) for x in d["extent_mm"]), float(d["cell_mm"])

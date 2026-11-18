@@ -704,8 +704,11 @@ class RawshanService:
         try:
             import open3d as o3d
             o3d.io.write_point_cloud(os.path.join(run_dir, "stitched.ply"), cp.result)
+            weights = getattr(cp, "result_weights", None)
+            if weights is not None:
+                np.save(os.path.join(run_dir, "stitched_weights.npy"), weights.astype(np.float16))
             from wall_heightmap import compute_wall_heightmap
-            hm = compute_wall_heightmap(cp.result)
+            hm = compute_wall_heightmap(cp.result, weights=weights)
             from report import wall_stats
             st = wall_stats(hm["heightmap_mm"])      # without the not-wall parts: same numbers as the page tiles
             result.update(std_mm=st["std_mm"], p05_mm=st["p05_mm"], p95_mm=st["p95_mm"])

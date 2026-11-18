@@ -245,6 +245,7 @@ class WallScanCheckpoint1:
         self._capture_fn = capture_fn
         self.state = PHASE_CAPTURE
         self.result = None
+        self.result_weights = None   # per-point feather weights of self.result (seam_adjust), or None
         self.fail_reason = ""
         self._col = 0
         self._row = 0
@@ -556,7 +557,8 @@ class WallScanCheckpoint1:
         if SEAM_ADJUST and intr is not None and len(clouds) > 1:
             try:
                 from seam_adjust import adjust_and_merge
-                self.result = adjust_and_merge(clouds, abs_poses, intr)
+                self.result, info = adjust_and_merge(clouds, abs_poses, intr, return_info=True)
+                self.result_weights = info["weights"]
             except Exception as e:
                 log.warning("seam adjust skipped: %s", e)
         self.state = PHASE_DONE

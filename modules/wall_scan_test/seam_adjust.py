@@ -34,6 +34,8 @@ import open3d as o3d
 log = logging.getLogger("seam_adjust")
 
 CELL_MM = 4.0           # coarse grid for the overlap equations
+FEATHER_PX = 120        # weight ramps 0 -> 1 over this many pixels from the frame's edge (~33 mm on the wall)
+FEATHER_MIN = 0.03      # never exactly 0: the outer border of a scan has only one frame
 MIN_POINTS_PER_CELL = 3
 HUBER_MM = 0.3          # residuals beyond this are down-weighted (dust, edge noise)
 GAUGE_WEIGHT = 1e3
@@ -153,6 +155,22 @@ def frame_cells_all(frames_cam: list, abs_poses: list, intr, cell_mm: float = CE
     return cells, s_centers
 
 
+def frame_edge_weights(points_cam: np.ndarray, intr) -> np.ndarray:
+    """Feathering weight of every point of ONE frame: 1 in the middle of the frame, smoothly down to
+    FEATHER_MIN at the frame's edge (edges taken from where its depth actually is). With per-cell
+    weighted means, neighbouring frames then cross-fade over ~3 cm instead of switching at a line --
+    the switch is what draws a seam wherever two frames disagree by a few tenths of a mm."""
+    z = points_cam[:, 2]
+    u = intr.fx * points_cam[:, 0] / z + intr.cx
+    v = intr.fy * points_cam[:, 1] / z + intr.cy
+    u0, u1 = np.percentile(u, [0.5, 99.5])
+    v0, v1 = np.percentile(v, [0.5, 99.5])
+    d = np.minimum.reduce([u - u0, u1 - u, v - v0, v1 - v])
+    x = np.clip(d / FEATHER_PX, 0.0, 1.0)
+    w = x * x * (3 - 2 * x)                      # smoothstep
+    return np.maximum(w, FEATHER_MIN).astype(np.float32)
+
+
 def adjust_and_merge(frames_cam: list, abs_poses: list, intr, shared_bowl: bool = False,
                      cell_mm: float = CELL_MM, return_info: bool = False):
     """frames_cam: per-frame clouds in their OWN camera frame (as captured);
@@ -168,8 +186,9 @@ def adjust_and_merge(frames_cam: list, abs_poses: list, intr, shared_bowl: bool 
     log.info("seam adjust: %d overlap pairs, rms %.3f -> %.3f mm", stats["pairs"], stats["before_rms_mm"], stats["after_rms_mm"])
 
     merged = o3d.geometry.PointCloud()
-    all_pts, all_cols = [], []
+    all_pts, all_cols, all_w = [], [], []
     for f, p, T, (a, bb, cc), sc in zip(frames_cam, pts_cam, abs_poses, params, s_centers):
+        all_w.append(frame_edge_weights(p, intr))
         pw = p @ T[:3, :3].T + T[:3, 3]
         dd = pw - o
         s, t = (dd @ u) * 1000.0, (dd @ v) * 1000.0
@@ -184,5 +203,5 @@ def adjust_and_merge(frames_cam: list, abs_poses: list, intr, shared_bowl: bool 
     if len(all_cols) == len(frames_cam):
         merged.colors = o3d.utility.Vector3dVector(np.vstack(all_cols))
     if return_info:
-        return merged, dict(stats, params=params, bowl=bowl)
+        return merged, dict(stats, params=params, bowl=bowl, weights=np.concatenate(all_w))
     return merged

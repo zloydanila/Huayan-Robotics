@@ -181,6 +181,7 @@ def main():
                          "или по всем (all) этого же прогона")
     ap.add_argument("--no-pattern", action="store_true", help="не вычитать волну камеры (depth_pattern.npz)")
     ap.add_argument("--no-seam-adjust", action="store_true", help="не выравнивать кадры по перекрытиям (seam_adjust)")
+    ap.add_argument("--no-feather", action="store_true", help="карта как раньше: медиана, без плавного смешивания у краёв кадров")
     ap.add_argument("--no-view", action="store_true")
     args = ap.parse_args()
 
@@ -218,6 +219,7 @@ def main():
     print(f"Загружено {len(clouds)} кадров, сетка {plan.cols}x{plan.rows}; "
           f"позы: {real_poses} настоящих, {len(clouds) - real_poses} из плана")
 
+    weights = None
     merged, abs_poses = stitch_serpentine_grid_parallel(
         clouds, poses, rows=plan.rows, cols=plan.cols, x_axis=plan.x_axis, x_sign=plan.x_sign,
         y_axis=plan.y_axis, dist_axis=dist["axis"], dist_sign=dist["sign"], max_workers=args.workers,
@@ -226,6 +228,7 @@ def main():
         from seam_adjust import adjust_and_merge
         merged, info = adjust_and_merge(fuse_clouds if args.fuse_crop is not None else clouds, abs_poses, intr,
                                         return_info=True)
+        weights = None if args.no_feather else info["weights"]
         print(f"Выравнивание кадров: расхождение в перекрытиях {info['before_rms_mm']:.3f} -> {info['after_rms_mm']:.3f} мм")
 
     depth_mm = float(np.median([np.median(np.asarray(c.points)[:, 2]) for c in clouds if len(c.points)])) * 1000.0
@@ -241,7 +244,9 @@ def main():
     o3d.io.write_point_cloud(out, merged)
     print(f"Сохранено: {out}")
 
-    hm = compute_wall_heightmap(merged)
+    hm = compute_wall_heightmap(merged, weights=weights)
+    if weights is not None:
+        np.save(os.path.join(run_dir, os.path.splitext(args.out)[0] + "_weights.npy"), weights.astype(np.float16))
     s = hm["stats"]
     print(f"Карта высот: std={s['std_mm']:.2f} мм, 5-95% = {s['p05_mm']:+.1f}..{s['p95_mm']:+.1f} мм, "
           f"min/max = {s['min_mm']:+.1f}/{s['max_mm']:+.1f} мм")
