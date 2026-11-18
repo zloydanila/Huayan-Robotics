@@ -10,9 +10,9 @@ Folder: tests/walls/<id>/
 How a patch is placed:
   * the first one defines the wall frame (T = identity);
   * same robot STATION as an already placed patch (the robot wasn't moved):
-    by the robot poses, like the grid inside a scan -- tested to agree with
-    the wall-based join within ~1 mm (PROJECT_LOG 2026-11-18). Needs the same
-    tool orientation; otherwise it falls back to the wall-based join;
+    the robot poses give the start (a few mm along the wall), the wall-based
+    join refines it in a small window -- poses alone are off in DEPTH/TILT
+    when the camera isn't square to the base axes (no hand-eye calibration);
   * a new station (robot moved): by the wall itself (patch_merge.register_patches)
     against everything placed so far, starting from "next to patch N on the
     left/right/above/below". Overlap with the neighbour should be >= 10 cm.
@@ -170,10 +170,18 @@ def add_patch(wid, run, moved: bool = False, neighbor: int = -1, direction: str 
         same = [i for i, p in enumerate(w["patches"]) if p["station"] == station]
         T = None
         if same and not moved:
+            # Same station: the robot poses put the patch within a few mm ALONG the wall, but not in
+            # depth/tilt -- the camera's optical axis isn't parallel to the base axis that holds the
+            # distance (no hand-eye calibration yet), so a 10 cm move along the wall also changes the
+            # depth by ~sin(angle) * 10 cm (seen: 8-9 mm, 13 mm/m on 2026-11-18 08:21/08:25).
+            # -> poses = start, the wall itself = the answer, in a small search window.
             ref = same[-1]
             Tp, why = _pose_transform(run, w["patches"][ref]["run"])
             if Tp is not None:
-                T, placed_by = np.array(w["patches"][ref]["T"]) @ Tp, "poses"
+                init = np.array(w["patches"][ref]["T"]) @ Tp
+                T, reg = register_patches(_merged(w, clouds), new, init, search_mm=40.0, rot_deg=1.5)
+                placed_by = "poses+wall"
+                info.update(reg)
             else:
                 info["note"] = f"по позам нельзя ({why}) -- склейка по стене"
         if T is None:
@@ -239,7 +247,7 @@ def _rebuild(w, clouds):
     u0, u1, v0, v1 = hm["extent_mm"]
     w["result"] = dict(heightmap=f"/rawshan/walls/{w['id']}/heightmap.png", std_mm=round(st["std_mm"], 2),
                        p05_mm=round(st["p05_mm"], 2), p95_mm=round(st["p95_mm"], 2),
-                       size_mm=[round(u1 - u0), round(v1 - v0)], updated=time.strftime("%Y-%m-%d %H:%M"))
+                       size_mm=[round(u1 - u0), round(v1 - v0)], updated=time.strftime("%Y-%m-%d %H:%M:%S"))
     _save(w)
 
 

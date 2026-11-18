@@ -28,7 +28,9 @@ TOP_PERCENTILE = 99.5           # "highest bump" ignoring the noisiest 0.5% of c
 EDGE_TRIM_MM = 8.0              # frame-edge depth is the noisiest -- drop a thin border of the map
 MAX_LAYER_MM = 30.0             # thicker than this -> usually two passes (gypsum), reported separately
 KG_PER_LITRE = 0.85             # gypsum plaster consumption ~8.5 kg/m2 per 10 mm (Rotband-like)
-PLAN_VERSION = 1                # bump when the maths changes -> cached fill_*.json are recomputed
+PLAN_VERSION = 2                # bump when the maths changes -> cached fill_*.json are recomputed
+NOT_WALL_MM = 15.0              # farther than this from the plane = not the wall (edge, opening, object) -> excluded
+NOT_WALL_GROW_MM = 6.0          # ... plus this much around it (the transition is smeared by the depth filter)
 
 
 def _clean(h: np.ndarray, cell_mm: float):
@@ -46,7 +48,19 @@ def _clean(h: np.ndarray, cell_mm: float):
 def compute_fill_plan(heightmap_mm: np.ndarray, cell_mm: float = 2.0, min_layer_mm: float = DEFAULT_MIN_LAYER_MM,
                       max_layer_mm: float = MAX_LAYER_MM, kg_per_litre: float = KG_PER_LITRE) -> dict:
     """Returns dict(thickness_mm=2D array (NaN = no data), plus summary numbers)."""
+    import cv2
     mask, h = _clean(np.asarray(heightmap_mm, dtype=np.float64), cell_mm)
+    if int(mask.sum()) < 100:
+        raise ValueError("слишком мало данных на карте для расчёта")
+    # not the wall: plywood edge and what's behind it, a door frame, a box... far off the plane
+    med = float(np.median(h[mask]))
+    far = mask & (np.abs(h - med) > NOT_WALL_MM)
+    if far.any():
+        k = max(1, int(round(NOT_WALL_GROW_MM / cell_mm)))
+        far = cv2.dilate(far.astype(np.uint8), np.ones((2 * k + 1, 2 * k + 1), np.uint8)) > 0
+    not_wall_cm2 = float((far & mask).sum()) * cell_mm * cell_mm / 100.0
+    mask = mask & ~far
+    h = np.where(mask, h, np.nan)
     n = int(mask.sum())
     if n < 100:
         raise ValueError("слишком мало данных на карте для расчёта")
@@ -74,6 +88,10 @@ def compute_fill_plan(heightmap_mm: np.ndarray, cell_mm: float = 2.0, min_layer_
         protrusion_cm2=round(float(thin.sum()) * cell_area_mm2 / 100.0, 1),
         protrusion_max_mm=round(float((min_layer_mm - tv[thin]).max()), 1) if thin.any() else 0.0,
         thick_cm2=round(float(thick.sum()) * cell_area_mm2 / 100.0, 1),
+        not_wall_cm2=round(not_wall_cm2, 1),
+        # wall relief WITHOUT the excluded parts (the scan's own stats include them)
+        h_p05_mm=round(float(np.percentile(vals, 5)) - med, 2), h_p95_mm=round(float(np.percentile(vals, 95)) - med, 2),
+        h_std_mm=round(float(vals.std()), 2),
         max_layer_mm=float(max_layer_mm),
     )
 

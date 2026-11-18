@@ -490,8 +490,9 @@
   function placedTag(p) {
     if (p.placed_by === "first") return '<span class="rs-tag info">основа</span>';
     if (p.placed_by === "poses") return '<span class="rs-tag ok">по позам руки</span>';
+    var lead = p.placed_by === "poses+wall" ? "позы + стена" : "по стене";
     var inf = p.info || {}, weak = inf.score < 0.3 || (inf.second && inf.second / inf.score > 0.85);
-    return '<span class="rs-tag ' + (weak ? "warn" : "ok") + '">по стене · ' + (inf.score != null ? inf.score.toFixed(2) : "?") + "</span>" +
+    return '<span class="rs-tag ' + (weak ? "warn" : "ok") + '">' + lead + ' · ' + (inf.score != null ? inf.score.toFixed(2) : "?") + "</span>" +
       (weak ? ' <span class="rs-muted">ненадёжно: мало перекрытия или стена без рельефа</span>' : "") +
       (inf.overlap_rms_mm != null ? ' <span class="rs-muted">шов ' + inf.overlap_rms_mm.toFixed(2) + " мм</span>" : "");
   }
@@ -529,7 +530,7 @@
         }).join("") + '</span><span class="rs-muted">от</span><select class="rs-inp" id="rs-wnb" style="flex:0 1 220px">' + nb + "</select></div>" : "") +
       '<div class="rs-muted" id="rs-wstatus"></div></div></div>' +
       (r ? '<div class="rs-kpis">' +
-        kpiBox("", "Неровность стены", r.p05_mm + " … +" + r.p95_mm + " мм", "90% поверхности · std " + r.std_mm + " мм") +
+        kpiBox("rs-wk-relief", "Неровность стены", r.p05_mm + " … +" + r.p95_mm + " мм", "90% поверхности · std " + r.std_mm + " мм") +
         kpiBox("rs-wk-layer", "Слой штукатурки", "…", "") + kpiBox("rs-wk-mat", "Материал", "…", "") +
         kpiBox("rs-wk-area", "Размер", (r.size_mm[0] / 10).toFixed(0) + "×" + (r.size_mm[1] / 10).toFixed(0) + " см", "") + "</div>" +
         '<div class="rs-pair"><div class="rs-box"><div class="h">Карта высот стены</div><div class="in"><a href="' + r.heightmap + '" target="_blank" rel="noopener">' +
@@ -555,6 +556,8 @@
       if (f.error) { $("rs-wfill").innerHTML = '<div class="rs-err" style="padding:20px">' + esc(f.error) + "</div>"; return; }
       setWKpi("rs-wk-layer", f.t_min_mm + " … " + f.t_max_mm + " мм", "в среднем " + f.t_mean_mm + " мм");
       setWKpi("rs-wk-mat", f.litres + " л ≈ " + f.kg + " кг", f.kg_per_m2 + " кг/м² на " + f.area_m2 + " м²");
+      if (f.h_p05_mm != null) setWKpi("rs-wk-relief", f.h_p05_mm + " … +" + f.h_p95_mm + " мм", "90% поверхности · std " + f.h_std_mm + " мм" +
+        (f.not_wall_cm2 > 0 ? " · без краёв (" + f.not_wall_cm2 + " см² не стена)" : ""));
       $("rs-wfill").innerHTML = '<a href="' + f.png_url + '" target="_blank" rel="noopener"><img src="' + f.png_url + "?v=" + encodeURIComponent(key) + '" alt=""></a>';
     })["catch"](function () { wallFillKey = ""; });
   }
@@ -735,7 +738,7 @@
       '<span class="rs-muted">' + (r.grid ? "сетка " + r.grid + " · " : "") + (r.frames ? r.frames + " кадров · " : "") +
       (r.seconds != null ? fmtTime(r.seconds) : "") + "</span></div>" +
       '<div class="rs-kpis">' +
-      kpi("", "Неровность стены", r.p05_mm != null ? r.p05_mm + " … +" + r.p95_mm + " мм" : "—", "90% поверхности" + (r.std_mm != null ? " · std " + r.std_mm + " мм" : "")) +
+      kpi("rs-k-relief", "Неровность стены", r.p05_mm != null ? r.p05_mm + " … +" + r.p95_mm + " мм" : "—", "90% поверхности" + (r.std_mm != null ? " · std " + r.std_mm + " мм" : "")) +
       kpi("rs-k-layer", "Слой штукатурки", "…", "") +
       kpi("rs-k-mat", "Материал", "…", "") +
       kpi("rs-k-plumb", "Отвес (по роботу)", "…", "") +
@@ -784,6 +787,9 @@
         if (f.protrusion_cm2 > 0) warn.push('<span class="rs-tag warn">Выступы ' + f.protrusion_cm2 + " см²: тоньше " + f.min_layer_mm +
           " мм на ≤ " + f.protrusion_max_mm + " мм — срезать или принять тоньше (розовым)</span>");
         if (f.thick_cm2 > 0) warn.push('<span class="rs-tag warn">Толще ' + f.max_layer_mm + " мм: " + f.thick_cm2 + " см² — в два слоя</span>");
+        if (f.not_wall_cm2 > 0) warn.push('<span class="rs-tag info">Не стена (край, проём, предмет): ' + f.not_wall_cm2 + " см² — исключено из плана</span>");
+        if (f.h_p05_mm != null) setKpi("rs-k-relief", f.h_p05_mm + " … +" + f.h_p95_mm + " мм", "90% поверхности · std " + f.h_std_mm + " мм" +
+          (f.not_wall_cm2 > 0 ? " · без краёв" : ""));
         $("rs-fill-warn").innerHTML = warn.length ? '<div class="rs-row" style="margin:0">' + warn.join("") + "</div>" : "";
         $("rs-fill-img").innerHTML = '<a href="' + f.png_url + '" target="_blank" rel="noopener"><img src="' + f.png_url + "?v=" +
           encodeURIComponent(key) + '" alt="Толщина слоя"></a>';
