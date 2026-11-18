@@ -279,7 +279,10 @@
       '<div class="rs-row"><span class="rs-muted">Перекрытие</span><span class="rs-seg" id="rs-overlap">' +
       '<button data-ov="0.65">65%</button><button data-ov="0.5">50%</button></span>' +
       '<span style="flex:1"></span><button class="rs-b small" data-cmd="corners_clear">Сбросить углы</button></div>' +
-      '<div class="rs-sum" id="rs-plan">—</div>') +
+      '<div class="rs-sum" id="rs-plan">—</div>' +
+      '<div class="rs-row" id="rs-shift"><span class="rs-muted">Соседний участок — сдвинуть область:</span>' +
+      '<span class="rs-seg"><button data-shift="-100,0">&larr; 10 см</button><button data-shift="100,0">10 см &rarr;</button>' +
+      '<button data-shift="0,100">&uarr; 10 см</button><button data-shift="0,-100">&darr; 10 см</button></span></div>') +
     step(3, "rs-s3", "Скан",
       '<div class="rs-row"><button class="rs-b" data-cmd="dry_run" id="rs-dry">Сухой прогон</button>' +
       '<button class="rs-b primary wide" data-cmd="scan" id="rs-scan">Скан</button></div>' +
@@ -597,6 +600,11 @@
     if (b && !b.disabled) send(b.getAttribute("data-cmd"));
     var c = e.target.closest("[data-corner]");
     if (c && !c.disabled) send("corner", { n: +c.getAttribute("data-corner") });
+    var sh = e.target.closest("[data-shift]");
+    if (sh && !sh.disabled) {
+      var d = sh.getAttribute("data-shift").split(",");
+      send("shift_area", { dx: +d[0], dy: +d[1] });
+    }
     var ov = e.target.closest("[data-ov]");
     if (ov && !ov.disabled) send("set_overlap", { value: +ov.getAttribute("data-ov") });
     var sp = e.target.closest("[data-speed]");
@@ -915,6 +923,8 @@
       btn.className = "rs-b" + (c[n - 1] ? " success" : (!c[0] && n === 1) || (c[0] && !c[1] && n === 2) ? " primary" : "");
       $("rs-c" + n + "s").textContent = c[n - 1] ? "задан — нажать ещё раз, чтобы переписать" : "не задан";
     });
+    $("rs-shift").style.display = c[0] && c[1] ? "" : "none";
+    page.querySelectorAll("[data-shift]").forEach(function (b) { b.disabled = scanBusy; });
     page.querySelectorAll("[data-ov]").forEach(function (b) {
       b.classList.toggle("on", Math.abs(+b.getAttribute("data-ov") - (s.overlap || 0.65)) < 0.01);
       b.disabled = scanBusy;

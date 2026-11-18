@@ -49,9 +49,9 @@ INJECT_TAG = '<script src="/rawshan/static/panel.js" defer></script>'
 ALLOWED_COMMANDS = {"connect", "disconnect", "stop", "cal_distance_start", "cal_x_start", "cal_y_start",
                     "cal_confirm", "cal_cancel", "save_calibration", "load_calibration", "hold_start", "reset_fault",
                     "corner", "corners_clear", "set_overlap", "dry_run", "scan",
-                    "jog", "jog_stop", "auto_calibrate"}
+                    "jog", "jog_stop", "auto_calibrate", "shift_area"}
 # Arguments a command may carry in its JSON body (anything else is dropped).
-COMMAND_ARGS = {"corner": {"n"}, "set_overlap": {"value"}, "jog": {"dir", "speed"}}
+COMMAND_ARGS = {"corner": {"n"}, "set_overlap": {"value"}, "jog": {"dir", "speed"}, "shift_area": {"dx", "dy"}}
 JOG_DIRECTIONS = {"x+", "x-", "y+", "y-", "z+", "z-", "toward", "away", "left", "right", "up", "down"}
 WALL_SCAN_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                              "modules", "wall_scan_test")

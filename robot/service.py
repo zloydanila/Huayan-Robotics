@@ -66,7 +66,8 @@ JOG_MIN_SPEED, JOG_MAX_SPEED = 2.0, 60.0
 JOG_WATCHDOG_S = 0.3  # SpeedL runtime for jog commands: release / lost connection -> the controller stops by itself
 # Jog wall guard: towards the wall the speed is capped to (gap - STOP) * SLOW_PER_MM (never below NEAR_SPEED),
 # so 50 mm/s is allowed from ~22 cm out and it's a crawl at the end; at STOP the move is refused.
-JOG_STOP_MM = 170.0       # also the nearest distance the camera still measures reliably
+SHIFT_MAX_MM = 300.0      # "shift area" buttons: max shift per click
+JOG_STOP_MM = 170.0      # also the nearest distance the camera still measures reliably
 JOG_SLOW_PER_MM = 1.0     # mm/s of allowed speed per mm of gap beyond JOG_STOP_MM
 JOG_NEAR_SPEED = 5.0
 JOG_SLOW_FROM_MM = 230.0  # before calibration (direction unknown): crawl when closer than this
@@ -412,6 +413,33 @@ class RawshanService:
     def _cmd_corners_clear(self):
         self._corners = [None, None]
         self._replan()
+
+    def _cmd_shift_area(self, dx: float = 0.0, dy: float = 0.0):
+        """Moves both corners along the wall: dx > 0 = right, dy > 0 = up (mm, wall
+        calibration directions). For neighbouring patches of a bigger wall without
+        re-aiming the corners by hand."""
+        if self._scan is not None:
+            raise RuntimeError("идёт скан")
+        if self._corners[0] is None or self._corners[1] is None:
+            raise RuntimeError("сначала задайте оба угла")
+        if not self._fully_calibrated():
+            raise RuntimeError("нужна калибровка")
+        dx, dy = float(np.clip(dx, -SHIFT_MAX_MM, SHIFT_MAX_MM)), float(np.clip(dy, -SHIFT_MAX_MM, SHIFT_MAX_MM))
+        wx, wy = self.wall_cal.x, self.wall_cal.y
+        new = []
+        for c in self._corners:
+            p = list(c)
+            p[wx.axis] += wx.sign * dx
+            p[wy.axis] += wy.sign * dy
+            new.append(tuple(p))
+        self._corners = new
+        self._replan()
+        parts = []
+        if dx:
+            parts.append(f"{'вправо' if dx > 0 else 'влево'} на {abs(dx) / 10:.0f} см")
+        if dy:
+            parts.append(f"{'вверх' if dy > 0 else 'вниз'} на {abs(dy) / 10:.0f} см")
+        self._msg("Область сдвинута " + " и ".join(parts) + " -- сначала «Сухой прогон», потом «Скан»")
 
     def _cmd_set_overlap(self, value: float = OVERLAP_FRACTION):
         v = float(value)
