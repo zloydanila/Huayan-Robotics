@@ -287,6 +287,7 @@
     step(3, "rs-s3", "Скан",
       '<div class="rs-row"><button class="rs-b" data-cmd="dry_run" id="rs-dry">Сухой прогон</button>' +
       '<button class="rs-b primary wide" data-cmd="scan" id="rs-scan">Скан</button></div>' +
+      '<div class="rs-row" id="rs-resume-row" style="display:none"><button class="rs-b warn wide" data-cmd="scan_resume" id="rs-resume">Продолжить скан</button></div>' +
       '<div id="rs-progress" class="rs-muted">Сухой прогон проезжает точки медленно, без съёмки — для проверки маршрута.</div>' +
       '<div id="rs-last"></div>') +
     '  </div>' +
@@ -955,6 +956,11 @@
     $("rs-dry").className = "rs-b" + (cf && cf.kind === "dry" ? " warn" : "");
     $("rs-dry").textContent = cf && cf.kind === "dry" ? "Подтвердить: рука уедет на " + cf.dist_cm + " см" : "Сухой прогон";
     $("rs-scan").className = "rs-b wide " + (cf && cf.kind === "scan" ? "warn" : "primary");
+    var rsm = s.resumable;
+    $("rs-resume-row").style.display = rsm && !busy ? "" : "none";
+    $("rs-resume").disabled = !ready || busy;
+    $("rs-resume").textContent = cf && cf.kind === "resume" ? "Подтвердить: рука уедет на " + cf.dist_cm + " см" :
+      rsm ? "Продолжить скан (кадр " + (rsm.done + 1) + " из " + rsm.total + ")" : "Продолжить скан";
     $("rs-scan").textContent = cf && cf.kind === "scan" ? "Подтвердить: рука уедет на " + cf.dist_cm + " см" : "Скан";
     var sc = s.scan;
     guard($("rs-progress")).innerHTML = sc && sc.kind !== "autocal" ?

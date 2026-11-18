@@ -131,6 +131,7 @@ class RawshanService:
         self._jog_blocked = None               # (axis, sign) found to close on the wall before calibration
         self._shift = [0.0, 0.0]               # total "shift area" since the corners were marked (mm)
         self._confirm = None                   # pending long first move: dict(kind, dist_mm, until)
+        self._resumable = None                 # interrupted scan that can be continued: dict(cp, run_dir, t0, plan)
         self._update_snapshot(None, None, "")
 
     # --- public API (any thread) ------------------------------------------------
@@ -311,6 +312,8 @@ class RawshanService:
             corners=[None if p is None else [round(float(v), 1) for v in p[:3]] for p in self._corners],
             overlap=self._overlap,
             shift_mm=[round(self._shift[0]), round(self._shift[1])],
+            resumable=(dict(done=self._resumable["cp"]._shot_index, total=self._plan.frames)
+                       if self._resumable and self._plan is self._resumable["plan"] else None),
             confirm=(dict(kind=self._confirm["kind"], dist_cm=round(self._confirm["dist_mm"] / 10))
                      if self._confirm and time.monotonic() < self._confirm["until"] else None),
             plan=None if self._plan is None else dict(
@@ -483,23 +486,87 @@ class RawshanService:
             raise RuntimeError("сначала отметьте оба угла области" + (f" ({self._plan_error})" if self._plan_error else ""))
         if self.controller.state not in (STATE_READY, STATE_RUNNING):
             raise RuntimeError("удержание в ошибке или калибровка не завершена")
-        cur = self.arm.read_tcp_pose().as_tuple()
-        dist = float(np.linalg.norm(np.subtract(self._plan.start_pose[:3], cur[:3])))
-        c = self._confirm
-        if dist > LONG_MOVE_MM and not (c and c["kind"] == kind and time.monotonic() < c["until"]):
-            self._confirm = dict(kind=kind, dist_mm=dist, until=time.monotonic() + CONFIRM_WINDOW_S)
-            self._msg(f"Рука уедет на {dist / 10:.0f} см в угол 1. Проверьте, что путь свободен, и нажмите кнопку "
-                      f"ещё раз в течение {CONFIRM_WINDOW_S:.0f} с", "warn")
+        if not self._long_move_ok(kind, self._plan.start_pose, "в угол 1"):
             return
-        self._confirm = None
         self.heartbeat()
         self.arm.stop()
         self.controller.state = STATE_READY
-        self._result = None if kind == "scan" else self._result
+        if kind == "scan":
+            self._result = None
+            self._resumable = None   # a new scan replaces the interrupted one
         self._scan = dict(kind=kind, phase="to_start", t0=time.monotonic(), sent=False)
         self._msg("Сухой прогон: рука едет в угол 1" if kind == "dry" else "Скан: рука едет в угол 1")
 
+    def _long_move_ok(self, kind: str, target, where: str) -> bool:
+        """A first move longer than LONG_MOVE_MM needs a second press of the same button within
+        CONFIRM_WINDOW_S (the page shows it in orange). True = go."""
+        cur = self.arm.read_tcp_pose().as_tuple()
+        dist = float(np.linalg.norm(np.subtract(target[:3], cur[:3])))
+        c = self._confirm
+        if dist > LONG_MOVE_MM and not (c and c["kind"] == kind and time.monotonic() < c["until"]):
+            self._confirm = dict(kind=kind, dist_mm=dist, until=time.monotonic() + CONFIRM_WINDOW_S)
+            self._msg(f"Рука уедет на {dist / 10:.0f} см {where}. Проверьте, что путь свободен, и нажмите кнопку "
+                      f"ещё раз в течение {CONFIRM_WINDOW_S:.0f} с", "warn")
+            return False
+        self._confirm = None
+        return True
+
+    def _park_scan(self):
+        """Keep an interrupted real scan (frames taken so far) so it can be continued."""
+        s = self._scan
+        if not s or s.get("kind") != "scan" or s.get("cp") is None:
+            return
+        cp = s["cp"]
+        if cp.resume_pose() is None:
+            return
+        self._resumable = dict(cp=cp, run_dir=s["run_dir"], t0=s["t0"], plan=self._plan)
+        self._msg(f"Скан можно продолжить с кадра {cp._shot_index + 1} из {self._plan.frames} -- "
+                  "кнопка «Продолжить скан»", "warn")
+
+    def _cmd_scan_resume(self):
+        self._require_ready()
+        if self._scan is not None:
+            raise RuntimeError("уже идёт скан")
+        r = self._resumable
+        if r is None:
+            raise RuntimeError("нечего продолжать")
+        if self._plan is not r["plan"]:
+            raise RuntimeError("область или калибровка изменились после обрыва -- начните скан заново")
+        if self.controller.state not in (STATE_READY, STATE_RUNNING):
+            raise RuntimeError("удержание в ошибке или калибровка не завершена")
+        cp = r["cp"]
+        target = cp.resume_pose()
+        if not self._long_move_ok("resume", target, f"к кадру {cp._shot_index + 1}"):
+            return
+        if self._pool is None:
+            raise RuntimeError("нет фоновой обработки кадров -- переподключитесь")
+        cp._capture_fn = self._make_capture_fn()       # the camera / worker pool may be new after a reconnect
+        self._revive_clouds(cp)
+        self.heartbeat()
+        self.arm.stop()
+        self.controller.state = STATE_READY
+        self._result = None
+        self._resumable = None
+        self._scan = dict(kind="scan", phase="to_resume", t0=r["t0"], sent=False, cp=cp, run_dir=r["run_dir"],
+                          target=target)
+        self._msg(f"Продолжение скана: рука едет к кадру {cp._shot_index + 1} из {self._plan.frames}")
+
+    def _revive_clouds(self, cp):
+        """Frames whose background processing was lost (pool shut down by a disconnect) are
+        processed again from the raw data the scan keeps."""
+        for k, c in enumerate(cp._clouds):
+            fut = getattr(c, "_future", None)
+            if fut is None or getattr(c, "_pcd", None) is not None:
+                continue
+            if fut.cancelled() or (fut.done() and fut.exception() is not None):
+                raw = cp._raws[k]
+                ci = raw["intrinsics"]
+                intr = dict(width=ci.width, height=ci.height, fx=ci.fx, fy=ci.fy, cx=ci.cx, cy=ci.cy)
+                c._future = self._pool.submit(_process_job, raw["depth_avg"], raw["color_bgr"], raw["ir_avg"], intr,
+                                              raw.get("depth_trunc_m", 4.0))
+
     def _abort_scan(self, reason: str):
+        self._park_scan()
         try:
             self.arm.stop()
         except Exception:
@@ -535,6 +602,10 @@ class RawshanService:
                     else:
                         s.update(phase="approach")
                 return
+            if s["phase"] == "to_resume":
+                if self._move_step(s, s["target"], MOVE_TO_START_SPEED_MM_S):
+                    s.update(phase="approach")
+                return
             if s["phase"] == "dry":
                 if s["idx"] >= len(s["points"]):
                     self._scan = None
@@ -564,7 +635,12 @@ class RawshanService:
                 if s["stable"] >= APPROACH_STABLE_FRAMES:
                     self.arm.stop()
                     self.arm.wait_until_ready()
-                    self._begin_capture(pose)
+                    if s.get("cp") is not None:      # continuing an interrupted scan
+                        s["cp"].resume_capture()
+                        s["phase"] = "scan"
+                        self._msg(f"Скан продолжается: кадр {s['cp']._shot_index + 1} из {self._plan.frames}")
+                    else:
+                        self._begin_capture(pose)
                 return
             if s["phase"] == "scan":
                 cp = s["cp"]
@@ -581,6 +657,17 @@ class RawshanService:
         except Exception as e:
             self._abort_scan(str(e))
 
+    def _make_capture_fn(self):
+        ci = self.cam.intrinsics
+        intr = dict(width=ci.width, height=ci.height, fx=ci.fx, fy=ci.fy, cx=ci.cx, cy=ci.cy)
+        cam, pool = self.cam, self._pool
+
+        def capture_fn():
+            depth, color, ir = grab_frames(cam, CAPTURE_FRAMES, CAPTURE_FLUSH_S)
+            fut = pool.submit(_process_job, depth, color, ir, intr, 4.0)
+            return LazyCloud(fut), dict(depth_avg=depth, color_bgr=color, ir_avg=ir, intrinsics=ci, depth_trunc_m=4.0)
+        return capture_fn
+
     def _begin_capture(self, pose):
         s = self._scan
         run_dir = os.path.join(RUNS_DIR, time.strftime("%Y%m%d_%H%M%S"))
@@ -592,14 +679,7 @@ class RawshanService:
         with open(os.path.join(run_dir, "scan_plan.json"), "w", encoding="utf-8") as f:
             json.dump(dict(plan=self._plan.to_dict(), target_mm=self.controller.target_mm, dry_run=False,
                            source="web", overlap=self._overlap, calibration=calib), f, indent=2, ensure_ascii=False)
-        ci = self.cam.intrinsics
-        intr = dict(width=ci.width, height=ci.height, fx=ci.fx, fy=ci.fy, cx=ci.cx, cy=ci.cy)
-        cam, pool = self.cam, self._pool
-
-        def capture_fn():
-            depth, color, ir = grab_frames(cam, CAPTURE_FRAMES, CAPTURE_FLUSH_S)
-            fut = pool.submit(_process_job, depth, color, ir, intr, 4.0)
-            return LazyCloud(fut), dict(depth_avg=depth, color_bgr=color, ir_avg=ir, intrinsics=ci, depth_trunc_m=4.0)
+        capture_fn = self._make_capture_fn()
 
         p = self._plan
         cp = WallScanCheckpoint1(x_axis=p.x_axis, x_sign=p.x_sign, step_mm=p.step_x_mm, y_axis=p.y_axis,
@@ -872,6 +952,7 @@ class RawshanService:
         except Exception:
             pass
         if self._scan is not None:
+            self._park_scan()
             self._scan = None
             self._msg("Скан прерван", "error")
         if self.controller.state in MOTION_STATES:
@@ -937,6 +1018,7 @@ class RawshanService:
         self._msg("Отключено")
 
     def _disconnect(self, keep_status: bool = False):
+        self._park_scan()
         self._scan = None
         if self._pool is not None:
             self._pool.shutdown(wait=False, cancel_futures=True)
@@ -964,6 +1046,7 @@ class RawshanService:
         if self.arm is not None:
             self.arm.stop()
         if self._scan is not None:
+            self._park_scan()
             self._scan = None
             self._msg("Скан остановлен кнопкой СТОП", "warn")
         c = self.controller

@@ -261,6 +261,24 @@ class WallScanCheckpoint1:
         log.info("Checkpoint 1 grid scan started: %d x %d (x_steps x y_steps), step=%.1fmm y_step=%.1fmm",
                   self.x_steps, self.y_steps, self.step_mm, self.y_step_mm)
 
+    def resume_pose(self) -> Optional[tuple]:
+        """TCP pose of the next frame NOT yet taken, for continuing an interrupted
+        scan (STOP / fault / lost page); None if there's nothing to continue
+        (no frame taken yet, or already stitching / done). After a frame the
+        scan always sets the next move (axis + target) before moving, so the
+        next frame's pose = the last captured pose with that axis at the target."""
+        if self._shot_index == 0 or self._current_pose is None or self.state in (PHASE_STITCHING, PHASE_DONE):
+            return None
+        p = list(self._current_pose)
+        p[self._move_axis] = self._target_mm
+        return tuple(p)
+
+    def resume_capture(self):
+        """Continue an interrupted scan: the caller has driven the arm to resume_pose(),
+        re-acquired the distance and stopped the arm -- take the next frame now."""
+        self.state = PHASE_CAPTURE
+        self.fail_reason = ""
+
     def update(self, pose: tuple, dist_mm: Optional[float], standoff_controller, arm):
         """Call once per frame. arm: the ElfinArm, used to issue axis speed
         commands and to stop at the end of each move.
