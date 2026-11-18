@@ -1,0 +1,206 @@
+"""Fake Elfin arm + fake Ferret camera for running RawshanService without hardware.
+
+The fake world: a flat, slightly tilted, textured wall. Distance to it shrinks
+when the TCP moves along DIST_AXIS in the + direction (towards the wall);
+along the other two base axes the colour texture slides like a real camera
+view would (camera "right" = -Y, "up" = +Z), so auto-calibration and texture
+joins have something to work with.
+"""
+import os
+import sys
+import time
+
+import numpy as np
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "robot"))
+
+import service as S  # noqa: E402  (also puts the module folders on sys.path)
+from ferret_camera import Intrinsics  # noqa: E402
+import tempfile  # noqa: E402
+
+# NEVER let a test touch the operator's real calibration: auto-calibration saves to
+# S.CALIBRATION_FILE, and the page's "load saved calibration" reads the axes from it.
+_TMP = tempfile.mkdtemp(prefix="rawshan_test_")
+S.CALIBRATION_FILE = os.path.join(_TMP, "saved_calibration.json")
+# ... nor the scan history the page lists (a test scan that dies half-way would stay there)
+S.RUNS_DIR = os.path.join(_TMP, "debug_runs")
+os.makedirs(S.RUNS_DIR, exist_ok=True)
+
+DIST_AXIS = 0            # +X base = towards the wall
+WALL_AT_MM = 360.0       # wall distance when TCP X = 0
+ACC = 500.0
+PX_PER_MM = 956.29 / 260.0
+
+
+class _Pose(tuple):
+    def as_tuple(self):
+        return tuple(self)
+
+
+class _State:
+    error = False
+    emergency_stop = False
+    error_code = 0
+
+
+class FakeArm:
+    """SpeedL with a watchdog (like the controller: runtime_s), MoveL with a constant speed."""
+
+    def __init__(self):
+        self.p = np.zeros(6)
+        self.vel = np.zeros(6)
+        self.cmd = np.zeros(6)
+        self.t_cmd = self.t = time.monotonic()
+        self.runtime = 0.5
+        self.target = None
+        self.move_speed = 0.0
+        self.moves = []          # every MoveL target (for tests)
+
+    def physics(self):
+        now = time.monotonic()
+        dt, self.t = now - self.t, now
+        if self.target is not None:
+            d = self.target[:3] - self.p[:3]
+            n = np.linalg.norm(d)
+            step = self.move_speed * dt
+            if n <= step:
+                self.p[:3] = self.target[:3]
+                self.target = None
+                self.vel[:] = 0
+            else:
+                self.p[:3] += d / n * step
+            return
+        tgt = self.cmd if now - self.t_cmd <= self.runtime else np.zeros(6)
+        self.vel += np.clip(tgt - self.vel, -ACC * dt, ACC * dt)
+        self.p[:3] += self.vel[:3] * dt
+
+    def read_tcp_pose(self):
+        self.physics()
+        return _Pose(self.p.tolist())
+
+    def read_state(self):
+        return _State()
+
+    def set_speed_along_axis(self, axis, speed, linear_acc=500, angular_acc=150, runtime_s=0.5):
+        self.cmd = np.zeros(6)
+        self.cmd[axis] = speed
+        self.runtime = runtime_s
+        self.t_cmd = time.monotonic()
+
+    def set_speed_vector(self, speeds, **kw):
+        self.cmd = np.zeros(6)
+        for a, v in speeds.items():
+            self.cmd[a] = v
+        self.runtime = kw.get("runtime_s", 0.5)
+        self.t_cmd = time.monotonic()
+
+    def stop(self):
+        self.cmd = np.zeros(6)
+        self.t_cmd = time.monotonic()
+        self.target = None
+
+    def wait_until_ready(self, timeout_s=10):
+        t0 = time.monotonic()
+        while (np.abs(self.vel).max() > 1e-6 or self.target is not None) and time.monotonic() - t0 < timeout_s:
+            time.sleep(0.005)
+            self.physics()
+
+    def move_to_pose(self, pose, speed_mm_s=50.0, acc_mm_s2=50.0, radius_mm=0.0):
+        self.target = np.array(pose, dtype=float)
+        self.move_speed = speed_mm_s
+        self.moves.append(tuple(pose))
+
+    def is_motion_done(self):
+        self.physics()
+        return self.target is None and np.abs(self.vel).max() < 1e-6
+
+    def close(self):
+        pass
+
+
+class _Frame:
+    pass
+
+
+class FakeCam:
+    intrinsics = Intrinsics(width=1280, height=800, fx=956.29, fy=956.29, cx=635.47, cy=395.57)
+
+    def __init__(self, arm: FakeArm, seed: int = 1):
+        import cv2
+        self.arm = arm
+        self.t_next = time.monotonic()
+        rng = np.random.default_rng(seed)
+        self.tex = cv2.GaussianBlur((rng.random((1800, 2600)) * 255).astype(np.uint8), (0, 0), 3)
+        yy, xx = np.mgrid[0:800, 0:1280]
+        self.ripple = (0.2 * np.sin(xx / 40.0) * np.cos(yy / 55.0)).astype(np.float32)
+
+    def wall_dist(self):
+        p = self.arm.p
+        return WALL_AT_MM - p[DIST_AXIS] + 0.05 * p[1] - 0.03 * p[2]
+
+    def read(self, timeout_ms=200):
+        import cv2
+        now = time.monotonic()
+        if now < self.t_next:
+            time.sleep(self.t_next - now)
+        self.t_next = max(self.t_next + 1 / 30, time.monotonic())
+        self.arm.physics()
+        f = _Frame()
+        f.depth_mm = (self.wall_dist() + self.ripple + np.random.normal(0, 0.05, (800, 1280))).astype(np.float32)
+        f.ir_gray = np.full((800, 1280), 100, np.uint8)
+        ox = int(round(650 - self.arm.p[1] * PX_PER_MM))   # camera right = -Y -> view slides right
+        oy = int(round(500 - self.arm.p[2] * PX_PER_MM))   # camera up = +Z -> view slides up
+        ox, oy = int(np.clip(ox, 0, 2600 - 1280)), int(np.clip(oy, 0, 1800 - 800))
+        f.color_bgr = cv2.cvtColor(self.tex[oy:oy + 800, ox:ox + 1280], cv2.COLOR_GRAY2BGR)
+        return f
+
+    def device_name(self):
+        return "FakeCam"
+
+    def stop(self):
+        pass
+
+
+def make_service(calibrated: bool = True, start_dist_mm: float = 260.0):
+    """A started RawshanService on the fake hardware. calibrated: distance + wall axes set
+    (towards the wall = +X, right = -Y, up = +Z)."""
+    arm = FakeArm()
+    arm.p[DIST_AXIS] = WALL_AT_MM - start_dist_mm
+    svc = S.RawshanService()
+    svc.arm, svc.cam = arm, FakeCam(arm)
+    svc._status = "ready"
+    if calibrated:
+        svc.controller.calibration = S.Calibration(axis=DIST_AXIS, sign=-1, origin_mm=float(arm.p[DIST_AXIS]),
+                                                   correlation=-0.99)
+        svc.controller.state = S.STATE_READY
+        svc.wall_cal.x = S.AxisCalibration(axis=1, sign=-1, origin_mm=0.0)
+        svc.wall_cal.y = S.AxisCalibration(axis=2, sign=1, origin_mm=0.0)
+    svc.start()
+    return svc, arm
+
+
+def hold_jog(svc, direction, seconds, speed=50.0):
+    """Like the panel: repeat the jog command every 100 ms while 'held', then release."""
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < seconds:
+        svc.heartbeat()
+        svc.command("jog", dir=direction, speed=speed)
+        time.sleep(0.1)
+    svc.command("jog_stop")
+    time.sleep(0.5)
+
+
+def wait_for(cond, timeout, svc=None, step=0.1):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        if svc is not None:
+            svc.heartbeat()
+        if cond():
+            return True
+        time.sleep(step)
+    return False
+
+
+def last_messages(svc, n=3):
+    return [m["text"] for m in svc.snapshot()["messages"][-n:]]

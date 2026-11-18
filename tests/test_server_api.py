@@ -1,0 +1,52 @@
+"""Web server without the robot: command whitelist, argument filtering, path safety (~5 s)."""
+import os
+import sys
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "robot", "web"))
+
+import server  # noqa: E402
+
+
+class ServerApi(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import warnings
+        warnings.filterwarnings("ignore", category=DeprecationWarning)
+        from fastapi.testclient import TestClient
+        app = server.create_app("127.0.0.1", with_robot=False)
+        app.state.service = None          # what the lifespan sets without a robot (lifespan isn't run: no ports opened)
+        cls.c = TestClient(app)
+
+    def test_unknown_command_is_rejected(self):
+        self.assertEqual(self.c.post("/rawshan/api/cmd/shutdown_everything").status_code, 404)
+
+    def test_known_command_without_robot(self):
+        self.assertEqual(self.c.post("/rawshan/api/cmd/stop").status_code, 503)
+
+    def test_new_commands_are_whitelisted(self):
+        for name in ("jog", "jog_stop", "auto_calibrate", "shift_area"):
+            self.assertIn(name, server.ALLOWED_COMMANDS)
+        self.assertEqual(server.COMMAND_ARGS["shift_area"], {"dx", "dy"})
+
+    def test_fill_rejects_bad_run_names(self):
+        for bad in ("..%2F..%2Fsecret", "20261118_082106/../x", "abc"):
+            self.assertEqual(self.c.get(f"/rawshan/api/fill?run={bad}&layer=5").status_code, 404, bad)
+
+    def test_fill_rejects_odd_layer(self):
+        runs = [d for d in os.listdir(server.RUNS_DIR) if server.RUN_NAME_RE.match(d)] if os.path.isdir(server.RUNS_DIR) else []
+        if not runs:
+            self.skipTest("no saved scans on this machine")
+        self.assertEqual(self.c.get(f"/rawshan/api/fill?run={runs[0]}&layer=7").status_code, 400)
+
+    def test_wall_ids_are_checked(self):
+        self.assertEqual(self.c.get("/rawshan/api/walls/..%5C..%5Cx").status_code, 400)
+        self.assertEqual(self.c.post("/rawshan/api/walls/nope/add", json={"run": "../../x"}).status_code, 400)
+
+    def test_state_without_robot(self):
+        self.assertEqual(self.c.get("/rawshan/api/state").json()["status"], "no-robot")
+
+
+if __name__ == "__main__":
+    unittest.main()
