@@ -33,10 +33,20 @@ class FillPlan(unittest.TestCase):
     def test_far_off_plane_is_not_wall(self):
         h = np.zeros((150, 200))
         h[60:90, 80:120] = -4.0
-        h[:, :12] = -30.0                               # plywood edge and what's behind it
+        h[:, :12] = -80.0                               # an opening / what's behind the board edge
         p = FP.compute_fill_plan(h, 2.0, min_layer_mm=5.0)
         self.assertGreater(p["not_wall_cm2"], 0.0)
         self.assertAlmostEqual(p["t_max_mm"], 9.0, delta=0.3, msg="the edge must not count as a 35 mm layer")
+
+
+class RealBulgeStaysWall(unittest.TestCase):
+    def test_a_45mm_step_is_plastered_not_cut_out(self):
+        # scan 2026-11-18 10:01: a bulge with a ~45 mm sharp edge must stay in the plan
+        h = np.zeros((150, 200))
+        h[:, 100:] = 45.0
+        p = FP.compute_fill_plan(h, 2.0, min_layer_mm=5.0)
+        self.assertEqual(p["not_wall_cm2"], 0.0)
+        self.assertGreater(p["t_max_mm"], 45.0)
 
 
 class ReportNumbers(unittest.TestCase):
@@ -44,7 +54,7 @@ class ReportNumbers(unittest.TestCase):
         from report import wall_stats
         rng = np.random.default_rng(2)
         h = rng.normal(0, 1.5, (150, 200))
-        h[:, :12] = -30.0
+        h[:, :12] = -80.0
         a = wall_stats(h)
         b = FP.compute_fill_plan(h, 2.0)
         self.assertEqual((a["std_mm"], a["p05_mm"], a["p95_mm"]), (b["h_std_mm"], b["h_p05_mm"], b["h_p95_mm"]))

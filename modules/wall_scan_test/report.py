@@ -49,7 +49,7 @@ def build_report(folder: str, title: str, subtitle: str, layer_mm: float = 5.0, 
              f"слой {fp['t_min_mm']} … {fp['t_max_mm']} мм (в среднем {fp['t_mean_mm']} мм)"),
             ("Материал (гипс, ~0.85 кг/л)", f"{fp['litres']} л ≈ {fp['kg']} кг  ({fp['kg_per_m2']} кг/м²)"),
         ]
-        if plumb:
+        if plumb and plumb.get("lean_se_mm_per_m", 99) <= 10:
             rows.append(("Отвес (по роботу)", plumb.get("text", "")))
         notes = []
         if fp.get("protrusion_cm2"):

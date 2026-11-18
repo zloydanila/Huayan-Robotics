@@ -787,7 +787,8 @@
         setKpi("rs-k-mat", f.litres + " л ≈ " + f.kg + " кг", f.kg_per_m2 + " кг/м²");
         var ka = $("rs-k-area"); if (ka) ka.querySelector(".v").innerHTML = f.area_m2 + " м²";
         var pl = f.plumb;
-        if (pl) setKpi("rs-k-plumb", Math.abs(pl.lean_mm_per_m).toFixed(1) + " мм/м " + (pl.lean_mm_per_m > 0 ? "от" : "на") + " робота",
+        if (pl && pl.lean_se_mm_per_m > 10) setKpi("rs-k-plumb", "—", "мало высоты (" + pl.span_up_mm + " мм) — точность ±" + Math.round(pl.lean_se_mm_per_m) + " мм/м");
+        else if (pl) setKpi("rs-k-plumb", Math.abs(pl.lean_mm_per_m).toFixed(1) + " мм/м " + (pl.lean_mm_per_m > 0 ? "от" : "на") + " робота",
           "верх стены · ±" + pl.lean_se_mm_per_m + " мм/м (по " + pl.span_up_mm + " мм высоты)");
         else setKpi("rs-k-plumb", "—", "нужен скан в 2+ ряда");
         var warn = [];

@@ -28,8 +28,10 @@ TOP_PERCENTILE = 99.5           # "highest bump" ignoring the noisiest 0.5% of c
 EDGE_TRIM_MM = 8.0              # frame-edge depth is the noisiest -- drop a thin border of the map
 MAX_LAYER_MM = 30.0             # thicker than this -> usually two passes (gypsum), reported separately
 KG_PER_LITRE = 0.85             # gypsum plaster consumption ~8.5 kg/m2 per 10 mm (Rotband-like)
-PLAN_VERSION = 2                # bump when the maths changes -> cached fill_*.json are recomputed
-NOT_WALL_MM = 15.0              # farther than this from the plane = not the wall (edge, opening, object) -> excluded
+PLAN_VERSION = 3                # bump when the maths changes -> cached fill_*.json are recomputed
+NOT_WALL_MM = 50.0              # farther than this from the plane = not the wall (opening, object) -> excluded.
+                                # 15 mm (first try) cut away a REAL 45 mm bulge (scan 2026-11-18 10:01): real walls
+                                # deviate by several cm, which is exactly what plaster is for
 NOT_WALL_GROW_MM = 6.0          # ... plus this much around it (the transition is smeared by the depth filter)
 
 
