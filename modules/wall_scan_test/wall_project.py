@@ -106,9 +106,35 @@ def _pose_transform(run_b, run_a, check_orientation: bool = True):
     if check_orientation and dang > ORIENT_TOL_DEG:
         return None, f"ориентация руки отличается на {dang:.1f}°"
     xa, ya, da, ds = plan_a["plan"]["x_axis"], plan_a["plan"]["y_axis"], ca["distance"]["axis"], ca["distance"]["sign"]
+    d = np.subtract(pose_b[:3], pose_a[:3])
     T = np.eye(4)
-    T[:3, 3] = np.array([-(pose_b[xa] - pose_a[xa]), -(pose_b[ya] - pose_a[ya]), -ds * (pose_b[da] - pose_a[da])]) / 1000.0
+    R = _camera_rotation(run_a, run_b)
+    if R is not None:   # measured camera axes (camera_axes.py): correct in depth too
+        T[:3, 3] = R @ d / 1000.0
+        return T, "по осям камеры"
+    T[:3, 3] = np.array([-d[xa], -d[ya], -ds * d[da]]) / 1000.0
     return T, ""
+
+
+def _camera_rotation(*runs):
+    """Base -> camera rotation measured inside the given scans (cached next to each scan; ~1 min the
+    first time). Averaged over the scans that have it; None if none could be measured."""
+    import camera_axes as CA
+    Rs = []
+    for run in runs:
+        d = os.path.join(RUNS_DIR, run)
+        est = CA.load_for_run(d)
+        if est is None:
+            try:
+                est = CA.estimate_for_run(d)
+            except Exception:
+                est = None
+        if est is not None and est.get("pairs_used", 0) >= 4 and est.get("resid_mm", 99) < 4.0:
+            Rs.append(np.array(est["R"]))
+    if not Rs:
+        return None
+    U, _, Vt = np.linalg.svd(sum(Rs))   # mean rotation
+    return U @ np.diag([1, 1, np.sign(np.linalg.det(U @ Vt))]) @ Vt
 
 
 def _merged(w, clouds, exclude=None):
@@ -182,6 +208,11 @@ def add_patch(wid, run, moved: bool = False, neighbor: int = -1, direction: str 
                 T, reg = register_patches(_merged(w, clouds), new, init, search_mm=40.0, rot_deg=1.5)
                 placed_by = "poses+wall"
                 info.update(reg)
+                if why:
+                    info["poses"] = why
+                # how far the wall moved the pose placement (small = poses and wall agree)
+                c = np.asarray(new.points).mean(axis=0)
+                info["pose_vs_wall_mm"] = round(float(np.linalg.norm((T[:3, :3] @ c + T[:3, 3]) - (init[:3, :3] @ c + init[:3, 3])) * 1000), 1)
             else:
                 info["note"] = f"по позам нельзя ({why}) -- склейка по стене"
         if T is None:

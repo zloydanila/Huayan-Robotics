@@ -101,7 +101,8 @@ def _process_job(depth_avg, color_bgr, ir_avg, intr: dict, depth_trunc_m: float)
     The camera's fixed depth pattern (depth_pattern.npz, if calibrated) is
     subtracted first; the raw depth saved to debug_runs stays uncorrected."""
     from depth_pattern import apply_pattern
-    pcd = process_capture(apply_pattern(depth_avg), color_bgr, ir_avg, Intrinsics(**intr), depth_trunc_m=depth_trunc_m)
+    from camera_color import fix_color
+    pcd = process_capture(apply_pattern(depth_avg), fix_color(color_bgr), ir_avg, Intrinsics(**intr), depth_trunc_m=depth_trunc_m)
     pts = np.asarray(pcd.points, dtype=np.float32)
     cols = np.asarray(pcd.colors, dtype=np.float32) if pcd.has_colors() else None
     return pts, cols

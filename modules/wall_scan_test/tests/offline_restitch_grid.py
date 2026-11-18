@@ -148,6 +148,8 @@ def load_shot(shot_dir: str, planned_pose: tuple, crop: float = 1.0, fuse_crop: 
 
 
 def build_cloud(depth, color, ir, intr):
+    from camera_color import fix_color
+    color = fix_color(color)  # colour content onto the depth pixel grid (camera_color.py)
     if ir is not None and color is not None:
         pcd = process_capture(depth, color, ir, intr)
     else:

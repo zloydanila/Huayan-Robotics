@@ -1,0 +1,5 @@
+{
+  "sx": 0.889,
+  "sy": 0.983,
+  "measured": "2026-11-18, texture-only joins of neighbouring frames vs robot displacement, scans 20261118_082106 / 082551 / 052857 / 034231: horizontal median 0.8893 (n=28, IQR 0.885-0.895), vertical median 0.9830 (n=24, IQR 0.951-0.997)"
+}
