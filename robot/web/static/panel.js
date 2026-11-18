@@ -173,7 +173,7 @@
     ".rs-run:hover{background:" + C.surface2 + "}",
     ".rs-run.on{background:rgba(55,144,252,.18);border-color:" + C.blue + "}",
     ".rs-result{min-width:0;display:flex;flex-direction:column;gap:14px}",
-    ".rs-rhead{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}",
+    ".rs-rhead{display:flex;align-items:center;gap:12px;flex-wrap:wrap}",
     ".rs-rhead .d{font-size:20px;font-weight:500;color:#fff}",
     ".rs-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}",
     ".rs-kpi{background:" + C.surface + ";border:1px solid " + C.border + ";border-radius:6px;padding:10px 12px}",
@@ -221,7 +221,9 @@
     '  <span class="rs-tabs"><button data-tab="scan">Сканирование</button>' +
     '   <button data-tab="results">Результаты<span class="rs-new" id="rs-new">новый</span></button>' +
     '   <button data-tab="wall">Стена</button></span>' +
-    '  <span class="rs-tag hd" id="rs-conn">—</span><span class="sp"></span>' +
+    '  <span class="rs-tag hd" id="rs-conn">—</span>' +
+    '  <span class="rs-tag warn" id="rs-battery" style="display:none;background:#fff" title="Windows урезает процессор от батареи">от батареи: скан в ~3 раза медленнее</span>' +
+    '  <span class="sp"></span>' +
     '  <button class="rs-b ghost" data-cmd="connect" id="rs-connect">Подключить</button>' +
     '  <button class="rs-b ghost" data-cmd="disconnect" id="rs-disconnect">Отключить</button>' +
     '  <button class="rs-b stop" data-cmd="stop">СТОП</button>' +
@@ -517,7 +519,8 @@
     }).join("");
     var nb = w.patches.map(function (p, i) { return '<option value="' + i + '"' + (i === w.patches.length - 1 ? " selected" : "") + ">участка " + (i + 1) + " (" + runDate(p.run) + ")</option>"; }).join("");
     box.innerHTML =
-      '<div class="rs-rhead"><span class="d">' + esc(w.name) + '</span><span class="rs-muted">' + w.patches.length + " участков · станций " + (w.stations || 1) + "</span></div>" +
+      '<div class="rs-rhead"><span class="d">' + esc(w.name) + '</span><span class="rs-muted">' + w.patches.length + " участков · станций " + (w.stations || 1) + "</span>" +
+      '<span style="flex:1"></span>' + (r ? '<a class="rs-b small" data-report="wall=' + encodeURIComponent(w.id) + '" href="#">Отчёт PDF</a>' : "") + "</div>" +
       '<div class="rs-box"><div class="h">Участки</div><div class="in">' +
       (rows ? '<table class="rs-hist">' + rows + "</table>" : '<div class="rs-muted">Пока пусто. Добавьте первый скан — он станет основой стены.</div>') +
       '<div class="rs-row" style="margin-top:12px"><select class="rs-inp" id="rs-wrun">' +
@@ -618,6 +621,8 @@
     if (fl) { fillLayer = +fl.getAttribute("data-layer"); try { localStorage.setItem("rawshan.fill.layer", fillLayer); } catch (x) {} loadFill(); }
     var pick = e.target.closest("[data-run]");
     if (pick) { e.preventDefault(); shownRun = pick.getAttribute("data-run"); renderResult(state || {}); renderHistory(true); }
+    var rp = e.target.closest("[data-report]");
+    if (rp) { e.preventDefault(); window.open(API + "/report?" + rp.getAttribute("data-report") + "&layer=" + fillLayer, "_blank"); }
     var tb = e.target.closest("[data-tab]");
     if (tb) setTab(tb.getAttribute("data-tab"));
     if (e.target.closest("#rs-close")) setOpen(false);
@@ -737,7 +742,8 @@
     box.innerHTML =
       '<div class="rs-rhead"><span class="d">Скан ' + runDate(r.run) + "</span>" +
       '<span class="rs-muted">' + (r.grid ? "сетка " + r.grid + " · " : "") + (r.frames ? r.frames + " кадров · " : "") +
-      (r.seconds != null ? fmtTime(r.seconds) : "") + "</span></div>" +
+      (r.seconds != null ? fmtTime(r.seconds) : "") + '</span><span style="flex:1"></span>' +
+      (r.heightmap ? '<a class="rs-b small" data-report="run=' + encodeURIComponent(r.run) + '" href="#">Отчёт PDF</a>' : "") + "</div>" +
       '<div class="rs-kpis">' +
       kpi("rs-k-relief", "Неровность стены", r.p05_mm != null ? r.p05_mm + " … +" + r.p95_mm + " мм" : "—", "90% поверхности" + (r.std_mm != null ? " · std " + r.std_mm + " мм" : "")) +
       kpi("rs-k-layer", "Слой штукатурки", "…", "") +
@@ -864,6 +870,7 @@
     $("rs-conn").textContent = scanBusy ? (s.scan.kind === "autocal" ? "автокалибровка" : s.scan.kind === "dry" ? "сухой прогон" : "скан") +
       " " + s.scan.done + "/" + s.scan.total : s.state === "FAULT" ? "ошибка удержания" : holding ? "удержание дистанции" : st;
     $("rs-connect").style.display = ready ? "none" : "";
+    $("rs-battery").style.display = s.on_battery ? "" : "none";
     $("rs-connect").disabled = s.status === "connecting" || s.status === "warming";
     $("rs-disconnect").style.display = ready ? "" : "none";
     $("rs-disconnect").disabled = busy;

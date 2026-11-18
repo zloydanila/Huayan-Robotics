@@ -274,6 +274,44 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
             return _wall_error(e)
         return JSONResponse(dict(out, png_url=f"/rawshan/walls/{wid}/{out['png']}"), headers={"Cache-Control": "no-store"})
 
+    @app.get("/rawshan/api/report")
+    async def api_report(run: str = "", wall: str = "", layer: float = 5.0):
+        """One-page PDF of a scan (?run=) or a wall (?wall=), same numbers as the page."""
+        from fastapi.responses import FileResponse
+        from report import build_report
+        if layer not in FILL_LAYERS_MM:
+            return JSONResponse({"error": "толщина слоя: 2, 5 или 10 мм"}, status_code=400)
+        try:
+            if run:
+                if not RUN_NAME_RE.match(run) or not os.path.isdir(os.path.join(RUNS_DIR, run)):
+                    return JSONResponse({"error": "нет такого скана"}, status_code=404)
+                folder = os.path.join(RUNS_DIR, run)
+                plumb = None
+                try:
+                    from plumb import wall_lean_for_run, describe
+                    lean = wall_lean_for_run(folder)
+                    plumb = dict(lean, text=describe(lean)) if lean else None
+                except Exception:
+                    pass
+                title = f"Скан {run[6:8]}.{run[4:6]}.{run[:4]} {run[9:11]}:{run[11:13]}"
+                path = await asyncio.to_thread(build_report, folder, title, "Rawshan · скан стены", layer, plumb)
+                name = f"rawshan_{run}.pdf"
+            elif wall:
+                import wall_project as WP
+                w = WP.load_wall(wall)
+                folder = WP._wall_dir(wall)
+                sub = f"Стена из {len(w['patches'])} сканов · станций {w.get('stations', 1)}"
+                path = await asyncio.to_thread(build_report, folder, w["name"], sub, layer, None)
+                name = f"rawshan_wall_{wall}.pdf"
+            else:
+                return JSONResponse({"error": "укажите run или wall"}, status_code=400)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+        except Exception as e:
+            log.exception("report failed")
+            return JSONResponse({"error": str(e)}, status_code=400)
+        return FileResponse(path, media_type="application/pdf", filename=name)
+
     @app.post("/rawshan/api/heartbeat")
     async def api_heartbeat(request: Request):
         svc = _service(request)

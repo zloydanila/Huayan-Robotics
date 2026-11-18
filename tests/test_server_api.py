@@ -44,6 +44,11 @@ class ServerApi(unittest.TestCase):
         self.assertEqual(self.c.get("/rawshan/api/walls/..%5C..%5Cx").status_code, 400)
         self.assertEqual(self.c.post("/rawshan/api/walls/nope/add", json={"run": "../../x"}).status_code, 400)
 
+    def test_report_rejects_bad_requests(self):
+        self.assertEqual(self.c.get("/rawshan/api/report").status_code, 400)
+        self.assertEqual(self.c.get("/rawshan/api/report?run=..%2F..%2Fx").status_code, 404)
+        self.assertEqual(self.c.get("/rawshan/api/report?wall=..%5C..%5Cx").status_code, 400)
+
     def test_state_without_robot(self):
         self.assertEqual(self.c.get("/rawshan/api/state").json()["status"], "no-robot")
 

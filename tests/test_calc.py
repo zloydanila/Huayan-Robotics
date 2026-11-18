@@ -39,6 +39,18 @@ class FillPlan(unittest.TestCase):
         self.assertAlmostEqual(p["t_max_mm"], 9.0, delta=0.3, msg="the edge must not count as a 35 mm layer")
 
 
+class ReportNumbers(unittest.TestCase):
+    def test_map_title_and_tiles_use_the_same_numbers(self):
+        from report import wall_stats
+        rng = np.random.default_rng(2)
+        h = rng.normal(0, 1.5, (150, 200))
+        h[:, :12] = -30.0
+        a = wall_stats(h)
+        b = FP.compute_fill_plan(h, 2.0)
+        self.assertEqual((a["std_mm"], a["p05_mm"], a["p95_mm"]), (b["h_std_mm"], b["h_p05_mm"], b["h_p95_mm"]))
+        self.assertGreater(a["not_wall_cm2"], 0)
+
+
 def _synthetic_wall():
     """Relief (mm) and grey texture as functions of wall coordinates (mm)."""
     rng = np.random.default_rng(7)

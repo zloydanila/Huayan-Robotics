@@ -312,6 +312,7 @@ class RawshanService:
             corners=[None if p is None else [round(float(v), 1) for v in p[:3]] for p in self._corners],
             overlap=self._overlap,
             shift_mm=[round(self._shift[0]), round(self._shift[1])],
+            on_battery=_on_battery(),
             resumable=(dict(done=self._resumable["cp"]._shot_index, total=self._plan.frames)
                        if self._resumable and self._plan is self._resumable["plan"] else None),
             confirm=(dict(kind=self._confirm["kind"], dist_cm=round(self._confirm["dist_mm"] / 10))
@@ -705,8 +706,9 @@ class RawshanService:
             o3d.io.write_point_cloud(os.path.join(run_dir, "stitched.ply"), cp.result)
             from wall_heightmap import compute_wall_heightmap
             hm = compute_wall_heightmap(cp.result)
-            st = hm["stats"]
-            result.update(std_mm=round(st["std_mm"], 2), p05_mm=round(st["p05_mm"], 2), p95_mm=round(st["p95_mm"], 2))
+            from report import wall_stats
+            st = wall_stats(hm["heightmap_mm"])      # without the not-wall parts: same numbers as the page tiles
+            result.update(std_mm=st["std_mm"], p05_mm=st["p05_mm"], p95_mm=st["p95_mm"])
             _save_heightmap_png(hm, os.path.join(run_dir, "heightmap.png"))
             result["heightmap"] = f"/rawshan/runs/{name}/heightmap.png"
             from wall_heightmap import CELL_SIZE_MM
@@ -1146,13 +1148,39 @@ class RawshanService:
             self._msg("Ошибка сброшена -- нужна новая калибровка дистанции")
 
 
+_power = {"t": 0.0, "battery": False}
+
+
+def _on_battery() -> bool:
+    """True when the laptop runs on battery (Windows throttles the CPU: scans ~3x slower).
+    GetSystemPowerStatus via ctypes, cached for 10 s; False if unknown / not Windows."""
+    now = time.monotonic()
+    if now - _power["t"] < 10.0:
+        return _power["battery"]
+    _power["t"] = now
+    try:
+        import ctypes
+
+        class _SPS(ctypes.Structure):
+            _fields_ = [("ACLineStatus", ctypes.c_ubyte), ("BatteryFlag", ctypes.c_ubyte),
+                        ("BatteryLifePercent", ctypes.c_ubyte), ("SystemStatusFlag", ctypes.c_ubyte),
+                        ("BatteryLifeTime", ctypes.c_ulong), ("BatteryFullLifeTime", ctypes.c_ulong)]
+        sps = _SPS()
+        if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+            _power["battery"] = sps.ACLineStatus == 0
+    except Exception:
+        _power["battery"] = False
+    return _power["battery"]
+
+
 def _save_heightmap_png(hm: dict, path: str):
     """Heightmap as a PNG for the panel (no window -- Agg backend)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     h = hm["heightmap_mm"]
-    s = hm["stats"]
+    from report import wall_stats
+    s = wall_stats(h)
     lim = float(np.nanpercentile(np.abs(h[np.isfinite(h)]), 98)) if np.isfinite(h).any() else 1.0
     lim = max(lim, 0.5)
     u0, u1, v0, v1 = hm["extent_mm"]

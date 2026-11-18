@@ -274,10 +274,11 @@ def _rebuild(w, clouds):
     hm = compute_wall_heightmap(merged)
     save_heightmap_npz(hm, os.path.join(d, "heightmap.npz"), CELL_SIZE_MM)
     _save_png(hm, os.path.join(d, "heightmap.png"))
-    st = hm["stats"]
+    from report import wall_stats
+    st = wall_stats(hm["heightmap_mm"])
     u0, u1, v0, v1 = hm["extent_mm"]
-    w["result"] = dict(heightmap=f"/rawshan/walls/{w['id']}/heightmap.png", std_mm=round(st["std_mm"], 2),
-                       p05_mm=round(st["p05_mm"], 2), p95_mm=round(st["p95_mm"], 2),
+    w["result"] = dict(heightmap=f"/rawshan/walls/{w['id']}/heightmap.png", std_mm=st["std_mm"],
+                       p05_mm=st["p05_mm"], p95_mm=st["p95_mm"],
                        size_mm=[round(u1 - u0), round(v1 - v0)], updated=time.strftime("%Y-%m-%d %H:%M:%S"))
     _save(w)
 
@@ -333,7 +334,8 @@ def _save_png(hm, path):
     h_in = max(3.0, min(10.0, w_in * (v1 - v0) / max(u1 - u0, 1.0) + 1.0))
     fig, ax = plt.subplots(figsize=(w_in, h_in))
     im = ax.imshow(h, extent=hm["extent_mm"], origin="lower", cmap="RdBu_r", vmin=-lim, vmax=lim, interpolation="nearest")
-    s = hm["stats"]
+    from report import wall_stats
+    s = wall_stats(h)
     ax.set_title(f"стена {u1 - u0:.0f}×{v1 - v0:.0f} мм   std {s['std_mm']:.2f} мм   90%: {s['p05_mm']:+.1f} .. {s['p95_mm']:+.1f} мм")
     ax.set_xlabel("вдоль стены, мм")
     ax.set_ylabel("вверх, мм")
