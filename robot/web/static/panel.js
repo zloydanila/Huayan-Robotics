@@ -35,6 +35,8 @@
   var fillLayer = 5, shownRun = null, fillKey = "";   // plaster plan: min layer (mm), scan picked in history
   var tab = "scan", newResult = false;                // page tab: "scan" | "results"
   try { fillLayer = +localStorage.getItem("rawshan.fill.layer") || 5; } catch (e) {}
+  var trajWidth = 60, trajPass = 10;                  // application path: strip width, max mm per pass
+  try { trajWidth = +localStorage.getItem("rawshan.traj.width") || 60; trajPass = +localStorage.getItem("rawshan.traj.pass") || 10; } catch (e) {}
   var autoArmUntil = 0;              // two-step confirm for auto-calibration
   var MOTION = { RUNNING: 1, RECOVERING: 1, AVOIDING: 1 };
 
@@ -544,11 +546,12 @@
         encodeURIComponent(r.updated) + '"></div></div>' +
         '<div class="rs-box"><div class="h">План штукатурки<span class="sp"></span><span style="font-weight:400;opacity:.85">мин. слой</span><span class="rs-seg">' +
         [2, 5, 10].map(function (l) { return '<button data-wlayer="' + l + '"' + (l === fillLayer ? ' class="on"' : "") + ">" + l + (l === 10 ? " мм" : "") + "</button>"; }).join("") +
-        '</span></div><div class="in" id="rs-wfill"><div class="rs-muted" style="padding:20px">Считаю…</div></div></div></div>' : "");
+        '</span></div><div class="in" id="rs-wfill"><div class="rs-muted" style="padding:20px">Считаю…</div></div></div></div>' +
+        trajBox("rs-wtraj", "wall=" + encodeURIComponent(w.id)) : "");
     var mv = $("rs-wmoved");
     if (mv) mv.addEventListener("change", function () { $("rs-wwhere").style.display = mv.checked ? "" : "none"; });
     wallFillKey = "";
-    if (r) { loadWallFill(); showMap("rs-wmap"); }
+    if (r) { loadWallFill(); showMap("rs-wmap"); loadTraj("rs-wtraj"); }
   }
   function setWKpi(id, v, s) { var k = $(id); if (k) { k.querySelector(".v").innerHTML = v; k.querySelector(".s").innerHTML = s || "&nbsp;"; } }
   function loadWallFill() {
@@ -584,7 +587,7 @@
     var wd = e.target.closest("[data-wdir]");
     if (wd) { wallDir = wd.getAttribute("data-wdir"); page.querySelectorAll("[data-wdir]").forEach(function (b) { b.classList.toggle("on", b === wd); }); }
     var wl = e.target.closest("[data-wlayer]");
-    if (wl) { fillLayer = +wl.getAttribute("data-wlayer"); try { localStorage.setItem("rawshan.fill.layer", fillLayer); } catch (x) {} loadWallFill(); }
+    if (wl) { fillLayer = +wl.getAttribute("data-wlayer"); try { localStorage.setItem("rawshan.fill.layer", fillLayer); } catch (x) {} loadWallFill(); loadTraj("rs-wtraj"); }
     if (e.target.closest("#rs-wcreate")) {
       api("POST", "/walls", { name: $("rs-wname").value }).then(function (w) { curWall = w.id; $("rs-wname").value = ""; loadWalls(); });
     }
@@ -621,7 +624,14 @@
     var sp = e.target.closest("[data-speed]");
     if (sp) { jogSpeed = +sp.getAttribute("data-speed"); try { localStorage.setItem("rawshan.jog.speed", jogSpeed); } catch (x) {} render(); }
     var fl = e.target.closest("[data-layer]");
-    if (fl) { fillLayer = +fl.getAttribute("data-layer"); try { localStorage.setItem("rawshan.fill.layer", fillLayer); } catch (x) {} loadFill(); }
+    if (fl) { fillLayer = +fl.getAttribute("data-layer"); try { localStorage.setItem("rawshan.fill.layer", fillLayer); } catch (x) {} loadFill(); loadTraj("rs-traj"); }
+    var tw = e.target.closest("[data-tw]"), tp = e.target.closest("[data-tp]");
+    if (tw || tp) {
+      if (tw) trajWidth = +tw.getAttribute("data-tw");
+      if (tp) trajPass = +tp.getAttribute("data-tp");
+      try { localStorage.setItem("rawshan.traj.width", trajWidth); localStorage.setItem("rawshan.traj.pass", trajPass); } catch (x) {}
+      loadTraj("rs-traj"); loadTraj("rs-wtraj");
+    }
     var pick = e.target.closest("[data-run]");
     if (pick) { e.preventDefault(); shownRun = pick.getAttribute("data-run"); renderResult(state || {}); renderHistory(true); }
     var mm = e.target.closest("[data-mapmode]");
@@ -770,10 +780,47 @@
         '<span class="rs-seg"><button data-layer="2">2</button><button data-layer="5">5</button><button data-layer="10">10 мм</button></span></div>' +
         '<div class="in" id="rs-fill-img"><div class="rs-muted" style="padding:20px">Считаю…</div></div></div>' +
         "</div>" +
+        trajBox("rs-traj", "run=" + encodeURIComponent(r.run)) +
         '<div class="rs-muted">Гипсовая штукатурка, ~0.85 кг на 1 л слоя. Плоскость готовой стены — параллельно средней плоскости скана ' +
         "(не по отвесу). Отвес считается по позам руки и замерам дистанции — верен, если основание робота стоит по уровню.</div>" : "");
     fillKey = "";
-    if (r.heightmap) { loadFill(); showMap("rs-map"); }
+    if (r.heightmap) { loadFill(); showMap("rs-map"); loadTraj("rs-traj"); }
+  }
+  function trajBox(id, q) {
+    function seg(attr, vals, cur, unit) {
+      return '<span class="rs-seg">' + vals.map(function (v, i) {
+        return "<button data-" + attr + '="' + v + '"' + (v === cur ? ' class="on"' : "") + ">" + v + (i === vals.length - 1 ? " " + unit : "") + "</button>";
+      }).join("") + "</span>";
+    }
+    return '<div class="rs-box" style="margin-top:12px"><div class="h">Траектория нанесения<span class="sp"></span>' +
+      '<span style="font-weight:400;opacity:.85">полоса</span>' + seg("tw", [40, 60, 100], trajWidth, "мм") +
+      '<span style="font-weight:400;opacity:.85;margin-left:8px">за проход до</span>' + seg("tp", [5, 10, 20], trajPass, "мм") + "</div>" +
+      '<div class="in" id="' + id + '" data-src="' + q + '"><div class="rs-muted" style="padding:20px">Считаю…</div></div></div>';
+  }
+  function loadTraj(id) {
+    var box = $(id);
+    if (!box) return;
+    page.querySelectorAll("[data-tw]").forEach(function (b) { b.classList.toggle("on", +b.getAttribute("data-tw") === trajWidth); });
+    page.querySelectorAll("[data-tp]").forEach(function (b) { b.classList.toggle("on", +b.getAttribute("data-tp") === trajPass); });
+    var key = box.getAttribute("data-src") + "&layer=" + fillLayer + "&width=" + trajWidth + "&pass_mm=" + trajPass;
+    if (box.getAttribute("data-key") === key) return;
+    box.setAttribute("data-key", key);
+    box.innerHTML = '<div class="rs-muted" style="padding:20px">Считаю траекторию…</div>';
+    fetch(API + "/trajectory?" + key, { cache: "no-store" }).then(function (x) { return x.json(); }).then(function (t) {
+      var b = $(id);
+      if (!b || b.getAttribute("data-key") !== key) return;
+      if (t.error) { b.innerHTML = '<div class="rs-err" style="padding:20px">' + esc(t.error) + "</div>"; return; }
+      var tag = function (txt) { return '<span class="rs-tag info">' + txt + "</span>"; };
+      b.innerHTML = '<div class="rs-row" style="margin:0 0 8px">' +
+        tag(t.n_passes + " " + (t.n_passes === 1 ? "проход" : t.n_passes < 5 ? "прохода" : "проходов") + " · " + t.n_strokes + " мазков") +
+        tag(t.lay_m + " м нанесения + " + t.travel_m + " м переездов") + tag("≈ " + fmtTime(t.time_s) + " при " + t.speed_mm_s + " мм/с") +
+        tag(t.litres + " л") + tag("подача насоса до " + t.max_flow_l_min + " л/мин") +
+        '<span style="flex:1"></span><a class="rs-b small" href="' + t.json_url + '" download>Путь (JSON)</a></div>' +
+        '<a href="' + t.png_url + '" target="_blank" rel="noopener"><img src="' + t.png_url + "?v=" + encodeURIComponent(key) + '" alt="Траектория"></a>' +
+        '<div class="rs-muted" style="margin-top:4px">Полосы снизу вверх змейкой, зелёная точка — старт прохода, пунктир — переезд без материала. ' +
+        "Толще «за проход» — в несколько проходов (каждый следующий после схватывания). Ширина, подача и скорость — условные, " +
+        "до выбора инструмента. Время без схватывания между проходами.</div>";
+    })["catch"](function () { var b = $(id); if (b && b.getAttribute("data-key") === key) { b.removeAttribute("data-key"); b.innerHTML = '<div class="rs-err" style="padding:20px">Не удалось посчитать</div>'; } });
   }
   function mapModeSeg() {
     return '<span class="rs-seg"><button data-mapmode="shape"' + (mapMode === "shape" ? ' class="on"' : "") + '>вся форма</button>' +

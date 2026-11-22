@@ -53,5 +53,10 @@ class ServerApi(unittest.TestCase):
         self.assertEqual(self.c.get("/rawshan/api/state").json()["status"], "no-robot")
 
 
+    def test_trajectory_rejects_bad_input(self):
+        self.assertEqual(self.c.get("/rawshan/api/trajectory?run=../x&layer=5").status_code, 404)
+        self.assertEqual(self.c.get("/rawshan/api/trajectory?run=20261118_100112&layer=5&width=55").status_code, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

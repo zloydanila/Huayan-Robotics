@@ -274,6 +274,34 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
             return _wall_error(e)
         return JSONResponse(dict(out, png_url=f"/rawshan/walls/{wid}/{out['png']}"), headers={"Cache-Control": "no-store"})
 
+    @app.get("/rawshan/api/trajectory")
+    async def api_trajectory(run: str = "", wall: str = "", layer: float = 5.0, width: float = 60.0, pass_mm: float = 10.0):
+        """Application path from the fill plan (trajectory.py) of a scan or a wall; cached next to it."""
+        import trajectory as TR
+        if layer not in FILL_LAYERS_MM:
+            return JSONResponse({"error": "толщина слоя: 2, 5 или 10 мм"}, status_code=400)
+        if width not in TR.WIDTHS_MM or pass_mm not in TR.PASSES_MM:
+            return JSONResponse({"error": "полоса 40/60/100 мм, проход 5/10/20 мм"}, status_code=400)
+        if wall:
+            import wall_project as WP
+            try:
+                d = WP._wall_dir(wall)
+            except Exception as e:
+                return _wall_error(e)
+            base = f"/rawshan/walls/{wall}/"
+        else:
+            if not RUN_NAME_RE.match(run) or not os.path.isdir(os.path.join(RUNS_DIR, run)):
+                return JSONResponse({"error": "нет такого скана"}, status_code=404)
+            d = os.path.join(RUNS_DIR, run)
+            base = f"/rawshan/runs/{run}/"
+        try:
+            out = await asyncio.to_thread(TR.trajectory_for_run, d, layer, width, pass_mm)
+        except Exception as e:
+            log.exception("trajectory failed")
+            return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse(dict(out, png_url=base + out["png"], json_url=base + out["json"]),
+                            headers={"Cache-Control": "no-store"})
+
     @app.get("/rawshan/api/relief")
     async def api_relief(run: str = "", wall: str = ""):
         """Small-detail map (big shape removed) of a scan or a wall; cached as relief.png."""

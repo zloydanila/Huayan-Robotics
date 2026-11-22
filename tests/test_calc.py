@@ -49,6 +49,28 @@ class RealBulgeStaysWall(unittest.TestCase):
         self.assertGreater(p["t_max_mm"], 45.0)
 
 
+class Trajectory(unittest.TestCase):
+    def setUp(self):
+        import trajectory as TR
+        self.TR = TR
+        h = np.zeros((150, 200))
+        h[40:110, 60:140] = -25.0                      # a 25 mm dip -> 30 mm layer there
+        h[:, 95:97] = np.nan                           # a 4 mm hole in the data: crossed, not a break
+        self.plan = FP.compute_fill_plan(h, 2.0, 5.0)
+        self.extent = (0.0, 400.0, 0.0, 300.0)
+
+    def test_volume_matches_the_plan(self):
+        tr = self.TR.plan_trajectory(self.plan["thickness_mm"], self.extent, 2.0, 60.0, 10.0)
+        self.assertAlmostEqual(tr["litres"], self.plan["litres"], delta=0.03 * self.plan["litres"])
+
+    def test_thick_spots_get_more_passes_and_holes_are_bridged(self):
+        tr = self.TR.plan_trajectory(self.plan["thickness_mm"], self.extent, 2.0, 60.0, 10.0)
+        self.assertEqual(tr["n_passes"], 3)            # 30 mm in 10 mm passes
+        first = tr["passes"][0]["strokes"]
+        self.assertEqual(len(first), tr["strips"])     # one stroke per strip: the 4 mm hole didn't break it
+        self.assertTrue(all(p[1] <= 10.0 for ps in tr["passes"] for s in ps["strokes"] for p in s["pts"]))
+
+
 class ReportNumbers(unittest.TestCase):
     def test_map_title_and_tiles_use_the_same_numbers(self):
         from report import wall_stats
