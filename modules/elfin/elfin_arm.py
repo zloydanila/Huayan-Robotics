@@ -213,6 +213,39 @@ class ElfinArm:
         self._check(self.cps.HRIF_ReadActJointPos(self.box_id, self.rbt_id, result), "ReadActJointPos")
         return tuple(float(v) for v in result[0:6])
 
+    # --- Kinematics (pure calculators on the controller: nothing moves) ---
+
+    def read_kin_frame(self):
+        """(joints, tcp, ucs) as currently set on the controller -- what inverse_kin()
+        needs to compute joints for a pose in the same frame read_tcp_pose() reads."""
+        result = []
+        self._check(self.cps.HRIF_ReadActPos(self.box_id, self.rbt_id, result), "ReadActPos")
+        v = [float(x) for x in result[0:24]]
+        return tuple(v[0:6]), tuple(v[12:18]), tuple(v[18:24])
+
+    def inverse_kin(self, pose, seed_joints, tcp, ucs):
+        """Joints [J1..J6] (deg) that put the TCP at `pose` (base frame), on the IK branch
+        nearest to seed_joints -- the same choice MoveL makes from there. None = no solution
+        (out of reach); never raises for that, it's an answer, not a failure."""
+        result = []
+        nret = self.cps.HRIF_GetInverseKin(self.box_id, self.rbt_id, list(pose[0:6]), list(seed_joints[0:6]),
+                                           list(tcp[0:6]), list(ucs[0:6]), result)
+        if nret != 0 or len(result) < 6:
+            return None
+        try:
+            return tuple(float(x) for x in result[0:6])
+        except ValueError:
+            return None
+
+    def read_joint_limits(self):
+        """(q_max, q_min, v_max): joint range (deg) and max joint speed (deg/s) set on the controller."""
+        r = []
+        self._check(self.cps.HRIF_ReadMaxRange(self.box_id, self.rbt_id, r), "ReadMaxRange")
+        q_max, q_min = [float(x) for x in r[0:6]], [float(x) for x in r[6:12]]
+        v = []
+        self._check(self.cps.HRIF_ReadJointMaxVel(self.box_id, self.rbt_id, v), "ReadJointMaxVel")
+        return q_max, q_min, [float(x) for x in v[0:6]]
+
     @dataclass
     class RobotState:
         moving: bool

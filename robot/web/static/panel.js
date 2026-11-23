@@ -285,7 +285,9 @@
       '<div class="rs-row"><span class="rs-muted">Перекрытие</span><span class="rs-seg" id="rs-overlap">' +
       '<button data-ov="0.65">65%</button><button data-ov="0.5">50%</button></span>' +
       '<span style="flex:1"></span><button class="rs-b small" data-cmd="corners_clear">Сбросить углы</button></div>' +
+      '<div id="rs-live"></div>' +
       '<div class="rs-sum" id="rs-plan">—</div>' +
+      '<div id="rs-reach"></div>' +
       '<div class="rs-row" id="rs-shift"><span class="rs-muted">Соседний участок — сдвинуть область:</span>' +
       '<span class="rs-seg"><button data-shift="-100,0">&larr; 10 см</button><button data-shift="100,0">10 см &rarr;</button>' +
       '<button data-shift="0,100">&uarr; 10 см</button><button data-shift="0,-100">&darr; 10 см</button></span>' +
@@ -822,6 +824,41 @@
         "до выбора инструмента. Время без схватывания между проходами.</div>";
     })["catch"](function () { var b = $(id); if (b && b.getAttribute("data-key") === key) { b.removeAttribute("data-key"); b.innerHTML = '<div class="rs-err" style="padding:20px">Не удалось посчитать</div>'; } });
   }
+  function confirmText(cf) {
+    return cf.risk ? "Всё равно ехать (риск ошибки робота)" : "Подтвердить: рука уедет на " + cf.dist_cm + " см";
+  }
+  // reach check (service: reach_check.py): live margin while jogging + can the arm drive the planned scan
+  function renderReach(s) {
+    var rc = s.reach, live = $("rs-live"), box = $("rs-reach");
+    if (!live || !box) return;
+    var scanning = s.scan && s.scan.kind !== "autocal";
+    if (!rc || rc.off || scanning || s.status !== "ready") {
+      guard(live).innerHTML = rc && rc.off && !scanning ? '<div class="rs-muted">Проверка досягаемости недоступна (см. сообщения).</div>' : "";
+      guard(box).innerHTML = "";
+      return;
+    }
+    var L = rc.live;
+    guard(live).innerHTML = !L ? "" : '<div class="rs-row" style="margin:0 0 6px">' +
+      (L.level === "ok" ? '<span class="rs-tag ok">Запас хода здесь: норм</span>' :
+        '<span class="rs-tag ' + (L.level === "error" ? "err" : "warn") + '">' + (L.level === "error" ? "Здесь робот на грани ошибки" : "Здесь мало запаса") + "</span>" +
+        '<span class="rs-muted">' + esc(L.issues.length ? L.issues[0].text : "") + "</span>") + "</div>";
+    var P = rc.plan;
+    if (!P) { guard(box).innerHTML = ""; return; }
+    var html;
+    if (P.running && !P.level) html = '<span class="rs-muted">Проверяю, дотянется ли рука по всему пути… ' + Math.round(100 * P.progress) + "%</span>";
+    else if (P.level === "ok") html = '<span class="rs-tag ok">Рука дотянется</span> <span class="rs-muted">путь проверен: сочленениям нужно до ' +
+      P.speed_pct + "% их скорости, до упоров ≥ " + P.margin_deg + "°</span>";
+    else {
+      html = '<span class="rs-tag ' + (P.level === "error" ? "err" : "warn") + '">' +
+        (P.level === "error" ? "Скан, скорее всего, упадёт с ошибкой" : "Есть риск ошибки") + "</span>" +
+        '<ul style="margin:6px 0 0 18px;padding:0">' + P.issues.map(function (i) {
+          return '<li class="' + (i.level === "error" ? "rs-err" : "") + '">' + esc(i.text) + "</li>";
+        }).join("") + (P.more ? '<li class="rs-muted">и ещё ' + P.more + "</li>" : "") + "</ul>" +
+        '<div class="rs-muted" style="margin-top:4px">Сдвиньте углы ближе к роботу / в сторону, уменьшите область или переставьте робота.</div>';
+    }
+    if (P.running && P.level) html += ' <span class="rs-muted">(перепроверяю… ' + Math.round(100 * P.progress) + "%)</span>";
+    guard(box).innerHTML = '<div style="margin:6px 0">' + html + "</div>";
+  }
   function mapModeSeg() {
     return '<span class="rs-seg"><button data-mapmode="shape"' + (mapMode === "shape" ? ' class="on"' : "") + '>вся форма</button>' +
       '<button data-mapmode="detail"' + (mapMode === "detail" ? ' class="on"' : "") + '>мелкие неровности</button></span>';
@@ -1036,6 +1073,8 @@
         plan.span_y_mm + "</b> мм (по центру камеры) · ≈ <b>" + fmtTime(plan.estimate_s) + "</b>" :
         '<span class="rs-muted">Задайте оба угла.</span>';
 
+    renderReach(s);
+
     // step 3: scan
     stepState($("rs-s3"), !ready || !planOk ? "locked" : scanBusy && s.scan.kind !== "autocal" ? "cur" : s.result ? "done" : "cur");
     var t3 = $("rs-s3-tag");
@@ -1044,14 +1083,14 @@
     // long first move: the server asked for a second click -- make the button say so
     var cf = s.confirm;
     $("rs-dry").className = "rs-b" + (cf && cf.kind === "dry" ? " warn" : "");
-    $("rs-dry").textContent = cf && cf.kind === "dry" ? "Подтвердить: рука уедет на " + cf.dist_cm + " см" : "Сухой прогон";
+    $("rs-dry").textContent = cf && cf.kind === "dry" ? confirmText(cf) : "Сухой прогон";
     $("rs-scan").className = "rs-b wide " + (cf && cf.kind === "scan" ? "warn" : "primary");
     var rsm = s.resumable;
     $("rs-resume-row").style.display = rsm && !busy ? "" : "none";
     $("rs-resume").disabled = !ready || busy;
     $("rs-resume").textContent = cf && cf.kind === "resume" ? "Подтвердить: рука уедет на " + cf.dist_cm + " см" :
       rsm ? "Продолжить скан (кадр " + (rsm.done + 1) + " из " + rsm.total + ")" : "Продолжить скан";
-    $("rs-scan").textContent = cf && cf.kind === "scan" ? "Подтвердить: рука уедет на " + cf.dist_cm + " см" : "Скан";
+    $("rs-scan").textContent = cf && cf.kind === "scan" ? confirmText(cf) : "Скан";
     var sc = s.scan;
     guard($("rs-progress")).innerHTML = sc && sc.kind !== "autocal" ?
       "<b style=\"color:#fff\">" + (sc.kind === "dry" ? "Сухой прогон" : "Скан") + ": " + sc.phase_ru + "</b>" +
