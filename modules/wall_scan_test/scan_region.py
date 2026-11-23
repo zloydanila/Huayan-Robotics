@@ -26,7 +26,7 @@ Conventions:
 import math
 from dataclasses import dataclass, asdict
 from typing import List, Tuple
-
+import numpy as np
 MAX_REGION_MM = 800.0  # per wall axis -- a typo-sized region (metres) should fail loudly, not start moving
 MAX_FRAMES = 60
 MIN_SPAN_MM = 5.0  # corners closer than this along an axis -> a single row/column, not a near-zero step
@@ -123,7 +123,20 @@ def _count(span_mm: float, max_step_mm: float) -> Tuple[int, float]:
 
 def _angle_diff_deg(a: float, b: float) -> float:
     return abs((a - b + 180.0) % 360.0 - 180.0)
+def _rot_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
+    """Elfin/CPS orientation: fixed (extrinsic) XYZ Euler angles -> R = Rz @ Ry @ Rx."""
+    a, b, c = np.radians([rx_deg, ry_deg, rz_deg])
+    rx = np.array([[1, 0, 0], [0, np.cos(a), -np.sin(a)], [0, np.sin(a), np.cos(a)]])
+    ry = np.array([[np.cos(b), 0, np.sin(b)], [0, 1, 0], [-np.sin(b), 0, np.cos(b)]])
+    rz = np.array([[np.cos(c), -np.sin(c), 0], [np.sin(c), np.cos(c), 0], [0, 0, 1]])
+    return rz @ ry @ rx
 
+
+def rotation_diff_deg(pose_a, pose_b) -> float:
+    """Angle (deg) of the rotation between two TCP poses [X, Y, Z, Rx, Ry, Rz] --
+    one number, independent of which Euler triple the controller happened to report."""
+    r = _rot_matrix(*pose_a[3:6]).T @ _rot_matrix(*pose_b[3:6])
+    return math.degrees(math.acos(max(-1.0, min(1.0, (np.trace(r) - 1.0) / 2.0))))
 
 def plan_grid(corner_a, corner_b, x_axis: int, y_axis: int, max_step_x_mm: float, max_step_y_mm: float,
               max_region_mm: float = MAX_REGION_MM, max_frames: int = MAX_FRAMES,
@@ -140,11 +153,10 @@ def plan_grid(corner_a, corner_b, x_axis: int, y_axis: int, max_step_x_mm: float
     if max_step_x_mm <= 0 or max_step_y_mm <= 0:
         raise PlanError("Шаг сетки должен быть больше нуля.")
 
-    for i, name in ((3, "Rx"), (4, "Ry"), (5, "Rz")):
-        diff = _angle_diff_deg(a[i], b[i])
-        if diff > MAX_ROTATION_DIFF_DEG:
-            raise PlanError(f"Камера повёрнута между углами ({name} отличается на {diff:.1f}°). "
-                            "Скан умеет только параллельный сдвиг -- задайте углы без поворота.")
+    diff = rotation_diff_deg(a, b)
+    if diff > MAX_ROTATION_DIFF_DEG:
+        raise PlanError(f"Камера повёрнута между углами на {diff:.1f}°. "
+                        "Скан умеет только параллельный сдвиг -- задайте углы без поворота.")
 
     dx, dy = b[x_axis] - a[x_axis], b[y_axis] - a[y_axis]
     span_x, span_y = abs(dx), abs(dy)

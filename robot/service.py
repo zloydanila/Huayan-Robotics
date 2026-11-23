@@ -47,7 +47,7 @@ from wall_axis_calibration import WallAxisCalibrator, AxisCalibration  # noqa: E
 from standoff_calibrate_ui import (  # noqa: E402
     save_calibration, colorize_depth, CALIBRATION_FILE, _INSTRUCTIONS, _WALL_CAL_INSTRUCTIONS,
 )
-from scan_region import plan_grid, PlanError  # noqa: E402
+from scan_region import plan_grid, PlanError, rotation_diff_deg, MAX_ROTATION_DIFF_DEG  # noqa: E402 # noqa: E402
 from wall_scan_checkpoint1 import (  # noqa: E402
     WallScanCheckpoint1, compute_overlap_step_mm, compute_overlap_step_y_mm, OVERLAP_FRACTION, X_SPEED_MM_S,
     PHASE_CAPTURE, PHASE_MOVING_X, PHASE_MOVING_Y, PHASE_STABILIZING, PHASE_STITCHING, PHASE_DONE, PHASE_FAILED,
@@ -310,6 +310,9 @@ class RawshanService:
             calib=self._calib_progress(),
             calibrated=self._fully_calibrated(),
             corners=[None if p is None else [round(float(v), 1) for v in p[:3]] for p in self._corners],
+            corner_rot_deg=(None if pose is None or self._corners[0] is None
+                            else round(rotation_diff_deg(self._corners[0], pose), 1)),
+            corner_rot_max=MAX_ROTATION_DIFF_DEG,
             overlap=self._overlap,
             shift_mm=[round(self._shift[0]), round(self._shift[1])],
             on_battery=_on_battery(),

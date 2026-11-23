@@ -280,6 +280,7 @@
       '<div class="rs-muted" style="margin-bottom:8px">Джогом наведите жёлтый крестик на угол области и нажмите кнопку угла. Затем — на противоположный угол.</div>' +
       '<div class="rs-cbtn"><button class="rs-b" data-corner="1" id="rs-c1">Угол 1<small id="rs-c1s">не задан</small></button>' +
       '<button class="rs-b" data-corner="2" id="rs-c2">Угол 2<small id="rs-c2s">не задан</small></button></div>' +
+      '<div id="rs-rot" style="margin:4px 0 8px;font-size:13px;display:none"></div>' +
       '<div class="rs-row"><span class="rs-muted">Перекрытие</span><span class="rs-seg" id="rs-overlap">' +
       '<button data-ov="0.65">65%</button><button data-ov="0.5">50%</button></span>' +
       '<span style="flex:1"></span><button class="rs-b small" data-cmd="corners_clear">Сбросить углы</button></div>' +
@@ -974,6 +975,16 @@
       btn.className = "rs-b" + (c[n - 1] ? " success" : (!c[0] && n === 1) || (c[0] && !c[1] && n === 2) ? " primary" : "");
       $("rs-c" + n + "s").textContent = c[n - 1] ? "задан — нажать ещё раз, чтобы переписать" : "не задан";
     });
+    var rot = s.corner_rot_deg, rotEl = $("rs-rot");
+    if (rot == null) {
+      rotEl.style.display = "none";
+    } else {
+      var rotOk = rot <= (s.corner_rot_max || 2), deg = rot.toFixed(1).replace(".", ",") + "°";
+      rotEl.style.display = "";
+      rotEl.style.color = rotOk ? C.green : C.red;
+      rotEl.textContent = rotOk ? "Поворот камеры от угла 1: " + deg + " ✓"
+                                : "Поворот " + deg + " — верните ориентацию (допуск " + (s.corner_rot_max || 2) + "°)";
+    }
     $("rs-shift").style.display = c[0] && c[1] ? "" : "none";
     var sm = s.shift_mm || [0, 0];
     $("rs-shift-tot").textContent = sm[0] || sm[1] ? "сейчас: вбок " + (sm[0] > 0 ? "+" : "") + sm[0] / 10 + " см, вверх " +

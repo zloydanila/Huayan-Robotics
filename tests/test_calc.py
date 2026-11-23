@@ -3,13 +3,13 @@ patches of a synthetic wall, camera axes (Procrustes), serpentine neighbours (~3
 import os
 import sys
 import unittest
-
+  # noqa: E402
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "modules", "wall_scan_test"))
 sys.path.insert(0, os.path.join(REPO, "modules", "ferret", "tests", "single_shot"))
-
+import scan_region as SR  # noqa: E402
 import fill_plan as FP  # noqa: E402
 import camera_axes as CA  # noqa: E402
 
@@ -137,6 +137,16 @@ class CameraAxes(unittest.TestCase):
         self.assertNotIn((0, 3), pairs)                 # index 3 = row 1, phys col 2: not above index 0
         self.assertEqual(len(pairs), 12)
 
+class CornerRotation(unittest.TestCase):
+    def test_same_pose_is_zero(self):
+        p = (0, 0, 0, 180, 0, 90)
+        self.assertAlmostEqual(SR.rotation_diff_deg(p, p), 0.0, places=6)
 
+    def test_other_euler_triple_of_the_same_orientation_is_zero(self):
+        # (Rx+180, 180-Ry, Rz+180) is the same orientation written differently
+        self.assertAlmostEqual(SR.rotation_diff_deg((0, 0, 0, 10, 20, 30), (0, 0, 0, 190, 160, 210)), 0.0, places=6)
+
+    def test_three_degrees_is_three_degrees(self):
+        self.assertAlmostEqual(SR.rotation_diff_deg((0, 0, 0, 180, 0, 90), (0, 0, 0, 180, 0, 93)), 3.0, places=6)
 if __name__ == "__main__":
     unittest.main()
