@@ -237,8 +237,9 @@ class ElfinArm:
 
     def read_safety_space(self) -> dict:
         """The Cartesian space the controller keeps the TCP in: dict(xyz_min, xyz_max, planes).
-        xyz from HRIF_ReadMaxRange (result[12:15] max, [18:21] min). planes: the pendant's safe
-        planes -- TODO: parse once modules/elfin/tests/safety_probe.py shows their format."""
+        xyz from HRIF_ReadMaxRange (result[12:15] max, [18:21] min) -- +-1800 mm on our robot
+        (2026-11-23, safety_probe.py), beyond its reach. planes: the pendant's safe planes -- none
+        are set on our robot (ReadSafePlaneList is empty), so their format is unknown: left empty."""
         result = []
         self._check(self.cps.HRIF_ReadMaxRange(self.box_id, self.rbt_id, result), "ReadMaxRange")
         v = [float(x) for x in result[0:24]]

@@ -1191,6 +1191,7 @@ class RawshanService:
                 self.arm.stop()
         except Exception:
             pass
+        self._record_fault(text)
         if self._scan is not None:
             self._park_scan()
             self._scan = None
@@ -1198,6 +1199,34 @@ class RawshanService:
         if self.controller.state in MOTION_STATES:
             self.controller.state = STATE_FAULT
             self.controller.fault_reason = text
+
+    def _record_fault(self, text: str):
+        """Where the arm stood when it faulted -- joints, pose, controller state -- in the messages and,
+        during a scan, in <run>/fault.json next to the reach check's prediction (scan_plan.json "reach"):
+        what the thresholds of the check get tuned on."""
+        if self.arm is None or not hasattr(self.arm, "read_joint_pose"):
+            return
+        info = dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), text=text,
+                    scan=None if self._scan is None else dict(kind=self._scan.get("kind"), phase=self._scan.get("phase")))
+        try:
+            info["joints"] = [round(v, 2) for v in self.arm.read_joint_pose()]
+            info["pose"] = [round(v, 2) for v in self.arm.read_tcp_pose().as_tuple()]
+            st = self.arm.read_state()
+            info["error_code"] = st.error_code
+            info["fsm"] = self.arm._read_fsm() if hasattr(self.arm, "_read_fsm") else None
+        except Exception as e:      # the controller may be half-gone -- record what we have
+            info["read_error"] = str(e)
+        if info.get("joints"):
+            self._msg("В момент ошибки: " + ", ".join(f"J{i + 1}={v:.0f}°" for i, v in enumerate(info["joints"])) +
+                      (f", код {info['error_code']}" if info.get("error_code") else "") +
+                      (f", FSM {info['fsm']}" if info.get("fsm") is not None else ""), "error")
+        run_dir = (self._scan or {}).get("run_dir")
+        if run_dir and os.path.isdir(run_dir):
+            try:
+                with open(os.path.join(run_dir, "fault.json"), "w", encoding="utf-8") as f:
+                    json.dump(info, f, indent=2, ensure_ascii=False)
+            except OSError:
+                log.exception("fault.json")
 
     def _require_ready(self):
         if self._status != "ready":
