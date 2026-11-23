@@ -111,6 +111,8 @@
     ".rs-camdist small{font-size:12px;color:" + C.text2 + ";font-weight:400;margin-left:6px}",
     ".rs-camwarn{position:absolute;left:10px;right:10px;bottom:8px;padding:5px 10px;border-radius:4px;background:rgba(255,64,102,.9);color:#fff;font-size:13px;display:none}",
     ".rs-camstate{position:absolute;right:10px;top:8px}",
+    ".rs-edge{position:absolute;display:none;border-radius:2px}",
+    ".rs-camj5{position:absolute;left:10px;top:54px;padding:3px 10px;border-radius:4px;background:rgba(0,0,0,.55);color:#fff;font-size:13px;display:none}",
     // jog
     ".rs-jog{display:grid;grid-template-columns:auto auto;gap:18px;align-items:center;justify-content:center;padding:12px}",
     ".rs-cross{display:grid;grid-template-columns:repeat(3,64px);grid-template-rows:repeat(3,48px);gap:6px}",
@@ -237,7 +239,10 @@
     '   <div class="rs-box"><div class="rs-camwrap"><img class="rs-cam" id="rs-img" alt="">' +
     '    <div class="rs-camdist" id="rs-dist">— см<small>цель 26.0</small></div>' +
     '    <span class="rs-camstate" id="rs-camstate"></span>' +
-    '    <div class="rs-camwarn" id="rs-obstacle"></div></div>' +
+    '    <div class="rs-camwarn" id="rs-obstacle"></div>' +
+    '    <div class="rs-edge" id="rs-edge-right"></div><div class="rs-edge" id="rs-edge-left"></div>' +
+    '    <div class="rs-edge" id="rs-edge-up"></div><div class="rs-edge" id="rs-edge-down"></div>' +
+    '    <div class="rs-camj5" id="rs-camj5"></div></div>' +
     '    <div class="rs-jog">' +
     '     <div class="rs-cross">' +
     '      <span></span>' + jb("up", "", '<span class="ar">&#9650;</span><span id="jl-up">вверх</span>') + '<span></span>' +
@@ -282,10 +287,12 @@
       '<div class="rs-muted" style="margin-bottom:8px">Джогом наведите жёлтый крестик на угол области и нажмите кнопку угла. Затем — на противоположный угол.</div>' +
       '<div class="rs-cbtn"><button class="rs-b" data-corner="1" id="rs-c1">Угол 1<small id="rs-c1s">не задан</small></button>' +
       '<button class="rs-b" data-corner="2" id="rs-c2">Угол 2<small id="rs-c2s">не задан</small></button></div>' +
+      '<div id="rs-rot" style="margin:4px 0 8px;font-size:13px;display:none"></div>' +
       '<div class="rs-row"><span class="rs-muted">Перекрытие</span><span class="rs-seg" id="rs-overlap">' +
       '<button data-ov="0.65">65%</button><button data-ov="0.5">50%</button></span>' +
       '<span style="flex:1"></span><button class="rs-b small" data-cmd="corners_clear">Сбросить углы</button></div>' +
       '<div class="rs-sum" id="rs-plan">—</div>' +
+      '<div id="rs-reach" style="margin:6px 0 8px;font-size:13px"></div>' +
       '<div class="rs-row" id="rs-shift"><span class="rs-muted">Соседний участок — сдвинуть область:</span>' +
       '<span class="rs-seg"><button data-shift="-100,0">&larr; 10 см</button><button data-shift="100,0">10 см &rarr;</button>' +
       '<button data-shift="0,100">&uarr; 10 см</button><button data-shift="0,-100">&darr; 10 см</button></span>' +
@@ -693,6 +700,36 @@
   document.addEventListener("visibilitychange", function () { if (document.hidden) stopJog(); });
 
   // --- rendering -----------------------------------------------------------------------------
+  // Which way along the wall the arm can go from here (service: live_reach, ~2 times a second):
+  // a strip on that edge of the camera picture -- green / orange / red -- and the wrist angle J5.
+  var EDGE_WORD = { right: "вправо", left: "влево", up: "вверх", down: "вниз" };
+  function camRect() {
+    var img = $("rs-img"), w = img.clientWidth, h = img.clientHeight, nw = img.naturalWidth, nh = img.naturalHeight;
+    if (!nw || !nh || !w || !h) return null;
+    var k = Math.min(w / nw, h / nh), cw = nw * k, ch = nh * k;   // the picture inside object-fit:contain
+    return { x: img.offsetLeft + (w - cw) / 2, y: img.offsetTop + (h - ch) / 2, w: cw, h: ch };
+  }
+  function renderLiveReach(lv) {
+    var r = lv ? camRect() : null, col = { ok: C.green, warn: C.orange, bad: C.red };
+    ["right", "left", "up", "down"].forEach(function (d) {
+      var el = $("rs-edge-" + d), st = lv && lv.dirs ? lv.dirs[d] : null;
+      if (!r || !st) { el.style.display = "none"; return; }
+      var t = st.s === "ok" ? 4 : 10;
+      var box = d === "right" ? [r.x + r.w - t, r.y, t, r.h] : d === "left" ? [r.x, r.y, t, r.h] :
+        d === "up" ? [r.x, r.y, r.w, t] : [r.x, r.y + r.h - t, r.w, t];
+      el.style.cssText = "display:block;left:" + box[0] + "px;top:" + box[1] + "px;width:" + box[2] + "px;height:" + box[3] +
+        "px;background:" + col[st.s] + ";opacity:" + (st.s === "ok" ? 0.6 : 0.9);
+      el.title = "10 см " + EDGE_WORD[d] + ": " + (st.why || "можно");
+    });
+    var b = $("rs-camj5");
+    if (!lv || lv.j5 == null) { b.style.display = "none"; return; }
+    b.style.display = "block";
+    b.style.color = lv.here.s === "ok" ? "#fff" : col[lv.here.s];
+    b.textContent = "J5 " + Math.round(lv.j5) + "°" +
+      (lv.here.s === "bad" ? " — сингулярность" : lv.here.s === "warn" ? " — близко к сингулярности" : "");
+    b.title = lv.here.why || "запястье далеко от сингулярности";
+  }
+
   function guard(node) {
     var o = {};
     Object.defineProperty(o, "innerHTML", { set: function (h) { if (node.__rsHtml !== h) { node.__rsHtml = h; node.innerHTML = h; } } });
@@ -960,6 +997,7 @@
 
     // camera overlay
     $("rs-dist").innerHTML = (s.distance_mm != null ? cm(s.distance_mm) : "— см") + "<small>цель " + cm(s.target_mm || 260) + "</small>";
+    renderLiveReach(s.live_reach);
     var ob = $("rs-obstacle"); ob.textContent = s.obstacle || ""; ob.style.display = s.obstacle ? "block" : "none";
     var cs = $("rs-camstate");
     if (!ready) tag(cs, "info", s.status === "warming" ? "прогрев…" : "камера не подключена"); else { cs.className = ""; cs.textContent = ""; }
@@ -1021,6 +1059,16 @@
       btn.className = "rs-b" + (c[n - 1] ? " success" : (!c[0] && n === 1) || (c[0] && !c[1] && n === 2) ? " primary" : "");
       $("rs-c" + n + "s").textContent = c[n - 1] ? "задан — нажать ещё раз, чтобы переписать" : "не задан";
     });
+    var rot = s.corner_rot_deg, rotEl = $("rs-rot");
+    if (rot == null) {
+      rotEl.style.display = "none";
+    } else {
+      var rotOk = rot <= (s.corner_rot_max || 2), deg = rot.toFixed(1).replace(".", ",") + "°";
+      rotEl.style.display = "";
+      rotEl.style.color = rotOk ? C.green : C.red;
+      rotEl.textContent = rotOk ? "Поворот камеры от угла 1: " + deg + " ✓"
+                                : "Поворот " + deg + " — верните ориентацию (допуск " + (s.corner_rot_max || 2) + "°)";
+    }
     $("rs-shift").style.display = c[0] && c[1] ? "" : "none";
     var sm = s.shift_mm || [0, 0];
     $("rs-shift-tot").textContent = sm[0] || sm[1] ? "сейчас: вбок " + (sm[0] > 0 ? "+" : "") + sm[0] / 10 + " см, вверх " +
@@ -1036,6 +1084,29 @@
         plan.span_y_mm + "</b> мм (по центру камеры) · ≈ <b>" + fmtTime(plan.estimate_s) + "</b>" :
         '<span class="rs-muted">Задайте оба угла.</span>';
 
+    // reachability check of the scan route (inverse kinematics on the controller, the arm does not move)
+    var rc = s.reach, reachHtml = "";
+    if (rc) {
+      if (rc.points) {
+        var cell = 18, svgW = rc.cols * cell + 8, svgH = rc.rows * cell + 8, dotCol = { ok: C.green, warn: C.orange, bad: C.red };
+        reachHtml += '<svg width="' + svgW + '" height="' + svgH + '" style="vertical-align:middle;margin-right:10px">';
+        rc.points.forEach(function (p) {
+          reachHtml += '<circle cx="' + (4 + p.x * cell + cell / 2) + '" cy="' + (svgH - 4 - p.y * cell - cell / 2) + '" r="6" fill="' +
+            dotCol[p.s] + '"><title>Кадр ' + p.n + ": " + esc(p.why || "в порядке") + "</title></circle>";
+        });
+        reachHtml += "</svg>";
+        reachHtml += rc.worst === "ok" ? '<span style="color:' + C.green + '">Досягаемость: все кадры в порядке ✓</span>' :
+          '<span style="color:' + (rc.worst === "bad" ? C.red : C.orange) + '">Досягаемость: красных ' + rc.counts.bad +
+          ", жёлтых " + rc.counts.warn + '</span><div class="rs-muted">' + esc(rc.reason || "") + "</div>";
+      }
+      if (rc.running) reachHtml += '<div class="rs-muted">' + (rc.running.kind === "check" ? "Проверка досягаемости" : "Подбор сдвига") +
+        "… " + rc.running.pct + "%</div>";
+      if (rc.shift) reachHtml += '<div class="rs-row"><span>Подсказка: ' + esc(rc.shift.text) + '</span><span style="flex:1"></span>' +
+        '<button class="rs-b small" data-shift="' + rc.shift.dx + "," + rc.shift.dy + '">Сдвинуть</button></div>';
+      if (rc.shift_none) reachHtml += '<div class="rs-muted">Сдвиг в пределах ±30 см не помогает — отметьте углы в другом месте или переставьте робота.</div>';
+    }
+    guard($("rs-reach")).innerHTML = reachHtml;
+
     // step 3: scan
     stepState($("rs-s3"), !ready || !planOk ? "locked" : scanBusy && s.scan.kind !== "autocal" ? "cur" : s.result ? "done" : "cur");
     var t3 = $("rs-s3-tag");
@@ -1044,14 +1115,14 @@
     // long first move: the server asked for a second click -- make the button say so
     var cf = s.confirm;
     $("rs-dry").className = "rs-b" + (cf && cf.kind === "dry" ? " warn" : "");
-    $("rs-dry").textContent = cf && cf.kind === "dry" ? "Подтвердить: рука уедет на " + cf.dist_cm + " см" : "Сухой прогон";
+    $("rs-dry").textContent = cf && cf.kind === "dry" ? (cf.reach ? "Подтвердить: есть красные кадры" : "Подтвердить: рука уедет на " + cf.dist_cm + " см") : "Сухой прогон";
     $("rs-scan").className = "rs-b wide " + (cf && cf.kind === "scan" ? "warn" : "primary");
     var rsm = s.resumable;
     $("rs-resume-row").style.display = rsm && !busy ? "" : "none";
     $("rs-resume").disabled = !ready || busy;
     $("rs-resume").textContent = cf && cf.kind === "resume" ? "Подтвердить: рука уедет на " + cf.dist_cm + " см" :
       rsm ? "Продолжить скан (кадр " + (rsm.done + 1) + " из " + rsm.total + ")" : "Продолжить скан";
-    $("rs-scan").textContent = cf && cf.kind === "scan" ? "Подтвердить: рука уедет на " + cf.dist_cm + " см" : "Скан";
+    $("rs-scan").textContent = cf && cf.kind === "scan" ? (cf.reach ? "Подтвердить: есть красные кадры" : "Подтвердить: рука уедет на " + cf.dist_cm + " см") : "Скан";
     var sc = s.scan;
     guard($("rs-progress")).innerHTML = sc && sc.kind !== "autocal" ?
       "<b style=\"color:#fff\">" + (sc.kind === "dry" ? "Сухой прогон" : "Скан") + ": " + sc.phase_ru + "</b>" +

@@ -1,5 +1,6 @@
 """Pure calculations, no robot / camera / saved scans: plaster fill plan, joining two
 patches of a synthetic wall, camera axes (Procrustes), serpentine neighbours (~30 s)."""
+import math
 import os
 import sys
 import unittest
@@ -12,6 +13,7 @@ sys.path.insert(0, os.path.join(REPO, "modules", "ferret", "tests", "single_shot
 
 import fill_plan as FP  # noqa: E402
 import camera_axes as CA  # noqa: E402
+import scan_region as SR  # noqa: E402
 
 
 class FillPlan(unittest.TestCase):
@@ -158,6 +160,134 @@ class CameraAxes(unittest.TestCase):
         self.assertIn((0, 5), pairs)
         self.assertNotIn((0, 3), pairs)                 # index 3 = row 1, phys col 2: not above index 0
         self.assertEqual(len(pairs), 12)
+
+
+class CornerRotation(unittest.TestCase):
+    def test_same_pose_is_zero(self):
+        p = (0, 0, 0, 180, 0, 90)
+        self.assertAlmostEqual(SR.rotation_diff_deg(p, p), 0.0, places=6)
+
+    def test_other_euler_triple_of_the_same_orientation_is_zero(self):
+        # (Rx+180, 180-Ry, Rz+180) is the same orientation written differently
+        self.assertAlmostEqual(SR.rotation_diff_deg((0, 0, 0, 10, 20, 30), (0, 0, 0, 190, 160, 210)), 0.0, places=6)
+
+    def test_three_degrees_is_three_degrees(self):
+        self.assertAlmostEqual(SR.rotation_diff_deg((0, 0, 0, 180, 0, 90), (0, 0, 0, 180, 0, 93)), 3.0, places=6)
+
+
+class ReachCheck(unittest.TestCase):
+    """Reachability check before the arm moves (scan_region.reach_job / shift_job), on a fake IK."""
+
+    @staticmethod
+    def plan():
+        # 3 x 2 frames, x = base X, y = base Z, corner A at the origin
+        return SR.plan_grid((0, 0, 0, 180, 0, 90), (200, 0, 100, 180, 0, 90), 0, 2, 100.0, 100.0)
+
+    @staticmethod
+    def ik_factory(j5_of_pose, reach_mm=1000.0):
+        def ik(pose, seed):
+            if math.dist(pose[:3], (0, 0, 0)) > reach_mm:
+                return None
+            return (pose[0] * 0.05, pose[1] * 0.05, pose[2] * 0.05, 0.0, j5_of_pose(pose), 0.0)
+        return ik
+
+    def test_all_clear_far_from_singularity(self):
+        rep = SR.run_job(SR.reach_job(self.plan(), self.ik_factory(lambda p: 60.0), (0, 0, 0, 180, 0, 90), [0] * 6))
+        self.assertEqual(rep.worst, "ok")
+        self.assertEqual(rep.counts(), {"ok": 6, "warn": 0, "bad": 0})
+
+    def test_wrist_singularity_is_red_and_close_is_yellow(self):
+        # J5 falls with X: 60 deg at x=0, 15 deg at x=100 (yellow), -30 deg at x=200 (crosses 0 -> red)
+        rep = SR.run_job(SR.reach_job(self.plan(), self.ik_factory(lambda p: 60.0 - 0.45 * p[0]),
+                                      (0, 0, 0, 180, 0, 90), [0] * 6))
+        first_row = [p.status for p in rep.points if p.row == 0]   # path issues go to the frame driven to
+        self.assertEqual(first_row, ["ok", "warn", "bad"])
+        self.assertIn("J5", rep.points[2].reason)
+
+    def test_joint_flip_on_the_path_is_red_even_if_both_frames_are_fine(self):
+        # the wrist flips by 170 deg in the middle of the first row: both ends look fine
+        def ik(pose, seed):
+            flip = 170.0 if 40.0 < pose[0] < 60.0 and pose[2] < 1 else 0.0
+            return (0.0, 0.0, 0.0, flip, 60.0, 0.0)
+        rep = SR.run_job(SR.reach_job(self.plan(), ik, (0, 0, 0, 180, 0, 90), [0] * 6))
+        self.assertEqual(rep.points[1].status, "bad")
+        self.assertIn("по пути", rep.points[1].reason)
+
+    def test_unreachable(self):
+        rep = SR.run_job(SR.reach_job(self.plan(), self.ik_factory(lambda p: 60.0, reach_mm=150.0),
+                                      (0, 0, 0, 180, 0, 90), [0] * 6))
+        self.assertTrue(any(p.status == "bad" and "недостижимо" in p.reason for p in rep.points))
+
+    def test_joint_limit(self):
+        def ik(pose, seed):
+            return (0.0, 0.0, 0.0, 0.0, 60.0, -357.0)          # J6 3 deg from -360
+        rep = SR.run_job(SR.reach_job(self.plan(), ik, (0, 0, 0, 180, 0, 90), [0] * 6,
+                                      limits=((-360,) * 6, (360,) * 6)))
+        self.assertEqual(rep.worst, "bad")
+        self.assertIn("J6", rep.points[0].reason)
+
+    def test_depth_variants_are_checked(self):
+        # fine at the corner distance, unreachable 40 mm nearer to the wall (+Y)
+        def ik(pose, seed):
+            return None if pose[1] > 20 else (0.0, 0.0, 0.0, 0.0, 60.0, 0.0)
+        rep = SR.run_job(SR.reach_job(self.plan(), ik, (0, 0, 0, 180, 0, 90), [0] * 6, depth_axis=1, depth_sign=1))
+        self.assertEqual(rep.worst, "bad")
+        self.assertIn("ближе к стене", rep.points[0].reason)
+
+    def test_suggests_the_smallest_shift_that_clears_the_frames(self):
+        # singular for x > 150: the right column is bad -> shift left by 10 cm clears it
+        ik = self.ik_factory(lambda p: 5.0 if p[0] > 150 else 60.0)
+        def shift_pose(p, dx, dy):
+            q = list(p)
+            q[0] += dx
+            q[2] += dy
+            return tuple(q)
+        best = SR.run_job(SR.shift_job(self.plan(), ik, [0] * 6, None, shift_pose, SR.shift_candidates()))
+        self.assertEqual(best, (-100.0, 0.0))
+
+    def test_job_yields_progress_one_ik_call_at_a_time(self):
+        calls = []
+        def ik(pose, seed):
+            calls.append(1)
+            return (0.0, 0.0, 0.0, 0.0, 60.0, 0.0)
+        gen = SR.reach_job(self.plan(), ik, (0, 0, 0, 180, 0, 90), [0] * 6)
+        done, total = next(gen)
+        self.assertEqual((done, len(calls)), (1, 2))          # + the solve at the start pose
+        self.assertGreater(total, 6)
+
+
+
+class LiveProbe(unittest.TestCase):
+    """Which way along the wall the arm can go from the current pose (scan_region.live_probe_job)."""
+
+    def test_singular_to_the_right_only(self):
+        # wall right = base -X, up = base +Z; J5 falls to 0 at 10 cm to the right
+        def ik(pose, seed):
+            return (0.0, 0.0, 0.0, 0.0, 25.0 + 0.25 * pose[0], 0.0)
+        res = SR.run_job(SR.live_probe_job(ik, (0, 0, 0, 180, 0, 90), [0] * 6, None, (0, -1), (2, 1)))
+        self.assertEqual(res["dirs"]["right"][0], "bad")
+        self.assertIn("J5", res["dirs"]["right"][1])
+        self.assertEqual(res["dirs"]["left"][0], "ok")
+        self.assertEqual(res["dirs"]["up"][0], "ok")
+        self.assertEqual(res["dirs"]["down"][0], "ok")
+        self.assertAlmostEqual(res["j5"], 25.0)
+        self.assertEqual(res["here"][0], "ok")
+
+    def test_unreachable_direction(self):
+        def ik(pose, seed):
+            return None if pose[2] > 50 else (0.0, 0.0, 0.0, 0.0, 60.0, 0.0)
+        res = SR.run_job(SR.live_probe_job(ik, (0, 0, 0, 180, 0, 90), [0] * 6, None, (0, -1), (2, 1)))
+        self.assertEqual(res["dirs"]["up"][0], "bad")
+        self.assertIn("недостижимо", res["dirs"]["up"][1])
+        self.assertEqual(res["dirs"]["down"][0], "ok")
+
+    def test_about_twenty_ik_calls(self):
+        calls = []
+        def ik(pose, seed):
+            calls.append(1)
+            return (0.0, 0.0, 0.0, 0.0, 60.0, 0.0)
+        SR.run_job(SR.live_probe_job(ik, (0, 0, 0, 180, 0, 90), [0] * 6, None, (0, -1), (2, 1)))
+        self.assertEqual(len(calls), 1 + 4 * SR.LIVE_PROBE_STEPS)
 
 
 if __name__ == "__main__":

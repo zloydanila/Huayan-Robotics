@@ -213,6 +213,36 @@ class ElfinArm:
         self._check(self.cps.HRIF_ReadActJointPos(self.box_id, self.rbt_id, result), "ReadActJointPos")
         return tuple(float(v) for v in result[0:6])
 
+    IK_UNREACHABLE = 20031  # HRIF_GetInverseKin: "Point calculation failed" (measured 2026-11-23, ik_probe.py)
+
+    def read_cur_tcp(self) -> tuple:
+        """The tool (TCP) the controller currently applies -- needed by inverse_kin(),
+        because read_tcp_pose() and move_to_pose() use this TCP."""
+        result = []
+        self._check(self.cps.HRIF_ReadCurTCP(self.box_id, self.rbt_id, result), "ReadCurTCP")
+        return tuple(float(v) for v in result[0:6])
+
+    def read_joint_limits(self) -> tuple:
+        """(joint_min[6], joint_max[6]) in degrees, as set on the controller (HRIF_ReadMaxRange)."""
+        result = []
+        self._check(self.cps.HRIF_ReadMaxRange(self.box_id, self.rbt_id, result), "ReadMaxRange")
+        vals = [float(v) for v in result[0:12]]
+        return tuple(vals[6:12]), tuple(vals[0:6])
+
+    def inverse_kin(self, pose, seed_joints, tcp=None):
+        """Joints [J1..J6] (deg) that put the TCP at `pose` [X,Y,Z,Rx,Ry,Rz] (base frame, like
+        read_tcp_pose / move_to_pose), on the branch nearest `seed_joints`; None if the
+        controller finds no solution. Pure calculation on the controller (HRIF_GetInverseKin):
+        the arm does not move, works even with the drives off."""
+        tcp = list(tcp) if tcp is not None else list(self.read_cur_tcp())
+        result = []
+        nret = self.cps.HRIF_GetInverseKin(self.box_id, self.rbt_id, list(pose[0:6]), list(seed_joints[0:6]),
+                                           tcp, [0.0] * 6, result)
+        if nret == self.IK_UNREACHABLE:
+            return None
+        self._check(nret, "GetInverseKin")
+        return tuple(float(v) for v in result[0:6])
+
     @dataclass
     class RobotState:
         moving: bool
