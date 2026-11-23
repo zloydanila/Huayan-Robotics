@@ -214,6 +214,10 @@ JUMP_BAD_DEG = 5.0             # a joint turning more than this per 5 mm of path
 JUMP_WARN_DEG = 2.0
 LIMIT_BAD_DEG = 5.0            # a joint this close to its limit
 LIMIT_WARN_DEG = 10.0
+SPEED_BAD_FRAC = 0.9           # a joint needs > 90% of its max speed (ReadJointMaxVel) at the move's TCP speed
+SPEED_WARN_FRAC = 0.6
+SPACE_BAD_MM = 10.0            # closer than this to the Cartesian range / a safe plane (or beyond it)
+SPACE_WARN_MM = 50.0
 _RANK = {"ok": 0, "warn": 1, "bad": 2}
 
 
@@ -235,6 +239,15 @@ class ReachPoint:
 class ReachReport:
     points: List[ReachPoint]
     calls: int = 0
+    max_speed_frac: float = 0.0
+
+    def to_dict(self) -> dict:
+        """For scan_plan.json: what the check predicted, to compare with what the arm did."""
+        return dict(worst=self.worst, counts=self.counts(), calls=self.calls,
+                    max_speed_pct=round(self.max_speed_frac * 100),
+                    min_abs_j5=min((abs(p.j5_deg) for p in self.points if p.j5_deg is not None), default=None),
+                    points=[dict(n=p.index + 1, s=p.status, why=p.reason,
+                                 j5=None if p.j5_deg is None else round(p.j5_deg, 1)) for p in self.points])
 
     @property
     def worst(self) -> str:
@@ -273,8 +286,34 @@ def _judge(joints, limits, point: ReachPoint, where: str = ""):
                 point.flag("warn", f"{where}J{n + 1} в {margin:.0f}° от предела")
 
 
+def _judge_space(pose, space, point: ReachPoint, where: str = ""):
+    """Controller safety space: the Cartesian range (ReadMaxRange XYZ) and safe planes.
+    space = dict(xyz_min=(3), xyz_max=(3), planes=[dict(name, p=(3), n=(3))]) -- a plane's
+    allowed side is n . (x - p) >= 0. Any part may be missing."""
+    if not space:
+        return
+    xyz = pose[:3]
+    lo, hi = space.get("xyz_min"), space.get("xyz_max")
+    if lo is not None and hi is not None:
+        for k, ax in enumerate("XYZ"):
+            m = min(xyz[k] - lo[k], hi[k] - xyz[k])
+            if m < SPACE_BAD_MM:
+                point.flag("bad", f"{where}{ax} = {xyz[k]:.0f} мм -- за пределом рабочей зоны контроллера")
+            elif m < SPACE_WARN_MM:
+                point.flag("warn", f"{where}{ax} в {m:.0f} мм от предела рабочей зоны")
+    for pl in space.get("planes") or ():
+        n = pl["n"]
+        nn = math.sqrt(sum(v * v for v in n)) or 1.0
+        d = sum((xyz[k] - pl["p"][k]) * n[k] for k in range(3)) / nn
+        if d < SPACE_BAD_MM:
+            point.flag("bad", f"{where}плоскость безопасности «{pl.get('name', '')}» в {d:.0f} мм -- RobotOutofSafeSpace")
+        elif d < SPACE_WARN_MM:
+            point.flag("warn", f"{where}плоскость безопасности «{pl.get('name', '')}» в {d:.0f} мм")
+
+
 def reach_job(plan: GridPlan, ik, start_pose, start_joints, limits=None,
-              depth_axis: int = None, depth_sign: int = 1, step_mm: float = REACH_STEP_MM):
+              depth_axis: int = None, depth_sign: int = 1, step_mm: float = REACH_STEP_MM,
+              joint_vmax=None, speeds=(30.0, 100.0), space=None):
     """Generator: does ONE IK call per step and yields (done, total), then returns a
     ReachReport (StopIteration.value). The service advances it a few steps per control
     tick so the 30 Hz loop never stalls; tests just run it to the end (run_job()).
@@ -282,7 +321,11 @@ def reach_job(plan: GridPlan, ik, start_pose, start_joints, limits=None,
     limits = (joint_min[6], joint_max[6]) or None. depth_axis = the base axis "to the
     wall" and depth_sign its direction (+1: + along the axis = nearer): each frame is also
     checked REACH_DEPTH_MM nearer and farther, because the camera is driven to 26 cm from
-    the wall before every frame, wherever the corner was."""
+    the wall before every frame, wherever the corner was.
+
+    joint_vmax = max joint speeds (deg/s, ReadJointMaxVel) or None; speeds = (TCP speed of the
+    move to corner 1, of the scan moves), mm/s: a joint needing more than SPEED_*_FRAC of its
+    max at that speed faults the controller near a singularity. space: see _judge_space()."""
     route = [tuple(start_pose)] + plan.waypoints()
     points = []
     for i in range(plan.frames):
@@ -320,6 +363,7 @@ def reach_job(plan: GridPlan, ik, start_pose, start_joints, limits=None,
                 (f"{'ближе к стене' if extra > 0 else 'дальше от стены'} на {abs(extra):.0f} мм: ") if kind == "depth" else ""))
         sol = ik(pose, seed)
         report.calls += 1
+        _judge_space(pose, space, pt, where)
         if sol is None:
             pt.flag("bad", where + "недостижимо")
         elif kind == "depth":
@@ -333,6 +377,17 @@ def reach_job(plan: GridPlan, ik, start_pose, start_joints, limits=None,
                 pt.flag("bad", f"{where}резкий поворот J{j + 1} -- рядом сингулярность")
             elif jump > JUMP_WARN_DEG:
                 pt.flag("warn", f"{where}быстрый поворот J{j + 1} -- запястье близко к сингулярности")
+            if joint_vmax is not None and extra > 0:
+                v = speeds[0] if pi == 0 else speeds[1]
+                fr = [max(0.0, abs(sol[n] - seed[n]) - rot_step[pi]) / extra * v / max(joint_vmax[n], 1e-6)
+                      for n in range(6)]
+                jf = max(range(6), key=lambda n: fr[n])
+                report.max_speed_frac = max(report.max_speed_frac, fr[jf])
+                if fr[jf] > SPEED_BAD_FRAC:
+                    pt.flag("bad", f"{where}J{jf + 1} нужно {fr[jf] * 100:.0f}% его макс. скорости при {v:.0f} мм/с -- "
+                                   "контроллер встанет")
+                elif fr[jf] > SPEED_WARN_FRAC:
+                    pt.flag("warn", f"{where}J{jf + 1} нужно {fr[jf] * 100:.0f}% его макс. скорости")
             _judge(sol, limits, pt, where)
             seed = list(sol)
         yield done + 1, len(tasks)
@@ -403,7 +458,7 @@ LIVE_DIRECTIONS = ("right", "left", "up", "down")
 
 
 def live_probe_job(ik, pose, joints, limits, right_axis, up_axis,
-                   probe_mm: float = LIVE_PROBE_MM, steps: int = LIVE_PROBE_STEPS):
+                   probe_mm: float = LIVE_PROBE_MM, steps: int = LIVE_PROBE_STEPS, space=None):
     """Generator: one IK call per step (yields None), returns
     dict(j5=deg or None, here=(status, reason), dirs={direction: (status, reason)}).
     right_axis / up_axis = (base axis, sign) of the wall's "right" and "up" (wall calibration)."""
@@ -427,6 +482,7 @@ def live_probe_job(ik, pose, joints, limits, right_axis, up_axis,
             p[axis] += sign * step_mm * k
             sol = ik(tuple(p), seed)
             yield
+            _judge_space(p, space, pt, f"через {step_mm * k / 10:.0f} см: ")
             if sol is None:
                 pt.flag("bad", f"через {step_mm * k / 10:.0f} см недостижимо")
                 break

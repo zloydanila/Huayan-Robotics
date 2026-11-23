@@ -73,7 +73,9 @@ SHIFT_MAX_MM = 300.0      # "shift area" buttons: max TOTAL shift from the marke
 LONG_MOVE_MM = 150.0      # dry run / scan whose first leg is longer than this needs a second click
 CONFIRM_WINDOW_S = 10.0
 REACH_CALLS_PER_TICK = 8   # IK calls (~1.1 ms each on the controller) per control tick for the reachability check
-LIVE_PROBE_PERIOD_S = 0.5  # how often the camera view's "which way can the arm go" edges are refreshed
+LIVE_PROBE_PERIOD_S = 0.0  # pause between live probes (camera view edges): none -- a probe takes ~4 ticks anyway
+LIVE_CALLS_PER_TICK = 6    # IK calls per tick for the live probe (~1.1 ms each): fresh edges ~8 times a second
+LIVE_BETTER_AFTER = 2      # an edge turns to a BETTER colour only after this many probes in a row agree (no flicker)
 LIVE_PROBE_MAX_AGE_S = 3.0 # older than this -> not shown
 JOG_STOP_MM = 170.0      # also the nearest distance the camera still measures reliably
 JOG_SLOW_PER_MM = 1.0     # mm/s of allowed speed per mm of gap beyond JOG_STOP_MM
@@ -136,6 +138,9 @@ class RawshanService:
         self._live = None                 # its result: dict(j5, here, dirs, t)
         self._live_t = 0.0
         self._joint_limits = None
+        self._joint_vmax = None           # max joint speeds (deg/s), read on connect
+        self._space = None                # controller's Cartesian space (xyz range, safe planes), read on connect
+        self._live_better = {}            # direction -> how many probes in a row said "better" (hysteresis)
         self._plan_error = ""
         self._scan: Optional[dict] = None  # running scan / dry run / move-to-start state
         self._result: Optional[dict] = None
@@ -288,6 +293,7 @@ class RawshanService:
             py, px = prot.closest_yx
             cv2.circle(depth, (int(px * PREVIEW_W / w), int(py * ph / h)), 12, (0, 0, 255), 2)
         img = np.vstack([color, depth])
+        self._draw_live_edges(img)
         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
         if ok:
             with self._lock:
@@ -445,7 +451,9 @@ class RawshanService:
         cal = self.controller.calibration
         job = reach_job(self._plan, self._ik(), self.arm.read_tcp_pose().as_tuple(), self.arm.read_joint_pose(),
                         self._joint_limits, depth_axis=None if cal is None else cal.axis,
-                        depth_sign=1 if cal is None else -cal.sign)   # cal.sign +1: + along the axis = farther
+                        depth_sign=1 if cal is None else -cal.sign,   # cal.sign +1: + along the axis = farther
+                        joint_vmax=self._joint_vmax, speeds=(MOVE_TO_START_SPEED_MM_S, X_SPEED_MM_S),
+                        space=self._space)
         self._reach = dict(job=job, kind="check", plan=self._plan, done=0, total=0)
 
     def _reach_tick(self):
@@ -487,16 +495,63 @@ class RawshanService:
                 return
             wx, wy = self.wall_cal.x, self.wall_cal.y
             self._live_job = live_probe_job(self._ik(), self.arm.read_tcp_pose().as_tuple(), self.arm.read_joint_pose(),
-                                            self._joint_limits, (wx.axis, wx.sign), (wy.axis, wy.sign))
+                                            self._joint_limits, (wx.axis, wx.sign), (wy.axis, wy.sign),
+                                            space=self._space)
         try:
-            for _ in range(REACH_CALLS_PER_TICK):
+            for _ in range(LIVE_CALLS_PER_TICK):
                 next(self._live_job)
         except StopIteration as stop:
             self._live_job, self._live_t = None, time.monotonic()
-            self._live = dict(stop.value, t=self._live_t)
+            self._live = dict(self._live_hysteresis(stop.value), t=self._live_t)
         except ElfinError as e:   # a failed calculation is not a robot fault
             self._live_job, self._live, self._live_t = None, None, time.monotonic()
             log.warning("live probe failed: %s", e)
+
+    _RANK = {"ok": 0, "warn": 1, "bad": 2}
+
+    def _live_hysteresis(self, new: dict) -> dict:
+        """Worse colours show at once; better ones only after LIVE_BETTER_AFTER probes in a row --
+        a pose right at a threshold must not make the edge blink."""
+        old = self._live
+        if old is None:
+            self._live_better = {}
+            return new
+        dirs = {}
+        for d, cur in new["dirs"].items():
+            prev = old["dirs"].get(d)
+            if prev is None or self._RANK[cur[0]] >= self._RANK[prev[0]]:
+                self._live_better[d] = 0
+                dirs[d] = cur
+            else:
+                self._live_better[d] = self._live_better.get(d, 0) + 1
+                dirs[d] = cur if self._live_better[d] >= LIVE_BETTER_AFTER else prev
+                if dirs[d] is cur:
+                    self._live_better[d] = 0
+        return dict(new, dirs=dirs)
+
+    def _draw_live_edges(self, img):
+        """The live probe painted straight into the camera picture: always on the picture's edges,
+        and as fresh as the video (no page layout, no extra polling)."""
+        lv = self._live
+        if lv is None or self._scan is not None or time.monotonic() - lv["t"] > LIVE_PROBE_MAX_AGE_S:
+            return
+        col = {"ok": (113, 193, 76), "warn": (60, 162, 230), "bad": (102, 64, 255)}   # BGR: green / orange / red
+        h, w = img.shape[:2]
+        for d, (st, _why) in lv["dirs"].items():
+            t = 4 if st == "ok" else 12
+            box = {"right": (w - t, 0, w, h), "left": (0, 0, t, h), "up": (0, 0, w, t), "down": (0, h - t, w, h)}[d]
+            if st == "ok":
+                over = img.copy()
+                cv2.rectangle(over, box[:2], (box[2] - 1, box[3] - 1), col[st], -1)
+                cv2.addWeighted(over, 0.6, img, 0.4, 0, dst=img)
+            else:
+                cv2.rectangle(img, box[:2], (box[2] - 1, box[3] - 1), col[st], -1)
+        if lv.get("j5") is not None:
+            st = lv["here"][0]
+            txt = f"J5 {lv['j5']:.0f} deg" + {"ok": "", "warn": "  near singularity", "bad": "  SINGULARITY"}[st]
+            cv2.putText(img, txt, (16, h - 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(img, txt, (16, h - 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                        (255, 255, 255) if st == "ok" else col[st], 1, cv2.LINE_AA)
 
     def _live_info(self):
         lv = self._live
@@ -649,8 +704,15 @@ class RawshanService:
             raise RuntimeError("сначала отметьте оба угла области" + (f" ({self._plan_error})" if self._plan_error else ""))
         if self.controller.state not in (STATE_READY, STATE_RUNNING):
             raise RuntimeError("удержание в ошибке или калибровка не завершена")
-        if self._reach is not None and self._reach["kind"] == "check":
-            self._reach_to_end()      # pressed right after marking the corners: finish it now (the arm stands still)
+        # Always a FRESH check from where the arm is now: the arm may have been jogged since the corners
+        # were marked (another route to corner 1), the area shifted... ~0.5 s of IK, the arm stands still.
+        try:
+            self._start_reach()
+            if self._reach is not None:
+                self._reach_to_end()
+        except ElfinError as e:
+            self._reach = None
+            self._msg(f"Проверка досягаемости перед стартом не удалась: {e}", "warn")
         red = self._reach_report is not None and self._reach_report.worst == "bad"
         if not self._long_move_ok(kind, self._plan.start_pose, "в угол 1", red):
             return
@@ -850,7 +912,9 @@ class RawshanService:
                      wall_x=dict(axis=wx.axis, sign=wx.sign), wall_y=dict(axis=wy.axis, sign=wy.sign))
         with open(os.path.join(run_dir, "scan_plan.json"), "w", encoding="utf-8") as f:
             json.dump(dict(plan=self._plan.to_dict(), target_mm=self.controller.target_mm, dry_run=False,
-                           source="web", overlap=self._overlap, calibration=calib), f, indent=2, ensure_ascii=False)
+                           source="web", overlap=self._overlap, calibration=calib,
+                           reach=None if self._reach_report is None else self._reach_report.to_dict()),
+                      f, indent=2, ensure_ascii=False)
         capture_fn = self._make_capture_fn()
 
         p = self._plan
@@ -1177,6 +1241,12 @@ class RawshanService:
             except ElfinError as e:
                 self._arm_tcp, self._joint_limits = None, None
                 self._msg(f"Проверка досягаемости будет без лимитов суставов: {e}", "warn")
+            try:
+                self._joint_vmax = self.arm.read_joint_max_vel()
+                self._space = self.arm.read_safety_space()
+            except (ElfinError, AttributeError, ValueError, IndexError) as e:
+                self._joint_vmax, self._space = None, None
+                self._msg(f"Проверка досягаемости будет без скоростей суставов и рабочей зоны: {e}", "warn")
             self._status = "warming"
             self._update_snapshot(None, None, "")
             if self._pool is None:  # capture-processing workers: spawn now, not on the first scan frame
