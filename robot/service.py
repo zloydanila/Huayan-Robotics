@@ -49,6 +49,7 @@ from standoff_calibrate_ui import (  # noqa: E402
 )
 from scan_region import (  # noqa: E402
     plan_grid, PlanError, rotation_diff_deg, MAX_ROTATION_DIFF_DEG, reach_job, shift_job, shift_candidates,
+    live_probe_job,
 )
 from wall_scan_checkpoint1 import (  # noqa: E402
     WallScanCheckpoint1, compute_overlap_step_mm, compute_overlap_step_y_mm, OVERLAP_FRACTION, X_SPEED_MM_S,
@@ -72,6 +73,8 @@ SHIFT_MAX_MM = 300.0      # "shift area" buttons: max TOTAL shift from the marke
 LONG_MOVE_MM = 150.0      # dry run / scan whose first leg is longer than this needs a second click
 CONFIRM_WINDOW_S = 10.0
 REACH_CALLS_PER_TICK = 8   # IK calls (~1.1 ms each on the controller) per control tick for the reachability check
+LIVE_PROBE_PERIOD_S = 0.5  # how often the camera view's "which way can the arm go" edges are refreshed
+LIVE_PROBE_MAX_AGE_S = 3.0 # older than this -> not shown
 JOG_STOP_MM = 170.0      # also the nearest distance the camera still measures reliably
 JOG_SLOW_PER_MM = 1.0     # mm/s of allowed speed per mm of gap beyond JOG_STOP_MM
 JOG_NEAR_SPEED = 5.0
@@ -129,6 +132,9 @@ class RawshanService:
         self._reach_report = None         # scan_region.ReachReport for self._plan
         self._reach_shift = None          # suggested (dx, dy) area shift, "none" = no shift within the budget helps
         self._arm_tcp = None              # controller TCP + joint limits, read on connect (for inverse kinematics)
+        self._live_job = None             # running live probe (scan_region.live_probe_job) + when it was last finished
+        self._live = None                 # its result: dict(j5, here, dirs, t)
+        self._live_t = 0.0
         self._joint_limits = None
         self._plan_error = ""
         self._scan: Optional[dict] = None  # running scan / dry run / move-to-start state
@@ -323,6 +329,7 @@ class RawshanService:
                             else round(rotation_diff_deg(self._corners[0], pose), 1)),
             corner_rot_max=MAX_ROTATION_DIFF_DEG,
             reach=self._reach_info(),
+            live_reach=self._live_info(),
             overlap=self._overlap,
             shift_mm=[round(self._shift[0]), round(self._shift[1])],
             on_battery=_on_battery(),
@@ -442,9 +449,13 @@ class RawshanService:
         self._reach = dict(job=job, kind="check", plan=self._plan, done=0, total=0)
 
     def _reach_tick(self):
-        """Advances the running reachability job by a few IK calls -- never stalls the control loop."""
+        """Advances the running reachability job by a few IK calls -- never stalls the control loop.
+        With no such job: the live probe for the camera view (which way along the wall can the arm go)."""
         r = self._reach
-        if r is None or self._scan is not None:
+        if self._scan is not None:
+            return
+        if r is None:
+            self._live_tick()
             return
         if r["plan"] is not self._plan:
             self._reach = None
@@ -466,6 +477,34 @@ class RawshanService:
         except ElfinError as e:   # a failed calculation is not a robot fault: the arm is not moving for it
             self._reach = None
             self._msg(f"Проверка досягаемости прервана: {e}", "warn")
+
+    def _live_tick(self):
+        if self.wall_cal.x is None or self.wall_cal.y is None or self.arm is None:
+            self._live_job = self._live = None
+            return
+        if self._live_job is None:
+            if time.monotonic() - self._live_t < LIVE_PROBE_PERIOD_S:
+                return
+            wx, wy = self.wall_cal.x, self.wall_cal.y
+            self._live_job = live_probe_job(self._ik(), self.arm.read_tcp_pose().as_tuple(), self.arm.read_joint_pose(),
+                                            self._joint_limits, (wx.axis, wx.sign), (wy.axis, wy.sign))
+        try:
+            for _ in range(REACH_CALLS_PER_TICK):
+                next(self._live_job)
+        except StopIteration as stop:
+            self._live_job, self._live_t = None, time.monotonic()
+            self._live = dict(stop.value, t=self._live_t)
+        except ElfinError as e:   # a failed calculation is not a robot fault
+            self._live_job, self._live, self._live_t = None, None, time.monotonic()
+            log.warning("live probe failed: %s", e)
+
+    def _live_info(self):
+        lv = self._live
+        if lv is None or self._scan is not None or time.monotonic() - lv["t"] > LIVE_PROBE_MAX_AGE_S:
+            return None
+        return dict(j5=None if lv["j5"] is None else round(float(lv["j5"]), 1),
+                    here=dict(s=lv["here"][0], why=lv["here"][1]),
+                    dirs={k: dict(s=v[0], why=v[1]) for k, v in lv["dirs"].items()})
 
     def _reach_to_end(self):
         r = self._reach

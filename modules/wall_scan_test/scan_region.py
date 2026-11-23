@@ -387,3 +387,56 @@ def run_job(gen):
             next(gen)
         except StopIteration as stop:
             return stop.value
+
+
+# --- live probe: which way along the wall can the arm go from HERE ------------------------
+#
+# For the camera view while jogging / marking corners: from the current pose, walk 10 cm
+# right / left / up / down along the wall in a few steps through the controller's IK and
+# judge each direction like reach_job judges a path. The page paints the image edge on
+# that side green / yellow / red, so the operator sees before marking a corner where the
+# wrist would hit a singularity. ~20 IK calls (~25 ms), repeated every half second.
+
+LIVE_PROBE_MM = 100.0
+LIVE_PROBE_STEPS = 5
+LIVE_DIRECTIONS = ("right", "left", "up", "down")
+
+
+def live_probe_job(ik, pose, joints, limits, right_axis, up_axis,
+                   probe_mm: float = LIVE_PROBE_MM, steps: int = LIVE_PROBE_STEPS):
+    """Generator: one IK call per step (yields None), returns
+    dict(j5=deg or None, here=(status, reason), dirs={direction: (status, reason)}).
+    right_axis / up_axis = (base axis, sign) of the wall's "right" and "up" (wall calibration)."""
+    first = ik(tuple(pose), list(joints))
+    yield
+    here = ReachPoint(0, 0, 0)
+    if first is None:
+        here.flag("bad", "контроллер не нашёл решения для текущей позы")
+    else:
+        _judge(first, limits, here)
+    seed0 = list(first) if first is not None else list(joints)
+    step_mm = probe_mm / steps
+    dirs = {}
+    for name in LIVE_DIRECTIONS:
+        axis, sign = right_axis if name in ("right", "left") else up_axis
+        if name in ("left", "down"):
+            sign = -sign
+        pt, seed = ReachPoint(0, 0, 0), list(seed0)
+        for k in range(1, steps + 1):
+            p = list(pose)
+            p[axis] += sign * step_mm * k
+            sol = ik(tuple(p), seed)
+            yield
+            if sol is None:
+                pt.flag("bad", f"через {step_mm * k / 10:.0f} см недостижимо")
+                break
+            rate = max(abs(x - y) for x, y in zip(sol, seed)) * REACH_STEP_MM / step_mm
+            j = max(range(6), key=lambda n: abs(sol[n] - seed[n]))
+            if rate > JUMP_BAD_DEG:
+                pt.flag("bad", f"через {step_mm * k / 10:.0f} см резкий поворот J{j + 1} -- сингулярность")
+            elif rate > JUMP_WARN_DEG:
+                pt.flag("warn", f"через {step_mm * k / 10:.0f} см быстрый поворот J{j + 1}")
+            _judge(sol, limits, pt, f"через {step_mm * k / 10:.0f} см: ")
+            seed = list(sol)
+        dirs[name] = (pt.status, pt.reason)
+    return dict(j5=None if first is None else first[4], here=(here.status, here.reason), dirs=dirs)

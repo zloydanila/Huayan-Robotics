@@ -234,5 +234,39 @@ class ReachCheck(unittest.TestCase):
         self.assertGreater(total, 6)
 
 
+
+class LiveProbe(unittest.TestCase):
+    """Which way along the wall the arm can go from the current pose (scan_region.live_probe_job)."""
+
+    def test_singular_to_the_right_only(self):
+        # wall right = base -X, up = base +Z; J5 falls to 0 at 10 cm to the right
+        def ik(pose, seed):
+            return (0.0, 0.0, 0.0, 0.0, 25.0 + 0.25 * pose[0], 0.0)
+        res = SR.run_job(SR.live_probe_job(ik, (0, 0, 0, 180, 0, 90), [0] * 6, None, (0, -1), (2, 1)))
+        self.assertEqual(res["dirs"]["right"][0], "bad")
+        self.assertIn("J5", res["dirs"]["right"][1])
+        self.assertEqual(res["dirs"]["left"][0], "ok")
+        self.assertEqual(res["dirs"]["up"][0], "ok")
+        self.assertEqual(res["dirs"]["down"][0], "ok")
+        self.assertAlmostEqual(res["j5"], 25.0)
+        self.assertEqual(res["here"][0], "ok")
+
+    def test_unreachable_direction(self):
+        def ik(pose, seed):
+            return None if pose[2] > 50 else (0.0, 0.0, 0.0, 0.0, 60.0, 0.0)
+        res = SR.run_job(SR.live_probe_job(ik, (0, 0, 0, 180, 0, 90), [0] * 6, None, (0, -1), (2, 1)))
+        self.assertEqual(res["dirs"]["up"][0], "bad")
+        self.assertIn("недостижимо", res["dirs"]["up"][1])
+        self.assertEqual(res["dirs"]["down"][0], "ok")
+
+    def test_about_twenty_ik_calls(self):
+        calls = []
+        def ik(pose, seed):
+            calls.append(1)
+            return (0.0, 0.0, 0.0, 0.0, 60.0, 0.0)
+        SR.run_job(SR.live_probe_job(ik, (0, 0, 0, 180, 0, 90), [0] * 6, None, (0, -1), (2, 1)))
+        self.assertEqual(len(calls), 1 + 4 * SR.LIVE_PROBE_STEPS)
+
+
 if __name__ == "__main__":
     unittest.main()

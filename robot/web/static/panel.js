@@ -109,6 +109,8 @@
     ".rs-camdist small{font-size:12px;color:" + C.text2 + ";font-weight:400;margin-left:6px}",
     ".rs-camwarn{position:absolute;left:10px;right:10px;bottom:8px;padding:5px 10px;border-radius:4px;background:rgba(255,64,102,.9);color:#fff;font-size:13px;display:none}",
     ".rs-camstate{position:absolute;right:10px;top:8px}",
+    ".rs-edge{position:absolute;display:none;border-radius:2px}",
+    ".rs-camj5{position:absolute;left:10px;top:54px;padding:3px 10px;border-radius:4px;background:rgba(0,0,0,.55);color:#fff;font-size:13px;display:none}",
     // jog
     ".rs-jog{display:grid;grid-template-columns:auto auto;gap:18px;align-items:center;justify-content:center;padding:12px}",
     ".rs-cross{display:grid;grid-template-columns:repeat(3,64px);grid-template-rows:repeat(3,48px);gap:6px}",
@@ -235,7 +237,10 @@
     '   <div class="rs-box"><div class="rs-camwrap"><img class="rs-cam" id="rs-img" alt="">' +
     '    <div class="rs-camdist" id="rs-dist">— см<small>цель 26.0</small></div>' +
     '    <span class="rs-camstate" id="rs-camstate"></span>' +
-    '    <div class="rs-camwarn" id="rs-obstacle"></div></div>' +
+    '    <div class="rs-camwarn" id="rs-obstacle"></div>' +
+    '    <div class="rs-edge" id="rs-edge-right"></div><div class="rs-edge" id="rs-edge-left"></div>' +
+    '    <div class="rs-edge" id="rs-edge-up"></div><div class="rs-edge" id="rs-edge-down"></div>' +
+    '    <div class="rs-camj5" id="rs-camj5"></div></div>' +
     '    <div class="rs-jog">' +
     '     <div class="rs-cross">' +
     '      <span></span>' + jb("up", "", '<span class="ar">&#9650;</span><span id="jl-up">вверх</span>') + '<span></span>' +
@@ -685,6 +690,36 @@
   document.addEventListener("visibilitychange", function () { if (document.hidden) stopJog(); });
 
   // --- rendering -----------------------------------------------------------------------------
+  // Which way along the wall the arm can go from here (service: live_reach, ~2 times a second):
+  // a strip on that edge of the camera picture -- green / orange / red -- and the wrist angle J5.
+  var EDGE_WORD = { right: "вправо", left: "влево", up: "вверх", down: "вниз" };
+  function camRect() {
+    var img = $("rs-img"), w = img.clientWidth, h = img.clientHeight, nw = img.naturalWidth, nh = img.naturalHeight;
+    if (!nw || !nh || !w || !h) return null;
+    var k = Math.min(w / nw, h / nh), cw = nw * k, ch = nh * k;   // the picture inside object-fit:contain
+    return { x: img.offsetLeft + (w - cw) / 2, y: img.offsetTop + (h - ch) / 2, w: cw, h: ch };
+  }
+  function renderLiveReach(lv) {
+    var r = lv ? camRect() : null, col = { ok: C.green, warn: C.orange, bad: C.red };
+    ["right", "left", "up", "down"].forEach(function (d) {
+      var el = $("rs-edge-" + d), st = lv && lv.dirs ? lv.dirs[d] : null;
+      if (!r || !st) { el.style.display = "none"; return; }
+      var t = st.s === "ok" ? 4 : 10;
+      var box = d === "right" ? [r.x + r.w - t, r.y, t, r.h] : d === "left" ? [r.x, r.y, t, r.h] :
+        d === "up" ? [r.x, r.y, r.w, t] : [r.x, r.y + r.h - t, r.w, t];
+      el.style.cssText = "display:block;left:" + box[0] + "px;top:" + box[1] + "px;width:" + box[2] + "px;height:" + box[3] +
+        "px;background:" + col[st.s] + ";opacity:" + (st.s === "ok" ? 0.6 : 0.9);
+      el.title = "10 см " + EDGE_WORD[d] + ": " + (st.why || "можно");
+    });
+    var b = $("rs-camj5");
+    if (!lv || lv.j5 == null) { b.style.display = "none"; return; }
+    b.style.display = "block";
+    b.style.color = lv.here.s === "ok" ? "#fff" : col[lv.here.s];
+    b.textContent = "J5 " + Math.round(lv.j5) + "°" +
+      (lv.here.s === "bad" ? " — сингулярность" : lv.here.s === "warn" ? " — близко к сингулярности" : "");
+    b.title = lv.here.why || "запястье далеко от сингулярности";
+  }
+
   function guard(node) {
     var o = {};
     Object.defineProperty(o, "innerHTML", { set: function (h) { if (node.__rsHtml !== h) { node.__rsHtml = h; node.innerHTML = h; } } });
@@ -915,6 +950,7 @@
 
     // camera overlay
     $("rs-dist").innerHTML = (s.distance_mm != null ? cm(s.distance_mm) : "— см") + "<small>цель " + cm(s.target_mm || 260) + "</small>";
+    renderLiveReach(s.live_reach);
     var ob = $("rs-obstacle"); ob.textContent = s.obstacle || ""; ob.style.display = s.obstacle ? "block" : "none";
     var cs = $("rs-camstate");
     if (!ready) tag(cs, "info", s.status === "warming" ? "прогрев…" : "камера не подключена"); else { cs.className = ""; cs.textContent = ""; }
