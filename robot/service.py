@@ -48,7 +48,6 @@ from standoff_calibrate_ui import (  # noqa: E402
     save_calibration, colorize_depth, CALIBRATION_FILE, _INSTRUCTIONS, _WALL_CAL_INSTRUCTIONS,
 )
 from scan_region import plan_grid, PlanError  # noqa: E402
-import reach_check as RC  # noqa: E402
 from wall_scan_checkpoint1 import (  # noqa: E402
     WallScanCheckpoint1, compute_overlap_step_mm, compute_overlap_step_y_mm, OVERLAP_FRACTION, X_SPEED_MM_S,
     PHASE_CAPTURE, PHASE_MOVING_X, PHASE_MOVING_Y, PHASE_STABILIZING, PHASE_STITCHING, PHASE_DONE, PHASE_FAILED,
@@ -133,13 +132,6 @@ class RawshanService:
         self._shift = [0.0, 0.0]               # total "shift area" since the corners were marked (mm)
         self._confirm = None                   # pending long first move: dict(kind, dist_mm, until)
         self._resumable = None                 # interrupted scan that can be continued: dict(cp, run_dir, t0, plan)
-        # reach check (reach_check.py): can the arm drive this scan? + live margin while jogging
-        self._kin = None                       # dict(limits, tcp, ucs, joints) once the controller's IK proved usable; False = unusable
-        self._reach = None                     # ReachCheck running for the current plan
-        self._reach_from = None                # pose the running/last check started from (path to corner 1)
-        self._reach_res = None                 # last FINISHED plan check result
-        self._live = None                      # ReachCheck around the current pose
-        self._live_res = None
         self._update_snapshot(None, None, "")
 
     # --- public API (any thread) ------------------------------------------------
@@ -229,7 +221,6 @@ class RawshanService:
             min(dist_mm, prot.closest_mm) if prot is not None and prot.is_protruding and prot.closest_mm else dist_mm)
         if self._scan is None:
             self._jog_guard_tick(self._gap_mm)
-            self._reach_tick(pose)
 
         if self._scan is not None:
             # A scan owns the arm: no free distance hold / calibration sampling meanwhile.
@@ -324,8 +315,7 @@ class RawshanService:
             on_battery=_on_battery(),
             resumable=(dict(done=self._resumable["cp"]._shot_index, total=self._plan.frames)
                        if self._resumable and self._plan is self._resumable["plan"] else None),
-            confirm=(dict(kind=self._confirm["kind"], dist_cm=round(self._confirm["dist_mm"] / 10),
-                          risk=bool(self._confirm.get("risk")))
+            confirm=(dict(kind=self._confirm["kind"], dist_cm=round(self._confirm["dist_mm"] / 10))
                      if self._confirm and time.monotonic() < self._confirm["until"] else None),
             plan=None if self._plan is None else dict(
                 cols=self._plan.cols, rows=self._plan.rows, frames=self._plan.frames,
@@ -333,7 +323,6 @@ class RawshanService:
                 step_x_mm=round(self._plan.step_x_mm), step_y_mm=round(self._plan.step_y_mm),
                 estimate_s=round(self._plan.estimate_s())),
             plan_error=self._plan_error,
-            reach=self._reach_view(),
             scan=self._scan_info(),
             result=self._result,
             heartbeat_age_s=round(time.monotonic() - self._last_heartbeat, 1),
@@ -409,7 +398,6 @@ class RawshanService:
 
     def _replan(self):
         self._plan, self._plan_error = None, ""
-        self._reach, self._reach_res = None, None
         if self._corners[0] is None or self._corners[1] is None or not self._fully_calibrated() or self.cam is None:
             return
         try:
@@ -499,11 +487,7 @@ class RawshanService:
             raise RuntimeError("сначала отметьте оба угла области" + (f" ({self._plan_error})" if self._plan_error else ""))
         if self.controller.state not in (STATE_READY, STATE_RUNNING):
             raise RuntimeError("удержание в ошибке или калибровка не завершена")
-        risk = None
-        r = self._reach_finish()
-        if r is not None and r["level"] == "error":
-            risk = "; ".join(i["text"] for i in r["issues"] if i["level"] == "error")
-        if not self._long_move_ok(kind, self._plan.start_pose, "в угол 1", risk=risk):
+        if not self._long_move_ok(kind, self._plan.start_pose, "в угол 1"):
             return
         self.heartbeat()
         self.arm.stop()
@@ -514,120 +498,19 @@ class RawshanService:
         self._scan = dict(kind=kind, phase="to_start", t0=time.monotonic(), sent=False)
         self._msg("Сухой прогон: рука едет в угол 1" if kind == "dry" else "Скан: рука едет в угол 1")
 
-    def _long_move_ok(self, kind: str, target, where: str, risk: Optional[str] = None) -> bool:
-        """A first move longer than LONG_MOVE_MM -- or a path the reach check expects to fault
-        (risk = why) -- needs a second press of the same button within CONFIRM_WINDOW_S (the page
-        shows it in orange). True = go."""
+    def _long_move_ok(self, kind: str, target, where: str) -> bool:
+        """A first move longer than LONG_MOVE_MM needs a second press of the same button within
+        CONFIRM_WINDOW_S (the page shows it in orange). True = go."""
         cur = self.arm.read_tcp_pose().as_tuple()
         dist = float(np.linalg.norm(np.subtract(target[:3], cur[:3])))
         c = self._confirm
-        if (dist > LONG_MOVE_MM or risk) and not (c and c["kind"] == kind and time.monotonic() < c["until"]):
-            self._confirm = dict(kind=kind, dist_mm=dist, until=time.monotonic() + CONFIRM_WINDOW_S, risk=bool(risk))
-            if risk:
-                self._msg(f"Робот, скорее всего, встанет с ошибкой: {risk}. Лучше сдвиньте углы или переставьте "
-                          f"робота. Ехать всё равно -- нажмите кнопку ещё раз в течение {CONFIRM_WINDOW_S:.0f} с", "error")
-            else:
-                self._msg(f"Рука уедет на {dist / 10:.0f} см {where}. Проверьте, что путь свободен, и нажмите кнопку "
-                          f"ещё раз в течение {CONFIRM_WINDOW_S:.0f} с", "warn")
+        if dist > LONG_MOVE_MM and not (c and c["kind"] == kind and time.monotonic() < c["until"]):
+            self._confirm = dict(kind=kind, dist_mm=dist, until=time.monotonic() + CONFIRM_WINDOW_S)
+            self._msg(f"Рука уедет на {dist / 10:.0f} см {where}. Проверьте, что путь свободен, и нажмите кнопку "
+                      f"ещё раз в течение {CONFIRM_WINDOW_S:.0f} с", "warn")
             return False
         self._confirm = None
         return True
-
-    # --- reach check ------------------------------------------------------------
-
-    RECHECK_MM = 30.0          # the arm moved this far since the check -> the path to corner 1 changed: check again
-    IK_SANITY_DEG = 1.0
-
-    def _ik(self, pose, seed):
-        return self.arm.inverse_kin(pose, seed, self._kin["tcp"], self._kin["ucs"])
-
-    def _kin_ready(self, pose) -> bool:
-        """Controller IK usable? Proved once per connection: IK of the current pose seeded with the
-        current joints must give back the current joints (same TCP/UCS frames as read_tcp_pose)."""
-        if self._kin is False or not hasattr(self.arm, "inverse_kin"):
-            return False
-        joints, tcp, ucs = self.arm.read_kin_frame()
-        if self._kin is None:
-            q_max, q_min, v_max = self.arm.read_joint_limits()
-            self._kin = dict(limits=RC.Limits(q_max, q_min, v_max), tcp=tcp, ucs=ucs, joints=joints)
-            q = self._ik(pose, joints)
-            if q is None or max(abs(q[j] - joints[j]) for j in range(6)) > self.IK_SANITY_DEG:
-                self._kin = False
-                self._msg("Проверка досягаемости выключена: расчёт контроллера не совпал с текущей позой руки "
-                          f"(IK {None if q is None else [round(v, 1) for v in q]} против {[round(v, 1) for v in joints]})", "warn")
-                return False
-        self._kin.update(tcp=tcp, ucs=ucs, joints=joints)
-        return True
-
-    def _new_plan_check(self, pose):
-        dist_axis = self.controller.calibration.axis if self.controller.calibration is not None else None
-        samples = RC.build_samples(self._plan.waypoints(), X_SPEED_MM_S, start_pose=pose,
-                                   start_speed=MOVE_TO_START_SPEED_MM_S, dist_axis=dist_axis)
-        self._reach = RC.ReachCheck(samples, self._kin["limits"], self._kin["joints"], self._ik)
-        self._reach_from = pose
-
-    def _reach_tick(self, pose):
-        """A few controller IK calls per frame: first the plan check, then the live margin."""
-        try:
-            if self._plan is None:
-                self._reach = None
-            elif self._reach is None or (self._reach.done and self._reach_from is not None and
-                                         float(np.linalg.norm(np.subtract(pose[:3], self._reach_from[:3]))) > self.RECHECK_MM):
-                if self._kin_ready(pose):
-                    self._new_plan_check(pose)
-                return
-            elif not self._reach.done:
-                if self._reach.step(4):
-                    self._reach_res = self._reach.result()
-                return
-            if self._live is None or self._live.done:
-                if self._live is not None:
-                    self._live_res = self._live.result()
-                if not self._kin_ready(pose):
-                    return
-                wc = self.wall_cal
-                if self._fully_calibrated():
-                    axes = {wc.x.axis: "вдоль стены", wc.y.axis: "вверх-вниз", self.controller.calibration.axis: "к стене"}
-                else:
-                    axes = {0: "по X", 1: "по Y", 2: "по Z"}
-                self._live = RC.ReachCheck(RC.probe_here(pose, axes, X_SPEED_MM_S), self._kin["limits"],
-                                           self._kin["joints"], self._ik)
-                return
-            self._live.step(2)
-        except Exception as e:      # the check must never fault the arm or kill the loop
-            log.exception("reach check failed")
-            self._kin = False
-            self._msg(f"Проверка досягаемости выключена: {e}", "warn")
-
-    def _reach_finish(self) -> Optional[dict]:
-        """Plan check result for the CURRENT pose, finishing it right now if needed (scan start)."""
-        if self._kin is False or self._plan is None or not hasattr(self.arm, "inverse_kin"):
-            return None
-        try:
-            pose = self.arm.read_tcp_pose().as_tuple()
-            stale = (self._reach is None or self._reach_from is None or
-                     float(np.linalg.norm(np.subtract(pose[:3], self._reach_from[:3]))) > self.RECHECK_MM)
-            if stale:
-                if not self._kin_ready(pose):
-                    return None
-                self._new_plan_check(pose)
-            while not self._reach.step(50):
-                pass
-            self._reach_res = self._reach.result()
-            return self._reach_res
-        except Exception:
-            log.exception("reach check failed")
-            return None
-
-    def _reach_view(self) -> Optional[dict]:
-        if self._plan is None and self._live_res is None:
-            return None
-        plan = None
-        if self._plan is not None:
-            running = self._reach is not None and not self._reach.done
-            plan = dict(self._reach_res or {}, running=running,
-                        progress=self._reach.result()["progress"] if running else 1.0)
-        return dict(plan=plan, live=self._live_res, off=self._kin is False)
 
     def _park_scan(self):
         """Keep an interrupted real scan (frames taken so far) so it can be continued."""
@@ -1142,7 +1025,6 @@ class RawshanService:
     def _disconnect(self, keep_status: bool = False):
         self._park_scan()
         self._scan = None
-        self._kin, self._reach, self._reach_res, self._live, self._live_res = None, None, None, None, None
         if self._pool is not None:
             self._pool.shutdown(wait=False, cancel_futures=True)
             self._pool = None
