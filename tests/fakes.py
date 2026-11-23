@@ -115,6 +115,31 @@ class FakeArm:
         self.physics()
         return self.target is None and np.abs(self.vel).max() < 1e-6
 
+    # --- kinematics (the reachability check before a scan) ---
+    # A smooth fake: J5 = FAKE_J5_DEG everywhere unless a test sets ik_j5 to a function of
+    # the pose; poses farther than FAKE_REACH_MM from the base are unreachable.
+    FAKE_J5_DEG = 60.0
+    FAKE_REACH_MM = 1500.0
+    ik_j5 = None
+
+    def read_joint_pose(self):
+        return tuple(self._fake_joints(self.read_tcp_pose()))
+
+    def read_cur_tcp(self):
+        return (0.0,) * 6
+
+    def read_joint_limits(self):
+        return (-360.0, -135.0, -153.0, -360.0, -180.0, -360.0), (360.0, 135.0, 153.0, 360.0, 180.0, 360.0)
+
+    def _fake_joints(self, pose):
+        j5 = self.ik_j5(pose) if self.ik_j5 is not None else self.FAKE_J5_DEG
+        return [pose[0] * 0.05, pose[1] * 0.05, pose[2] * 0.05, 0.0, j5, 0.0]
+
+    def inverse_kin(self, pose, seed, tcp=None):
+        if float(np.linalg.norm(np.asarray(pose[:3], dtype=float))) > self.FAKE_REACH_MM:
+            return None
+        return tuple(self._fake_joints(pose))
+
     def close(self):
         pass
 

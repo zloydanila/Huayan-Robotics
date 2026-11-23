@@ -285,6 +285,7 @@
       '<button data-ov="0.65">65%</button><button data-ov="0.5">50%</button></span>' +
       '<span style="flex:1"></span><button class="rs-b small" data-cmd="corners_clear">Сбросить углы</button></div>' +
       '<div class="rs-sum" id="rs-plan">—</div>' +
+      '<div id="rs-reach" style="margin:6px 0 8px;font-size:13px"></div>' +
       '<div class="rs-row" id="rs-shift"><span class="rs-muted">Соседний участок — сдвинуть область:</span>' +
       '<span class="rs-seg"><button data-shift="-100,0">&larr; 10 см</button><button data-shift="100,0">10 см &rarr;</button>' +
       '<button data-shift="0,100">&uarr; 10 см</button><button data-shift="0,-100">&darr; 10 см</button></span>' +
@@ -1000,6 +1001,29 @@
         plan.span_y_mm + "</b> мм (по центру камеры) · ≈ <b>" + fmtTime(plan.estimate_s) + "</b>" :
         '<span class="rs-muted">Задайте оба угла.</span>';
 
+    // reachability check of the scan route (inverse kinematics on the controller, the arm does not move)
+    var rc = s.reach, reachHtml = "";
+    if (rc) {
+      if (rc.points) {
+        var cell = 18, svgW = rc.cols * cell + 8, svgH = rc.rows * cell + 8, dotCol = { ok: C.green, warn: C.orange, bad: C.red };
+        reachHtml += '<svg width="' + svgW + '" height="' + svgH + '" style="vertical-align:middle;margin-right:10px">';
+        rc.points.forEach(function (p) {
+          reachHtml += '<circle cx="' + (4 + p.x * cell + cell / 2) + '" cy="' + (svgH - 4 - p.y * cell - cell / 2) + '" r="6" fill="' +
+            dotCol[p.s] + '"><title>Кадр ' + p.n + ": " + esc(p.why || "в порядке") + "</title></circle>";
+        });
+        reachHtml += "</svg>";
+        reachHtml += rc.worst === "ok" ? '<span style="color:' + C.green + '">Досягаемость: все кадры в порядке ✓</span>' :
+          '<span style="color:' + (rc.worst === "bad" ? C.red : C.orange) + '">Досягаемость: красных ' + rc.counts.bad +
+          ", жёлтых " + rc.counts.warn + '</span><div class="rs-muted">' + esc(rc.reason || "") + "</div>";
+      }
+      if (rc.running) reachHtml += '<div class="rs-muted">' + (rc.running.kind === "check" ? "Проверка досягаемости" : "Подбор сдвига") +
+        "… " + rc.running.pct + "%</div>";
+      if (rc.shift) reachHtml += '<div class="rs-row"><span>Подсказка: ' + esc(rc.shift.text) + '</span><span style="flex:1"></span>' +
+        '<button class="rs-b small" data-shift="' + rc.shift.dx + "," + rc.shift.dy + '">Сдвинуть</button></div>';
+      if (rc.shift_none) reachHtml += '<div class="rs-muted">Сдвиг в пределах ±30 см не помогает — отметьте углы в другом месте или переставьте робота.</div>';
+    }
+    guard($("rs-reach")).innerHTML = reachHtml;
+
     // step 3: scan
     stepState($("rs-s3"), !ready || !planOk ? "locked" : scanBusy && s.scan.kind !== "autocal" ? "cur" : s.result ? "done" : "cur");
     var t3 = $("rs-s3-tag");
@@ -1008,14 +1032,14 @@
     // long first move: the server asked for a second click -- make the button say so
     var cf = s.confirm;
     $("rs-dry").className = "rs-b" + (cf && cf.kind === "dry" ? " warn" : "");
-    $("rs-dry").textContent = cf && cf.kind === "dry" ? "Подтвердить: рука уедет на " + cf.dist_cm + " см" : "Сухой прогон";
+    $("rs-dry").textContent = cf && cf.kind === "dry" ? (cf.reach ? "Подтвердить: есть красные кадры" : "Подтвердить: рука уедет на " + cf.dist_cm + " см") : "Сухой прогон";
     $("rs-scan").className = "rs-b wide " + (cf && cf.kind === "scan" ? "warn" : "primary");
     var rsm = s.resumable;
     $("rs-resume-row").style.display = rsm && !busy ? "" : "none";
     $("rs-resume").disabled = !ready || busy;
     $("rs-resume").textContent = cf && cf.kind === "resume" ? "Подтвердить: рука уедет на " + cf.dist_cm + " см" :
       rsm ? "Продолжить скан (кадр " + (rsm.done + 1) + " из " + rsm.total + ")" : "Продолжить скан";
-    $("rs-scan").textContent = cf && cf.kind === "scan" ? "Подтвердить: рука уедет на " + cf.dist_cm + " см" : "Скан";
+    $("rs-scan").textContent = cf && cf.kind === "scan" ? (cf.reach ? "Подтвердить: есть красные кадры" : "Подтвердить: рука уедет на " + cf.dist_cm + " см") : "Скан";
     var sc = s.scan;
     guard($("rs-progress")).innerHTML = sc && sc.kind !== "autocal" ?
       "<b style=\"color:#fff\">" + (sc.kind === "dry" ? "Сухой прогон" : "Скан") + ": " + sc.phase_ru + "</b>" +

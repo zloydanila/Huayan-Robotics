@@ -26,11 +26,13 @@ Conventions:
 import math
 from dataclasses import dataclass, asdict
 from typing import List, Tuple
+
 import numpy as np
+
 MAX_REGION_MM = 800.0  # per wall axis -- a typo-sized region (metres) should fail loudly, not start moving
 MAX_FRAMES = 60
 MIN_SPAN_MM = 5.0  # corners closer than this along an axis -> a single row/column, not a near-zero step
-MAX_ROTATION_DIFF_DEG = 2.0  # Rx/Ry/Rz may differ this much between corners (pendant jog jitter), no more
+MAX_ROTATION_DIFF_DEG = 2.0  # max rotation angle between the two corners (pendant jog jitter), no more
 
 # Rough per-frame timings for the estimate shown to the operator --
 # run_wall_scan.grab_frames() (0.2s flush + 15 frames at 30fps; processing
@@ -121,8 +123,6 @@ def _count(span_mm: float, max_step_mm: float) -> Tuple[int, float]:
     return n, span_mm / (n - 1)
 
 
-def _angle_diff_deg(a: float, b: float) -> float:
-    return abs((a - b + 180.0) % 360.0 - 180.0)
 def _rot_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
     """Elfin/CPS orientation: fixed (extrinsic) XYZ Euler angles -> R = Rz @ Ry @ Rx."""
     a, b, c = np.radians([rx_deg, ry_deg, rz_deg])
@@ -137,6 +137,7 @@ def rotation_diff_deg(pose_a, pose_b) -> float:
     one number, independent of which Euler triple the controller happened to report."""
     r = _rot_matrix(*pose_a[3:6]).T @ _rot_matrix(*pose_b[3:6])
     return math.degrees(math.acos(max(-1.0, min(1.0, (np.trace(r) - 1.0) / 2.0))))
+
 
 def plan_grid(corner_a, corner_b, x_axis: int, y_axis: int, max_step_x_mm: float, max_step_y_mm: float,
               max_region_mm: float = MAX_REGION_MM, max_frames: int = MAX_FRAMES,
@@ -188,3 +189,201 @@ def grid_from_start(start_pose, x_axis: int, x_sign: int, y_axis: int, y_sign: i
     return GridPlan(x_axis=x_axis, y_axis=y_axis, x_sign=x_sign, y_sign=y_sign, cols=cols, rows=rows,
                     step_x_mm=sx, step_y_mm=sy, span_x_mm=sx * (cols - 1), span_y_mm=sy * (rows - 1),
                     start_pose=tuple(float(v) for v in start_pose), move_speed_mm_s=move_speed_mm_s)
+
+
+# --- reachability check before the arm moves -----------------------------------------
+#
+# The controller can solve inverse kinematics without moving the arm (HRIF_GetInverseKin,
+# ~1 ms a call, works even with the drives off). We walk the whole route the scan will
+# drive -- from where the arm is now to corner A, then the serpentine -- in short steps,
+# each step seeded with the joints of the previous one, the way the controller itself
+# follows a MoveL. A step where a joint suddenly turns a lot means the line passes
+# close to a singularity: exactly where the controller stops with error 49x03.
+# Measured on the robot 2026-11-23 (ik_probe.py): IK from the current pose returns the
+# current joints within 0.15 deg; an unreachable pose -> code 20031; near J5 = 0 the
+# wrist flips (J4/J6 turn 150-170 deg for a 100 mm move).
+#
+# Pure math: the IK is passed in as a function ik(pose, seed_joints) -> joints or None,
+# so this runs against the real controller and against a fake in the tests alike.
+
+REACH_STEP_MM = 5.0            # path sampling step
+REACH_DEPTH_MM = 40.0          # also check each frame this much nearer to / farther from the wall
+J5_BAD_DEG = 10.0              # |J5| below this = wrist singularity
+J5_WARN_DEG = 20.0             # ... below this = close to it
+JUMP_BAD_DEG = 5.0             # a joint turning more than this per 5 mm of path = singular / flips
+JUMP_WARN_DEG = 2.0
+LIMIT_BAD_DEG = 5.0            # a joint this close to its limit
+LIMIT_WARN_DEG = 10.0
+_RANK = {"ok": 0, "warn": 1, "bad": 2}
+
+
+@dataclass
+class ReachPoint:
+    index: int                 # in scan order (GridPlan.waypoints())
+    row: int
+    col: int                   # physical column (serpentine undone)
+    status: str = "ok"         # ok | warn | bad
+    reason: str = ""
+    j5_deg: float = None
+
+    def flag(self, status: str, reason: str):
+        if _RANK[status] > _RANK[self.status]:
+            self.status, self.reason = status, reason
+
+
+@dataclass
+class ReachReport:
+    points: List[ReachPoint]
+    calls: int = 0
+
+    @property
+    def worst(self) -> str:
+        return max((p.status for p in self.points), key=lambda s: _RANK[s], default="ok")
+
+    def counts(self) -> dict:
+        out = {"ok": 0, "warn": 0, "bad": 0}
+        for p in self.points:
+            out[p.status] += 1
+        return out
+
+
+def _lerp_pose(a, b, t: float) -> Tuple[float, ...]:
+    """Straight-line pose between a and b (angles by their short way round)."""
+    out = [a[i] + (b[i] - a[i]) * t for i in range(3)]
+    out += [a[i] + ((b[i] - a[i] + 180.0) % 360.0 - 180.0) * t for i in range(3, 6)]
+    return tuple(out)
+
+
+def _judge(joints, limits, point: ReachPoint, where: str = ""):
+    """J5 near zero (wrist singularity) and joints near their limits."""
+    j5 = joints[4]
+    if point.j5_deg is None or abs(j5) < abs(point.j5_deg):
+        point.j5_deg = j5
+    if abs(j5) < J5_BAD_DEG:
+        point.flag("bad", f"{where}J5 = {j5:.0f}° -- сингулярность запястья")
+    elif abs(j5) < J5_WARN_DEG:
+        point.flag("warn", f"{where}J5 = {j5:.0f}° -- близко к сингулярности запястья")
+    if limits is not None:
+        lo, hi = limits
+        for n in range(6):
+            margin = min(joints[n] - lo[n], hi[n] - joints[n])
+            if margin < LIMIT_BAD_DEG:
+                point.flag("bad", f"{where}J{n + 1} в {margin:.0f}° от предела")
+            elif margin < LIMIT_WARN_DEG:
+                point.flag("warn", f"{where}J{n + 1} в {margin:.0f}° от предела")
+
+
+def reach_job(plan: GridPlan, ik, start_pose, start_joints, limits=None,
+              depth_axis: int = None, depth_sign: int = 1, step_mm: float = REACH_STEP_MM):
+    """Generator: does ONE IK call per step and yields (done, total), then returns a
+    ReachReport (StopIteration.value). The service advances it a few steps per control
+    tick so the 30 Hz loop never stalls; tests just run it to the end (run_job()).
+
+    limits = (joint_min[6], joint_max[6]) or None. depth_axis = the base axis "to the
+    wall" and depth_sign its direction (+1: + along the axis = nearer): each frame is also
+    checked REACH_DEPTH_MM nearer and farther, because the camera is driven to 26 cm from
+    the wall before every frame, wherever the corner was."""
+    route = [tuple(start_pose)] + plan.waypoints()
+    points = []
+    for i in range(plan.frames):
+        r, k = divmod(i, plan.cols)
+        points.append(ReachPoint(index=i, row=r, col=k if r % 2 == 0 else plan.cols - 1 - k))
+
+    # (target point, pose, kind) for every IK call, in driving order
+    tasks = []
+    for seg in range(1, len(route)):
+        a, b = route[seg - 1], route[seg]
+        dist = math.dist(a[:3], b[:3])
+        n = max(1, math.ceil(dist / step_mm))
+        for s in range(1, n + 1):
+            tasks.append((seg - 1, _lerp_pose(a, b, s / n), "path" if s < n else "frame", dist / n))
+        if depth_axis is not None:
+            for d in (-REACH_DEPTH_MM, REACH_DEPTH_MM):
+                p = list(b)
+                p[depth_axis] += d * depth_sign
+                tasks.append((seg - 1, tuple(p), "depth", d))
+
+    report = ReachReport(points=points)
+    # the controller's own solution at the start pose: same branch as the arm is in now, and
+    # no IK round-off (~0.15 deg) between the read joints and the first solved step
+    first = ik(tuple(start_pose), list(start_joints))
+    report.calls += 1
+    seed = list(first) if first is not None else list(start_joints)
+    rot_step = {}                               # legitimate joint turn per step from a change of orientation
+    for seg in range(1, len(route)):
+        n = max(1, math.ceil(math.dist(route[seg - 1][:3], route[seg][:3]) / step_mm))
+        rot_step[seg - 1] = rotation_diff_deg(route[seg - 1], route[seg]) / n
+    for done, (pi, pose, kind, extra) in enumerate(tasks):
+        pt = points[pi]
+        where = "по пути в угол 1: " if (pi == 0 and kind == "path") else (
+            "по пути к кадру: " if kind == "path" else (
+                (f"{'ближе к стене' if extra > 0 else 'дальше от стены'} на {abs(extra):.0f} мм: ") if kind == "depth" else ""))
+        sol = ik(pose, seed)
+        report.calls += 1
+        if sol is None:
+            pt.flag("bad", where + "недостижимо")
+        elif kind == "depth":
+            _judge(sol, limits, pt, where)      # a side check: does not move the seed along the route
+        else:
+            # joint turn per 5 mm of path, beyond what a change of tool orientation explains
+            turn = max(abs(x - y) for x, y in zip(sol, seed))
+            jump = max(0.0, turn - rot_step[pi]) * REACH_STEP_MM / max(extra, 1.0)
+            j = max(range(6), key=lambda n: abs(sol[n] - seed[n]))
+            if jump > JUMP_BAD_DEG:
+                pt.flag("bad", f"{where}резкий поворот J{j + 1} -- рядом сингулярность")
+            elif jump > JUMP_WARN_DEG:
+                pt.flag("warn", f"{where}быстрый поворот J{j + 1} -- запястье близко к сингулярности")
+            _judge(sol, limits, pt, where)
+            seed = list(sol)
+        yield done + 1, len(tasks)
+    return report
+
+
+def shift_candidates(budget_x=(-300.0, 300.0), budget_y=(-300.0, 300.0), step_mm: float = 100.0):
+    """Area shifts (dx right, dy up, mm) in the page's 10 cm steps, smallest first, within budget."""
+    out = []
+    n = int(round(max(abs(v) for v in (*budget_x, *budget_y)) / step_mm))
+    for i in range(-n, n + 1):
+        for j in range(-n, n + 1):
+            dx, dy = i * step_mm, j * step_mm
+            if (dx or dy) and budget_x[0] - 1e-6 <= dx <= budget_x[1] + 1e-6 and budget_y[0] - 1e-6 <= dy <= budget_y[1] + 1e-6:
+                out.append((dx, dy))
+    out.sort(key=lambda s: (abs(s[0]) + abs(s[1]), abs(s[1]), s))
+    return out
+
+
+def shift_job(plan: GridPlan, ik, start_joints, limits, shift_pose, candidates):
+    """Generator like reach_job: for each candidate shift checks the FRAMES only (not the
+    paths -- a quick first guess) and returns the first (dx, dy) where all frames are
+    clear of warnings, or None. shift_pose(pose, dx, dy) -> pose moved along the wall."""
+    pts = plan.waypoints()
+    total = len(candidates) * len(pts)
+    done = 0
+    for dx, dy in candidates:
+        seed, ok = list(start_joints), True
+        for p in pts:
+            sol = ik(shift_pose(p, dx, dy), seed)
+            done += 1
+            yield done, total
+            probe = ReachPoint(0, 0, 0)
+            if sol is None:
+                ok = False
+            else:
+                _judge(sol, limits, probe)
+                ok = probe.status == "ok"
+                seed = list(sol)
+            if not ok:
+                done += len(pts) - pts.index(p) - 1
+                break
+        if ok:
+            return dx, dy
+    return None
+
+
+def run_job(gen):
+    """Runs a reach_job / shift_job generator to the end and returns its result."""
+    while True:
+        try:
+            next(gen)
+        except StopIteration as stop:
+            return stop.value
