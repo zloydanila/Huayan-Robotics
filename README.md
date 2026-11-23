@@ -71,8 +71,10 @@ git lfs pull                                   # Open3D.dll хранится в 
 Дальше на странице: **Подключить → Автокалибровка → Угол 1 / Угол 2 → Сухой прогон → Скан**.
 
 > `.venv` лежит в репозитории сознательно: внутри пропатченные DLL Orbbec SDK для Ferret
-> (см. [CLAUDE.md](CLAUDE.md)). Если venv указывает не на тот Python — поправить `home` в `.venv\pyvenv.cfg`
-> (нужен Python 3.12).
+> (см. [CLAUDE.md](CLAUDE.md)). Нужен **Python 3.12 x64** (`python-3.12.10-amd64.exe` с python.org, не ARM64);
+> путь к нему `.venv` находит сам: `Rawshan.cmd` при первом запуске вызывает `setup_venv.ps1`.
+> Вручную: `powershell -ExecutionPolicy Bypass -File setup_venv.ps1` (или `-PythonHome <папка>`).
+> `.venv\pyvenv.cfg` у каждого компьютера свой и в git не хранится.
 > Без робота: `server.py --no-robot` — только пульт через `/ui`.
 
 ## Как это устроено

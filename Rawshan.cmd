@@ -18,6 +18,17 @@ if not exist ".venv\Scripts\python.exe" (
     exit /b 1
 )
 
+rem pyvenv.cfg is per computer (not in git): write it if .venv can't start here.
+".venv\Scripts\python.exe" -c "import sys" >nul 2>&1
+if errorlevel 1 (
+    echo Setting up .venv for this computer...
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup_venv.ps1"
+    if errorlevel 1 (
+        pause
+        exit /b 1
+    )
+)
+
 echo Starting Rawshan... the browser opens in a few seconds.
 echo Keep this window open while working. To stop the server: close it or press Ctrl+C.
 echo.

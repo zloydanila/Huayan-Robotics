@@ -5,6 +5,9 @@ __pycache__/
 # NOTE: .venv/ is intentionally NOT ignored -- it's the single shared
 # environment for the whole repo and is checked into git on purpose
 # (patched pyorbbecsdk2 DLLs live inside it; see CLAUDE.md).
+# Except pyvenv.cfg: it holds this computer's absolute Python path and is
+# written per machine by setup_venv.ps1 (Rawshan.cmd runs it automatically).
+.venv/pyvenv.cfg
 
 # Captured data / scan outputs (large, regenerable, not source)
 scans/
