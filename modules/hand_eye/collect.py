@@ -40,6 +40,9 @@ RESULT_FILE = os.path.join(HERE, "hand_eye.json")
 MIN_CORNERS = 40
 MAX_ERR_PX = 0.6
 STILL_MM, STILL_DEG = 0.05, 0.02     # two flange readings 0.3 s apart must agree this well
+RPY_TOL_DEG = 0.5    # our RX/RY/RZ -> R vs the controller's quaternion. The controller rounds the quaternion
+                     # to 3 decimals = up to ~0.06 deg (measured 0.0647 on 2026-11-26); a WRONG angle order
+                     # is off by tens of degrees -- 0.5 deg separates the two with room to spare
 ZERO6 = [0.0] * 6
 
 
@@ -192,7 +195,7 @@ def collect():
     try:
         worst = check_rpy_convention(cps)
         print(f"Проверка углов Эйлера против контроллера: расхождение {worst:.4f}°")
-        if worst > 0.01:
+        if worst > RPY_TOL_DEG:
             sys.exit("Порядок углов RX/RY/RZ не совпал с контроллером -- калибровка была бы неверной. Стоп.")
         tcp = _call(cps, "HRIF_ReadCurTCP", BOX, RBT)[:6]
         joints = _call(cps, "HRIF_ReadActJointPos", BOX, RBT)[:6]
