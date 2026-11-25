@@ -301,7 +301,30 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
             return JSONResponse({"error": str(e)}, status_code=500)
         return JSONResponse(dict(out, png_url=base + out["png"], json_url=base + out["json"]),
                             headers={"Cache-Control": "no-store"})
-
+    @app.get("/rawshan/api/surface")
+    async def api_surface(run: str = "", wall: str = "", layer: float = 5.0):
+        """Thinned heightmap + fill plan + small-detail map of a scan or a wall for the 3D view."""
+        from surface3d import surface_for_folder
+        if layer not in FILL_LAYERS_MM:
+            return JSONResponse({"error": "толщина слоя: 2, 5 или 10 мм"}, status_code=400)
+        if run:
+            if not RUN_NAME_RE.match(run) or not os.path.isdir(os.path.join(RUNS_DIR, run)):
+                return JSONResponse({"error": "нет такого скана"}, status_code=404)
+            folder = os.path.join(RUNS_DIR, run)
+        elif wall:
+            import wall_project as WP
+            try:
+                folder = WP._wall_dir(wall)
+            except ValueError as e:
+                return JSONResponse({"error": str(e)}, status_code=400)
+        else:
+            return JSONResponse({"error": "укажите run или wall"}, status_code=400)
+        try:
+            out = await asyncio.to_thread(surface_for_folder, folder, layer)
+        except Exception as e:
+            log.exception("surface failed")
+            return JSONResponse({"error": str(e)}, status_code=400)
+        return JSONResponse(out, headers={"Cache-Control": "no-store"})
     @app.get("/rawshan/api/relief")
     async def api_relief(run: str = "", wall: str = ""):
         """Small-detail map (big shape removed) of a scan or a wall; cached as relief.png."""
