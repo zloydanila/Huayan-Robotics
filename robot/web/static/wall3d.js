@@ -44,7 +44,7 @@
     return { lo: -m, hi: m };
   }
 
-  function fmt(x) { return (x > 0 ? "+" : "") + x.toFixed(1) + " мм"; }
+  function fmt(x, signed) { return (signed && x > 0 ? "+" : "") + x.toFixed(1) + " мм"; }
 
   function mount(container, data, opts) {
     opts = opts || {};
@@ -130,10 +130,11 @@
       geo.attributes.color.needsUpdate = true;
       var bar = L.stops.map(function (s) { return "rgb(" + s.join(",") + ")"; }).join(",");
       legend.innerHTML = "<b>" + L.title + "</b> — " + L.note +
-        '<div style="display:flex;align-items:center;gap:6px;margin-top:4px"><span>' + fmt(rg.lo) + "</span>" +
+        '<div style="display:flex;align-items:center;gap:6px;margin-top:4px"><span>' + fmt(rg.lo, layer !== "thickness") + "</span>" +
         '<span style="flex:1;height:8px;border-radius:3px;background:linear-gradient(90deg,' + bar + ')"></span>' +
-        "<span>" + fmt(rg.hi) + "</span></div>" +
-        '<div style="opacity:.7;margin-top:2px">рельеф усилен ×' + exag + "</div>";
+        "<span>" + fmt(rg.hi, layer !== "thickness") + "</span></div>" +
+        '<div style="opacity:.7;margin-top:2px">' + (layer === "thickness" && data.layer_mm ? "мин. слой " + data.layer_mm + " мм · " : "") +
+        "рельеф усилен ×" + exag + "</div>";
     }
 
     applyHeights();

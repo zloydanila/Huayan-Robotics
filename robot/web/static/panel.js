@@ -597,7 +597,7 @@
     var wd = e.target.closest("[data-wdir]");
     if (wd) { wallDir = wd.getAttribute("data-wdir"); page.querySelectorAll("[data-wdir]").forEach(function (b) { b.classList.toggle("on", b === wd); }); }
     var wl = e.target.closest("[data-wlayer]");
-    if (wl) { fillLayer = +wl.getAttribute("data-wlayer"); try { localStorage.setItem("rawshan.fill.layer", fillLayer); } catch (x) {} loadWallFill(); loadTraj("rs-wtraj"); }
+    if (wl) { fillLayer = +wl.getAttribute("data-wlayer"); try { localStorage.setItem("rawshan.fill.layer", fillLayer); } catch (x) {} loadWallFill(); loadTraj("rs-wtraj"); if (mapMode === "3d") showMap("rs-wmap"); }
     if (e.target.closest("#rs-wcreate")) {
       api("POST", "/walls", { name: $("rs-wname").value }).then(function (w) { curWall = w.id; $("rs-wname").value = ""; loadWalls(); });
     }
@@ -634,7 +634,7 @@
     var sp = e.target.closest("[data-speed]");
     if (sp) { jogSpeed = +sp.getAttribute("data-speed"); try { localStorage.setItem("rawshan.jog.speed", jogSpeed); } catch (x) {} render(); }
     var fl = e.target.closest("[data-layer]");
-    if (fl) { fillLayer = +fl.getAttribute("data-layer"); try { localStorage.setItem("rawshan.fill.layer", fillLayer); } catch (x) {} loadFill(); loadTraj("rs-traj"); }
+    if (fl) { fillLayer = +fl.getAttribute("data-layer"); try { localStorage.setItem("rawshan.fill.layer", fillLayer); } catch (x) {} loadFill(); loadTraj("rs-traj"); if (mapMode === "3d") showMap("rs-map"); }
     var tw = e.target.closest("[data-tw]"), tp = e.target.closest("[data-tp]");
     if (tw || tp) {
       if (tw) trajWidth = +tw.getAttribute("data-tw");
