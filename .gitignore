@@ -43,3 +43,4 @@ modules/hand_eye/color_intrinsics.json
 # hand-eye: robot runs and the result (calibration of this camera / mount)
 modules/hand_eye/runs/
 modules/hand_eye/hand_eye.json
+modules/hand_eye/color_depth.json

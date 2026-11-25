@@ -22,6 +22,7 @@ Flow rate = thickness x width x speed: that's what the pump has to deliver.
 import json
 import math
 import os
+import sys
 
 import numpy as np
 
@@ -36,7 +37,7 @@ BRIDGE_MM = 30.0                # a hole in the data this short inside a strip i
                                 # (interpolated thickness) instead of breaking the stroke
 WIDTHS_MM = (40.0, 60.0, 100.0)
 PASSES_MM = (5.0, 10.0, 20.0)
-TRAJ_VERSION = 2
+TRAJ_VERSION = 3
 
 
 def _block_means(t: np.ndarray, extent, cell_mm: float, v_lo: float, v_hi: float, u_edges: np.ndarray):
@@ -250,6 +251,35 @@ def _fmt_time(s: float) -> str:
     return f"{s // 60} мин {s % 60:02d} с" if s >= 60 else f"{s} с"
 
 
+def _add_base_coordinates(tr: dict, run_dir: str):
+    """With the camera calibrated on the arm (modules/hand_eye: hand_eye.json + color_depth.json),
+    every stroke gets its points in the ROBOT BASE (mm): on the finished surface of its level
+    (u, v, surface_mm), plus the wall normal in the base -- the nozzle stands against it.
+    Without calibration the path stays in map coordinates (tr["in_base"] says why)."""
+    try:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hand_eye"))
+        import to_base as TB
+        T = TB.base_from_cloud(run_dir)
+        frame = TB.map_frame(os.path.join(run_dir, "heightmap.npz")) if os.path.isfile(
+            os.path.join(run_dir, "heightmap.npz")) else None
+    except Exception as e:      # a broken calibration file must not break the plan
+        tr["in_base"] = f"нет: {e}"
+        return
+    if T is None:
+        tr["in_base"] = "нет: камера не откалибрована на руке (hand_eye.json + color_depth.json)"
+        return
+    if frame is None:
+        tr["in_base"] = "нет: карта посчитана до 2026-11-26 -- пересчитайте (rebuild_heightmaps.py)"
+        return
+    for p in tr["passes"]:
+        for st in p["strokes"]:
+            u = np.array([q[0] for q in st["pts"]])
+            h = np.full(len(u), float(st.get("surface_mm") or 0.0))
+            st["base_mm"] = np.round(TB.map_to_base(T, frame, u, np.full(len(u), st["v"]), h), 2).tolist()
+    tr["normal_base"] = np.round(TB.normal_in_base(T, frame), 5).tolist()
+    tr["in_base"] = True
+
+
 def trajectory_for_run(run_dir: str, min_layer_mm: float, width_mm: float = DEFAULT_WIDTH_MM,
                        pass_mm: float = DEFAULT_PASS_MM, speed_mm_s: float = DEFAULT_SPEED_MM_S) -> dict:
     """Computes (cached) trajectory_<...>.json (full path, for the executor) + .png next to the
@@ -271,6 +301,7 @@ def trajectory_for_run(run_dir: str, min_layer_mm: float, width_mm: float = DEFA
                          level_map=plan.get("level_map"),
                          level_surface_mm={L["n"]: L["target_offset_mm"] for L in plan.get("levels") or []})
     tr["levels"] = plan.get("levels") or []
+    _add_base_coordinates(tr, run_dir)
     tr.update(v=TRAJ_VERSION, min_layer_mm=float(min_layer_mm), extent_mm=[round(float(x), 1) for x in extent])
     save_trajectory_png(tr, plan["thickness_mm"], extent, os.path.join(run_dir, name + ".png"))
     with open(js, "w", encoding="utf-8") as f:

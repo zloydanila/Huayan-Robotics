@@ -10,8 +10,9 @@ Window: color image with the found corners. Put the arm in a pose, wait until it
 still, press SPACE -> the board pose (camera) + flange pose (controller) are stored.
 15-20 poses: camera 25-35 cm from the board, tilted 15-30 deg in DIFFERENT directions
 (left/right/up/down, plus some roll), board well inside the picture. Q / Esc -> solve.
-Everything goes to modules/hand_eye/runs/<time>/ (poses.json + pictures); the result to
-modules/hand_eye/hand_eye.json.
+Everything goes to modules/hand_eye/runs/<time>/ (poses.json + pictures + the depth image of each
+pose, averaged); the results to modules/hand_eye/hand_eye.json (camera on the flange) and
+modules/hand_eye/color_depth.json (depth sensor vs color camera, from the same poses).
 
 Re-solve a saved run, optionally without bad poses (numbers as printed, from 1):
     .\.venv\Scripts\python.exe modules\hand_eye\collect.py --solve modules\hand_eye\runs\<time> --drop 3,7
@@ -123,6 +124,22 @@ def read_flange_still(cps):
     return f2, joints
 
 
+def average_depth(cam, first, n=10):
+    """Depth of a still arm averaged over n frames (zeros = no depth, ignored) -- for color_depth.py."""
+    acc = np.zeros(first.shape, np.float64)
+    cnt = np.zeros(first.shape, np.float64)
+    frames = [first]
+    while len(frames) < n:
+        f = cam.read(timeout_ms=500)
+        if f is not None:
+            frames.append(f.depth_mm)
+    for d in frames:
+        ok = d > 0
+        acc[ok] += d[ok]
+        cnt[ok] += 1
+    return np.where(cnt >= n // 2, acc / np.maximum(cnt, 1), 0).astype(np.float32)
+
+
 # --- solving a run ------------------------------------------------------------------
 
 def load_run(folder):
@@ -188,6 +205,8 @@ def collect():
 
         os.makedirs(folder, exist_ok=True)
         cam = FerretCamera()
+        ci = cam.intrinsics
+        run["depth_intrinsics"] = dict(fx=ci.fx, fy=ci.fy, cx=ci.cx, cy=ci.cy, width=ci.width, height=ci.height)
         win = "hand-eye: SPACE = keep pose, Q = finish"
         msg, msg_t = "", 0.0
         while True:
@@ -228,6 +247,7 @@ def collect():
             flange, joints = still
             n = len(run["poses"]) + 1
             cv2.imwrite(os.path.join(folder, f"pose_{n:02d}.png"), f2.color_bgr)
+            np.save(os.path.join(folder, f"pose_{n:02d}_depth.npy"), average_depth(cam, f2.depth_mm))
             run["poses"].append(dict(flange=flange, joints=joints, T_cam_board=r2[0].tolist(),
                                      corners=r2[1], err_px=r2[2]))
             with open(os.path.join(folder, "poses.json"), "w", encoding="utf-8") as fp:
@@ -254,6 +274,18 @@ def solve_and_save(folder, drop=()):
     report(X, res, numbers)
     S.save(RESULT_FILE, X, res, len(numbers))
     print(f"\nСохранено: {RESULT_FILE}  (позы {numbers})")
+    import color_depth as CD
+    try:
+        T, r = CD.solve_run(folder)
+    except (ValueError, FileNotFoundError) as e:
+        print(f"\nЦвет <-> глубина не посчитано: {e}")
+        return
+    t = T[:3, 3]
+    print(f"\nДатчик глубины относительно цветной камеры: сдвиг X={t[0]:.1f} Y={t[1]:.1f} Z={t[2]:.1f} мм, "
+          f"поворот {S.angle_deg(T[:3, :3], np.eye(3)):.2f}°; по {r['n_used']} позам плоскость доски сходится "
+          f"в среднем до {r['mean_mm']:.2f} мм / {r['mean_deg']:.2f}° (худшая {r['max_mm']:.2f} мм / {r['max_deg']:.2f}°)")
+    CD.save(T, r)
+    print(f"Сохранено: {CD.RESULT_FILE}")
 
 
 def main():

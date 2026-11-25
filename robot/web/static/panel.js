@@ -895,6 +895,8 @@
         tag(t.n_passes + " " + (t.n_passes === 1 ? "проход" : t.n_passes < 5 ? "прохода" : "проходов") + " · " + t.n_strokes + " мазков") +
         tag(t.lay_m + " м нанесения + " + t.travel_m + " м переездов") + tag("≈ " + fmtTime(t.time_s) + " при " + t.speed_mm_s + " мм/с") +
         tag(t.litres + " л") + tag("подача насоса до " + t.max_flow_l_min + " л/мин") +
+        (t.in_base === true ? '<span class="rs-tag ok">в координатах робота</span>' :
+          '<span class="rs-tag info" title="' + esc(t.in_base || "") + '">только по карте (нет калибровки камеры на руке)</span>') +
         '<span style="flex:1"></span><a class="rs-b small" href="' + t.json_url + '" download>Путь (JSON)</a></div>' +
         '<a href="' + t.png_url + '" target="_blank" rel="noopener"><img src="' + t.png_url + "?v=" + encodeURIComponent(key) + '" alt="Траектория"></a>' +
         '<div class="rs-muted" style="margin-top:4px">Полосы снизу вверх змейкой, зелёная точка — старт прохода, пунктир — переезд без материала. ' +

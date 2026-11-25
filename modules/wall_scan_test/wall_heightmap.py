@@ -218,7 +218,13 @@ def compute_wall_heightmap(pcd: o3d.geometry.PointCloud, cell_size_mm: float = C
         p05_mm=float(np.percentile(dist_mm, 5)), p95_mm=float(np.percentile(dist_mm, 95)),
     )
 
-    return dict(heightmap_mm=heightmap_mm, extent_mm=extent_mm, plane_model=plane_model, stats=stats)
+    # the map's own frame in the cloud frame: cell (u, v) at height h is origin + u*U + v*V + h*N
+    # (metres; u, v, h in mm / 1000) -- what hand_eye/to_base.py needs to put the map on the robot
+    nn = normal / np.linalg.norm(normal)
+    centroid = points.mean(axis=0)
+    origin = centroid - (centroid @ nn + d / np.linalg.norm(normal)) * nn
+    frame = dict(origin_m=origin, u=u, v=v, n=nn)
+    return dict(heightmap_mm=heightmap_mm, extent_mm=extent_mm, plane_model=plane_model, stats=stats, frame=frame)
 
 
 def show_heightmap(result: dict, title: str = "Wall heightmap (deviation from fitted plane)"):

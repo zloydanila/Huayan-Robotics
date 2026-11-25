@@ -294,8 +294,13 @@ def load_heightmap(run_dir: str):
 
 
 def save_heightmap_npz(hm: dict, path: str, cell_mm: float):
+    extra = {}
+    fr = hm.get("frame")
+    if fr is not None:      # the map's frame in the cloud frame (to_base.py): origin (m), u, v, n
+        extra = dict(frame_origin_m=np.asarray(fr["origin_m"], np.float64), frame_u=np.asarray(fr["u"], np.float64),
+                     frame_v=np.asarray(fr["v"], np.float64), frame_n=np.asarray(fr["n"], np.float64))
     np.savez_compressed(path, heightmap_mm=hm["heightmap_mm"].astype(np.float32),
-                        extent_mm=np.asarray(hm["extent_mm"], dtype=np.float64), cell_mm=np.float64(cell_mm))
+                        extent_mm=np.asarray(hm["extent_mm"], dtype=np.float64), cell_mm=np.float64(cell_mm), **extra)
 
 
 def fill_plan_for_run(run_dir: str, min_layer_mm: float = DEFAULT_MIN_LAYER_MM) -> dict:
