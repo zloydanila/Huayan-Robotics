@@ -54,10 +54,12 @@ def _clip_segment(a, b, lo, hi):
 
 
 def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = STANDOFF_MM,
-                 lift_mm: float = LIFT_MM, passes=(1,), clip_box=None, stats=None):
+                 lift_mm: float = LIFT_MM, passes=(1,), clip_box=None, stats=None, stroke_filter=None):
     """Flange waypoints [(pose6, speed, label)] that put the camera's optical axis through every
     stroke's start and end, standoff_mm away, flange orientation of flange_pose0 (rx, ry, rz kept).
-    clip_box = (lo xyz, hi xyz) of flange positions: strokes are cut to it (stats gets the counts)."""
+    clip_box = (lo xyz, hi xyz) of flange positions: strokes are cut to it (stats gets the counts).
+    stroke_filter(pose_a, pose_b) -> (t0, t1) or None: the usable part of a stroke (e.g. by the
+    controller's IK, see ik_stroke_filter), applied after the box."""
     from collect import pose_to_T
     if traj.get("in_base") is not True:
         raise ValueError("траектория не в координатах робота: " + str(traj.get("in_base")))
@@ -100,6 +102,16 @@ def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = ST
                     stats["cut"] = stats.get("cut", 0) + 1
                 A, B = np.asarray(a, float), np.asarray(b, float)
                 a, b = (A + (B - A) * seg[0]).tolist(), (A + (B - A) * seg[1]).tolist()
+            if stroke_filter is not None:
+                seg = stroke_filter(flange_for(a), flange_for(b))
+                A, B = np.asarray(a, float), np.asarray(b, float)
+                if seg is None or (seg[1] - seg[0]) * np.linalg.norm(B - A) < 10.0:
+                    if stats is not None:
+                        stats["dropped"] = stats.get("dropped", 0) + 1
+                    continue
+                if seg != (0.0, 1.0) and stats is not None:
+                    stats["cut"] = stats.get("cut", 0) + 1
+                a, b = (A + (B - A) * seg[0]).tolist(), (A + (B - A) * seg[1]).tolist()
             route.append((flange_for(a, lift_mm), TRAVEL_SPEED_MM_S, f"проход {p['pass']}: к мазку на высоте {st['v']:.0f}"))
             route.append((flange_for(a), TRAVEL_SPEED_MM_S, "подход"))
             route.append((flange_for(b), STROKE_SPEED_MM_S, "мазок"))
@@ -107,6 +119,44 @@ def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = ST
     if not route:
         raise ValueError("в траектории нет мазков")
     return route
+
+
+def ik_stroke_filter(ik, start_joints, limits=None, step_mm: float = 10.0):
+    """A stroke_filter for camera_route: samples the stroke every step_mm through the controller's IK
+    (chained from the previous stroke's joints, the way the arm will drive) and keeps the LONGEST run
+    of samples that are clear of red (no solution, |J5| < scan_region.J5_BAD_DEG, a joint near its limit).
+    2026-11-26, scan 4x5: the map's corners took J5 down to 6-10 deg; the scan itself never went below 12.8."""
+    import scan_region as SR
+    state = {"seed": list(start_joints)}
+
+    def f(pa, pb):
+        n = max(1, int(math.ceil(math.dist(pa[:3], pb[:3]) / step_mm)))
+        good = []
+        seed = state["seed"]
+        for k in range(n + 1):
+            sol = ik(SR._lerp_pose(pa, pb, k / n), seed)
+            pt = SR.ReachPoint(0, 0, 0)
+            if sol is None:
+                good.append(False)
+                continue
+            SR._judge(sol, limits, pt)
+            good.append(pt.status != "bad")
+            seed = list(sol)
+        state["seed"] = seed
+        best, cur, start = (0, -1), 0, 0
+        for k, g in enumerate(good):
+            if g:
+                if cur == 0:
+                    start = k
+                cur += 1
+                if cur > best[1] - best[0] + 1:
+                    best = (start, k)
+            else:
+                cur = 0
+        if best[1] < 0:
+            return None
+        return best[0] / n, best[1] / n
+    return f
 
 
 def route_check(route, ik, start_pose, start_joints, limits=None, joint_vmax=None, space=None,

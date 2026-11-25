@@ -62,6 +62,16 @@ class Clip(unittest.TestCase):
         self.assertGreaterEqual(st.get("cut", 0) + st.get("dropped", 0), 1)
 
 
+class IkTrim(unittest.TestCase):
+    def test_a_stroke_is_trimmed_to_its_part_away_from_the_singularity(self):
+        # J5 falls with X: below 10 deg (red) where the flange X < -250
+        ik = lambda p, seed: (0.0, 0.0, 0.0, 0.0, 10.0 + (p[0] + 250.0) * 0.2, 0.0)
+        st = {}
+        route = PF.camera_route(traj(), FLANGE0, T_FC, stats=st, stroke_filter=PF.ik_stroke_filter(ik, [0.0] * 6))
+        self.assertTrue(all(p[0][0] >= -251.0 for p in route), [round(p[0][0]) for p in route])
+        self.assertGreaterEqual(st.get("cut", 0), 1)
+
+
 class RouteCheck(unittest.TestCase):
     def run_check(self, ik):
         route = PF.camera_route(traj(), FLANGE0, T_FC)

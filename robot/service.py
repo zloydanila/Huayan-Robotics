@@ -723,13 +723,18 @@ class RawshanService:
         d = os.path.join(RUNS_DIR, run)
         try:
             traj = PF.load_traj(d, float(layer), float(width), float(pass_mm))
-            st = {}
+            clip = {}
             lo, hi = PF.scan_flange_box(d)
             da = self.controller.calibration.axis if self.controller.calibration is not None else 1
             lo[da], hi[da] = lo[da] - 80.0, hi[da] + 80.0  # distance axis: the hold + a pilaster level -- no limit
-            route = PF.camera_route(traj, PF.first_shot_pose(d), HE.load(he), clip_box=(lo, hi), stats=st)
+            flt = (PF.ik_stroke_filter(self._ik(), self.arm.read_joint_pose(), self._joint_limits)
+                   if hasattr(self.arm, "inverse_kin") else None)
+            route = PF.camera_route(traj, PF.first_shot_pose(d), HE.load(he), clip_box=(lo, hi), stats=clip,
+                                    stroke_filter=flt)
         except ValueError as e:
             raise RuntimeError(str(e))
+        except ElfinError as e:     # a failed IK calculation is not a robot fault: the arm stands still
+            raise RuntimeError(f"проверка маршрута не удалась: {e}")
         cur = self.arm.read_tcp_pose().as_tuple()
         risk = None
         if hasattr(self.arm, "inverse_kin"):
@@ -749,9 +754,9 @@ class RawshanService:
                 risk = "; ".join(t for st, t in rep["issues"] if st == "bad")[:300]
             elif rep["worst"] == "ok":
                 self._msg(f"Маршрут прогона проверен: {len(route)} точек, рука дотянется")
-        if st.get("cut") or st.get("dropped"):
-            self._msg(f"Мазки обрезаны до зоны, где рука была при скане: обрезано {st.get('cut', 0)}, "
-                      f"пропущено {st.get('dropped', 0)} из {st.get('strokes', 0)} (края карты -- за кадрами скана)")
+        if clip.get("cut") or clip.get("dropped"):
+            self._msg(f"Мазки обрезаны до зоны, куда рука дотянется без сингулярности: обрезано {clip.get('cut', 0)}, "
+                      f"пропущено {clip.get('dropped', 0)} из {clip.get('strokes', 0)} (края карты)")
         if not self._long_move_ok("trajdry", route[0][0], "к первому мазку", reach_red=bool(risk)):
             return
         self.heartbeat()
