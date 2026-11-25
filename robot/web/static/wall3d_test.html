@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8"><title>Rawshan 3D test</title></head>
+<body style="font:14px sans-serif;margin:16px">
+<!-- Standalone check of wall3d.js without the pendant: /rawshan/static/wall3d_test.html?run=<scan> or ?wall=<id> -->
+<div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+  <button data-l="height">Карта высот</button>
+  <button data-l="thickness">План штукатурки</button>
+  <button data-l="relief">Мелкие неровности</button>
+  <span style="margin-left:16px">Рельеф ×</span>
+  <input id="ex" type="range" min="1" max="50" value="10"><span id="exv">10</span>
+</div>
+<div id="view" style="max-width:1000px"></div>
+<div id="msg"></div>
+<script src="/rawshan/static/vendor/three/three.min.js"></script>
+<script src="/rawshan/static/vendor/three/OrbitControls.js"></script>
+<script src="/rawshan/static/wall3d.js"></script>
+<script>
+  var q = location.search.slice(1) || "run=20261123_133917", v = null;
+  document.getElementById("msg").textContent = "Загружаю " + q + "…";
+  fetch("/rawshan/api/surface?" + q).then(function (r) { return r.json(); }).then(function (d) {
+    if (d.error) { document.getElementById("msg").textContent = d.error; return; }
+    document.getElementById("msg").textContent = d.nx + "×" + d.ny + " точек, клетка " + d.cell_mm + " мм";
+    v = RawshanWall3D.mount(document.getElementById("view"), d, { layer: "height", exaggeration: 10 });
+  });
+  document.querySelectorAll("[data-l]").forEach(function (b) {
+    b.onclick = function () { if (v) v.setLayer(b.getAttribute("data-l")); };
+  });
+  document.getElementById("ex").oninput = function () {
+    document.getElementById("exv").textContent = this.value;
+    if (v) v.setExaggeration(this.value);
+  };
+</script>
+</body></html>

@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.join(REPO, "modules", "ferret", "tests", "single_shot
 import fill_plan as FP  # noqa: E402
 import camera_axes as CA  # noqa: E402
 import scan_region as SR  # noqa: E402
+import surface3d as S3  # noqa: E402
 
 
 class FillPlan(unittest.TestCase):
@@ -288,6 +289,42 @@ class LiveProbe(unittest.TestCase):
             return (0.0, 0.0, 0.0, 0.0, 60.0, 0.0)
         SR.run_job(SR.live_probe_job(ik, (0, 0, 0, 180, 0, 90), [0] * 6, None, (0, -1), (2, 1)))
         self.assertEqual(len(calls), 1 + 4 * SR.LIVE_PROBE_STEPS)
+
+
+class Surface3D(unittest.TestCase):
+    def test_thin_step_keeps_the_longer_side_under_the_limit(self):
+        self.assertEqual(S3.thin_step((200, 400)), 2)
+        self.assertEqual(S3.thin_step((400, 200)), 2)
+        self.assertEqual(S3.thin_step((100, 50)), 1)
+        self.assertEqual(S3.thin_step((10, 1000)), 4)
+
+    def test_payload_is_thinned_and_json_ready(self):
+        import json
+        h = np.zeros((400, 800), dtype=np.float32)
+        h[0, 0] = np.nan
+        h[200, 400] = 6.0
+        p = S3.surface_payload(h, (0, 1600, 0, 800), 2.0, thickness=h + 5.0)
+        self.assertLessEqual(max(p["nx"], p["ny"]), S3.MAX_CELLS)
+        self.assertEqual((p["ny"], p["nx"]), (100, 200))          # step 4
+        self.assertEqual(p["cell_mm"], 8.0)
+        self.assertIsNone(p["height"][0][0])                      # NaN -> None
+        self.assertIsNone(p["relief"])                            # not given
+        self.assertEqual(len(p["thickness"]), p["ny"])
+        self.assertEqual((p["h_min"], p["h_max"]), (0.0, 6.0))
+        json.dumps(p)                                             # must not raise
+
+    def test_erode_drops_a_rim_around_holes_and_borders(self):
+        m = np.ones((7, 9), dtype=bool)
+        m[3, 4] = False
+        e = S3.erode(m, 1)
+        self.assertFalse(e[0].any() or e[:, 0].any())              # image border
+        self.assertFalse(e[2, 4] or e[3, 3] or e[3, 5] or e[4, 4])  # around the hole
+        self.assertTrue(e[1, 1] and e[5, 7])
+
+    def test_empty_scan_has_no_min_max(self):
+        p = S3.surface_payload(np.full((10, 10), np.nan), (0, 20, 0, 20), 2.0)
+        self.assertIsNone(p["h_min"])
+        self.assertIsNone(p["h_max"])
 
 
 if __name__ == "__main__":
