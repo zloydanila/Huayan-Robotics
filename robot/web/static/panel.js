@@ -1007,6 +1007,9 @@
           " мм на ≤ " + f.protrusion_max_mm + " мм — срезать или принять тоньше (розовым)</span>");
         if (f.thick_cm2 > 0) warn.push('<span class="rs-tag warn">Толще ' + f.max_layer_mm + " мм: " + f.thick_cm2 + " см² — в два слоя</span>");
         if (f.not_wall_cm2 > 0) warn.push('<span class="rs-tag info">Не стена (край, проём, предмет): ' + f.not_wall_cm2 + " см² — исключено из плана</span>");
+        if (f.levels && f.levels.length > 1) warn.push('<span class="rs-tag info">Уровни: ' + f.levels.map(function (L, i) {
+          return (i ? "выступ " + (L.offset_mm > 0 ? "+" : "") + L.offset_mm + " мм" : "стена") + " (слой ~" + L.t_mean_mm + " мм)";
+        }).join(", ") + " — каждый в свою плоскость; ребро " + Math.round(f.edge_cm2) + " см² — вручную</span>");
         if (f.h_p05_mm != null) setKpi("rs-k-relief", f.h_p05_mm + " … +" + f.h_p95_mm + " мм", "90% поверхности · std " + f.h_std_mm + " мм" +
           (f.not_wall_cm2 > 0 ? " · без краёв" : ""));
         $("rs-fill-warn").innerHTML = warn.length ? '<div class="rs-row" style="margin:0">' + warn.join("") + "</div>" : "";

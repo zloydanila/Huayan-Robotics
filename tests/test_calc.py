@@ -44,12 +44,14 @@ class FillPlan(unittest.TestCase):
 
 class RealBulgeStaysWall(unittest.TestCase):
     def test_a_45mm_step_is_plastered_not_cut_out(self):
-        # scan 2026-11-18 10:01: a bulge with a ~45 mm sharp edge must stay in the plan
+        # scan 2026-11-18 10:01: a ~45 mm feature with a sharp edge must stay in the plan (it turned out
+        # to be a pilaster: since 2026-11-26 it is plastered as its own level, or -- if it is the
+        # larger part -- the lower part is filled up to it)
         h = np.zeros((150, 200))
         h[:, 100:] = 45.0
         p = FP.compute_fill_plan(h, 2.0, min_layer_mm=5.0)
         self.assertEqual(p["not_wall_cm2"], 0.0)
-        self.assertGreater(p["t_max_mm"], 45.0)
+        self.assertTrue(len(p["levels"]) == 2 or p["t_max_mm"] > 45.0, p["levels"])
 
 
 class Trajectory(unittest.TestCase):
@@ -227,6 +229,35 @@ class ReferencePlane(unittest.TestCase):
         self.assertLess(np.degrees(np.arccos(min(1.0, n @ true))), 0.5)
 
 
+class Levels(unittest.TestCase):
+    """A pilaster in front of the wall: each level plastered to its own plane (2026-11-26)."""
+
+    def pilaster(self):
+        u = np.arange(300)[None, :] * np.ones((150, 1))
+        rng = np.random.default_rng(2)
+        return np.clip((u - 180) * 3.0, 0, 38) + rng.normal(0, 0.3, (150, 300))   # right 40%: +38 mm, steep edge
+
+    def test_each_level_gets_its_own_plane(self):
+        p = FP.compute_fill_plan(self.pilaster(), 2.0, 5.0)
+        self.assertEqual(len(p["levels"]), 2)
+        self.assertAlmostEqual(p["levels"][1]["offset_mm"], 38.0, delta=2.0)
+        self.assertLess(p["t_max_mm"], 15.0)                 # not 43 mm: the wall is not buried to the pilaster face
+        self.assertGreater(p["edge_cm2"], 0.0)
+
+    def test_strokes_do_not_cross_the_edge_and_carry_their_surface(self):
+        import trajectory as TR
+        p = FP.compute_fill_plan(self.pilaster(), 2.0, 5.0)
+        tr = TR.plan_trajectory(p["thickness_mm"], (0, 600, 0, 300), 2.0, 60.0, 10.0, level_map=p["level_map"],
+                                level_surface_mm={L["n"]: L["target_offset_mm"] for L in p["levels"]})
+        strokes = [st for ps in tr["passes"] for st in ps["strokes"]]
+        self.assertEqual({st["level"] for st in strokes}, {1, 2})
+        for st in strokes:
+            us = [q[0] for q in st["pts"]]
+            self.assertTrue(max(us) < 375 or min(us) > 355, "a stroke crosses the pilaster edge at u = 360..385 mm")
+        surf = {st["level"]: st["surface_mm"] for st in strokes}
+        self.assertAlmostEqual(surf[2] - surf[1], 38.0, delta=3.0)
+
+
 class OtherSurface(unittest.TestCase):
     def test_pilaster_behind_a_steep_edge_is_not_wall_but_a_gentle_bulge_is(self):
         u = np.arange(300)[None, :] * np.ones((150, 1))
@@ -245,7 +276,7 @@ class OtherSurface(unittest.TestCase):
         step = np.clip((u - 160) * 3.0, 0, 45)                  # right 45% of the map 45 mm out, steep edge
         p = FP.compute_fill_plan(step, 2.0, 5.0)
         self.assertEqual(p["not_wall_cm2"], 0.0)
-        self.assertGreater(p["t_max_mm"], 40)                   # the low part gets plastered up to the step
+        self.assertEqual(len(p["levels"]), 2)                  # kept, as its own level
 
 
 class ReachCheck(unittest.TestCase):

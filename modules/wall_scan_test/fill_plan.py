@@ -28,7 +28,7 @@ TOP_PERCENTILE = 99.5           # "highest bump" ignoring the noisiest 0.5% of c
 EDGE_TRIM_MM = 8.0              # frame-edge depth is the noisiest -- drop a thin border of the map
 MAX_LAYER_MM = 30.0             # thicker than this -> usually two passes (gypsum), reported separately
 KG_PER_LITRE = 0.85             # gypsum plaster consumption ~8.5 kg/m2 per 10 mm (Rotband-like)
-PLAN_VERSION = 5                # bump when the maths changes -> cached fill_*.json are recomputed
+PLAN_VERSION = 6                # bump when the maths changes -> cached fill_*.json are recomputed
 NOT_WALL_MM = 50.0              # farther than this from the plane = not the wall (opening, object) -> excluded.
                                 # 15 mm (first try) cut away a REAL 45 mm bulge (scan 2026-11-18 10:01): real walls
                                 # deviate by several cm, which is exactly what plaster is for
@@ -88,6 +88,64 @@ def _other_surfaces(h: np.ndarray, mask: np.ndarray, cell_mm: float) -> np.ndarr
     return out
 
 
+LEVEL_EDGE_SLOPE = 1.0          # levels: the map is cut along edges steeper than 45 deg ...
+LEVEL_STEP_MM = 15.0            # ... pieces whose heights differ by more than this are different levels
+LEVEL_MIN_CM2 = 50.0            # ... a level needs at least this much area (smaller pieces = relief of a level)
+LEVEL_REACH_MM = 40.0           # cells near a level's body join it if their height fits (the edge's foot / top)
+
+
+def _levels(h: np.ndarray, mask: np.ndarray, cell_mm: float):
+    """Flat levels of the wall separated by steep edges: the wall and a pilaster / a step
+    IN FRONT of it (only higher pieces become levels; a lower one is a hole to fill) (scans 2026-11-18 10:01..10:39, 2026-11-26 04:09..04:47: +36..+39 mm,
+    its face flat to ~1 mm). A plasterer levels each in its own plane -- one plane through
+    both buried the wall under 41 mm to the pilaster's face. Returns (labels, medians):
+    labels -1 outside mask, 0 = the edge between levels (not in the plan: by hand),
+    1..k = levels, largest first. A wall without such a step gives ONE level -> the plan
+    is exactly the single-plane one (all 21 saved scans without a step)."""
+    import cv2
+    lab = np.where(mask, 1, -1).astype(np.int32)
+    g = np.where(mask, h, np.nanmedian(h[mask])).astype(np.float32)
+    gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3) / (8 * cell_mm)
+    gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3) / (8 * cell_mm)
+    steep = cv2.dilate((mask & (np.hypot(gx, gy) > LEVEL_EDGE_SLOPE)).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    n, comp, st, _ = cv2.connectedComponentsWithStats((mask & ~steep).astype(np.uint8), 8)
+    pieces = sorted(((st[k, cv2.CC_STAT_AREA], k) for k in range(1, n)
+                     if st[k, cv2.CC_STAT_AREA] * cell_mm * cell_mm / 100.0 >= LEVEL_MIN_CM2), reverse=True)
+    levels = []                                  # dict(med, body); levels[0] = the largest = the wall
+    for _area, k in pieces:
+        body = comp == k
+        m = float(np.median(g[body]))
+        for L in levels:
+            if abs(L["med"] - m) < LEVEL_STEP_MM:
+                L["body"] |= body
+                break
+        else:
+            if levels and m < levels[0]["med"]:
+                levels[0]["body"] |= body       # LOWER than the wall = a hole (plaster fell off): filled, not a level
+            else:
+                levels.append(dict(med=m, body=body))
+    if len(levels) <= 1:
+        return lab, [float(np.median(g[mask]))], lab.copy()
+    lab = np.where(mask, 0, -1).astype(np.int32)
+    reach = max(1, int(round(LEVEL_REACH_MM / cell_mm)))
+    best = np.full(h.shape, np.inf)
+    for i, L in enumerate(levels, start=1):
+        lab[L["body"]] = i
+        near = cv2.dilate(L["body"].astype(np.uint8), np.ones((2 * reach + 1,) * 2, np.uint8)) > 0
+        d = np.abs(g - L["med"])
+        ok = mask & ~np.isin(lab, list(range(1, len(levels) + 1))) & near & (d < LEVEL_STEP_MM / 2) & (d < best)
+        best = np.where(ok, d, best)
+        lab = np.where(ok, -100 - i, lab)        # provisional: the closest level wins
+    lab = np.where(lab <= -100, -lab - 100, lab)
+    # what is left far from every level body (no edge nearby) is relief of the main level
+    edge_zone = cv2.dilate(steep.astype(np.uint8), np.ones((2 * reach + 1,) * 2, np.uint8)) > 0
+    lab = np.where((lab == 0) & ~edge_zone, 1, lab)
+    core = np.zeros_like(lab)
+    for i, L in enumerate(levels, start=1):
+        core[L["body"]] = i
+    return lab, [L["med"] for L in levels], core
+
+
 def compute_fill_plan(heightmap_mm: np.ndarray, cell_mm: float = 2.0, min_layer_mm: float = DEFAULT_MIN_LAYER_MM,
                       max_layer_mm: float = MAX_LAYER_MM, kg_per_litre: float = KG_PER_LITRE) -> dict:
     """Returns dict(thickness_mm=2D array (NaN = no data), plus summary numbers)."""
@@ -111,11 +169,35 @@ def compute_fill_plan(heightmap_mm: np.ndarray, cell_mm: float = 2.0, min_layer_
     n = int(mask.sum())
     if n < 100:
         raise ValueError("слишком мало данных на карте для расчёта")
-    vals = h[mask]
+    lab, meds, core = _levels(h, mask, cell_mm)
+    t = np.full(h.shape, np.nan)
+    levels = []
+    rel = []                                        # heights relative to their own level (relief numbers)
+    for i, m in enumerate(meds, start=1):
+        cells = lab == i
+        if not cells.any():
+            continue
+        body = core == i
+        # the level's top from its flat BODY: the foot / top of the edge next to it must not raise the whole plane
+        lt = float(np.percentile(h[body if body.any() else cells], TOP_PERCENTILE)) + min_layer_mm
+        t[cells] = lt - h[cells]
+        rel.append(h[cells] - float(np.median(h[cells])))
+        levels.append(dict(n=i, offset_mm=round(m - meds[0], 1), area_m2=round(cells.sum() * cell_mm * cell_mm / 1e6, 3),
+                           t_mean_mm=round(float(t[cells].mean()), 1),
+                           litres=round(float(t[cells].clip(min=0).sum() * cell_mm * cell_mm / 1e6), 2),
+                           target_offset_mm=round(lt, 2)))
+    edge = lab == 0
+    edge_cm2 = round(float(edge.sum()) * cell_mm * cell_mm / 100.0, 1)
+    main = lab == 1
+    vals = h[main]
+    if len(meds) > 1:
+        vals = h[core == 1]
     top = float(np.percentile(vals, TOP_PERCENTILE))
     target = top + min_layer_mm
-    t = target - h                                  # NaN outside mask
-    tv = t[mask]
+    plastered = np.isfinite(t)
+    tv = t[plastered]
+    n = int(plastered.sum())
+    rv = np.concatenate(rel)
     cell_area_mm2 = cell_mm * cell_mm
     area_m2 = n * cell_area_mm2 / 1e6
     litres = float(tv.clip(min=0).sum() * cell_area_mm2 / 1e6)  # mm^3 -> L
@@ -124,8 +206,10 @@ def compute_fill_plan(heightmap_mm: np.ndarray, cell_mm: float = 2.0, min_layer_
     return dict(
         thickness_mm=t,
         not_wall_mask=far,                          # cells excluded as not the wall (opening, object, another surface)
+        level_map=lab,                              # -1 no wall, 0 edge between levels (by hand), 1.. levels
+        levels=levels, edge_cm2=edge_cm2,
         min_layer_mm=float(min_layer_mm),
-        target_offset_mm=round(target, 2),          # finished surface, mm in front of the best-fit plane
+        target_offset_mm=round(target, 2),          # finished surface of the MAIN level, mm in front of the reference plane
         top_mm=round(top, 2), low_mm=round(float(vals.min()), 2),
         t_min_mm=round(float(tv.min()), 1), t_mean_mm=round(float(tv.mean()), 1),
         t_p95_mm=round(float(np.percentile(tv, 95)), 1), t_max_mm=round(float(tv.max()), 1),
@@ -138,15 +222,16 @@ def compute_fill_plan(heightmap_mm: np.ndarray, cell_mm: float = 2.0, min_layer_
         thick_cm2=round(float(thick.sum()) * cell_area_mm2 / 100.0, 1),
         not_wall_cm2=round(not_wall_cm2, 1),
         # wall relief WITHOUT the excluded parts (the scan's own stats include them)
-        h_p05_mm=round(float(np.percentile(vals, 5)) - med, 2), h_p95_mm=round(float(np.percentile(vals, 95)) - med, 2),
-        h_std_mm=round(float(vals.std()), 2),
+        # relief of each level about its own level (a pilaster's +39 mm is a level, not unevenness)
+        h_p05_mm=round(float(np.percentile(rv, 5)), 2), h_p95_mm=round(float(np.percentile(rv, 95)), 2),
+        h_std_mm=round(float(rv.std()), 2),
         max_layer_mm=float(max_layer_mm),
     )
 
 
 def plan_summary(plan: dict) -> dict:
     """The JSON-safe part (no arrays)."""
-    return {k: v for k, v in plan.items() if k not in ("thickness_mm", "not_wall_mask")}
+    return {k: v for k, v in plan.items() if k not in ("thickness_mm", "not_wall_mask", "level_map")}
 
 
 def save_fill_png(plan: dict, extent_mm, path: str):
@@ -163,8 +248,22 @@ def save_fill_png(plan: dict, extent_mm, path: str):
     cmap.set_under("#d61f69")       # protrusions: less than the minimum layer
     im = ax.imshow(t, extent=extent_mm, origin="lower", cmap=cmap, vmin=plan["min_layer_mm"] - 1e-6, vmax=hi,
                    interpolation="nearest")
-    ax.set_title(f"слой {plan['t_min_mm']:.1f}…{plan['t_max_mm']:.1f} мм (в среднем {plan['t_mean_mm']:.1f})   "
-                 f"{plan['litres']:.2f} л ≈ {plan['kg']:.1f} кг на {plan['area_m2']:.2f} м²")
+    lab = plan.get("level_map")
+    title = (f"слой {plan['t_min_mm']:.1f}…{plan['t_max_mm']:.1f} мм (в среднем {plan['t_mean_mm']:.1f})   "
+             f"{plan['litres']:.2f} л ≈ {plan['kg']:.1f} кг на {plan['area_m2']:.2f} м²")
+    if lab is not None and len(plan.get("levels") or []) > 1:
+        ax.imshow(np.where(lab == 0, 1.0, np.nan), extent=extent_mm, origin="lower", cmap="Greys", vmin=0, vmax=2.5,
+                  interpolation="nearest")
+        for L in plan["levels"][1:]:
+            cells = (lab == L["n"]).astype(float)
+            ys, xs = np.nonzero(cells)
+            if xs.size:
+                ny, nx = lab.shape
+                ax.text(u0 + (xs.mean() + 0.5) / nx * (u1 - u0), v0 + (ys.mean() + 0.5) / ny * (v1 - v0),
+                        f"выступ {L['offset_mm']:+.0f} мм\nсвой слой", ha="center", va="center", fontsize=9,
+                        bbox=dict(boxstyle="round", fc="white", ec="#888", alpha=0.85))
+        title += f"\nкаждый уровень — в свою плоскость; серое — ребро {plan['edge_cm2']:.0f} см², вручную"
+    ax.set_title(title, fontsize=10)
     ax.set_xlabel("вдоль стены, мм")
     ax.set_ylabel("вверх, мм")
     cb = fig.colorbar(im, ax=ax, extend="min")
