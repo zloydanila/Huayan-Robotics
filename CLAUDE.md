@@ -31,6 +31,9 @@ D:\rawshan\
 │   ├── elfin/       — рука Elfin (elfin_arm.py), Modbus по RS485 на конце руки
 │   │                  (modbus_bridge.py) и смена инструмента QuickLink
 │   │                  (quicklink.py, отчёт и карта памяти — ql.md в корне)
+│   ├── hand_eye/    — калибровка «камера на руке» (hand-eye): доска ChArUco, калибровка
+│   │                  цветной камеры, решатель AX=XB, сбор поз на роботе; ветка hand-eye,
+│   │                  что сделано и что дальше — handeye.md в корне
 │   └── ferret/      — захват+обработка облака точек с камеры Ferret.
 │                      ferret_camera.py — МОДУЛЬ (импортируемый движок).
 │                      tests/precision|single_shot|live_scanner/ — испытательные
@@ -125,3 +128,9 @@ SDK, вендорные XU-команды активации проектора,
   - coil писать только 0xFF00 / 0x0000 (запись «1» не работает, 40059);
   - 40063 = несуществующий адрес; рабочие адреса: coil 0 замок, coil 1 питание,
     holding 0 температура, holding 1 прошивка.
+- **Hand-eye** (ветка `hand-eye`, 2026-11-25) — всё в `handeye.md`. Главное: на ИК-картинке доска не
+  читается (точки проектора), поэтому калибруется **цветная** камера (её K и искажения —
+  `modules/hand_eye/calib_color.py`); цветной кадр растянут 720 → 800 строк (fy/fx ≈ 1,11 — так и
+  должно быть). `calibrateHandEye` в OpenCV 5.0 из `.venv` нет — свой Park–Martin в `solve.py`.
+  Файлы калибровки (`color_intrinsics.json`, `hand_eye.json`, `runs/`) пока вне git.
+
