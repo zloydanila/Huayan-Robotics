@@ -63,5 +63,24 @@ class ServerApi(unittest.TestCase):
         self.assertEqual(self.c.get("/rawshan/api/trajectory?run=20261118_100112&layer=5&width=55").status_code, 400)
 
 
+    def test_traj_dry_passes_a_run_name_but_no_path(self):
+        got = []
+
+        class Svc:
+            def heartbeat(self):
+                pass
+
+            def command(self, name, **kw):
+                got.append((name, kw))
+        self.c.app.state.service = Svc()
+        try:
+            self.c.post("/rawshan/api/cmd/traj_dry", json={"run": "20261126_064850", "layer": 5, "width": 60, "pass_mm": 10})
+            self.c.post("/rawshan/api/cmd/traj_dry", json={"run": "../../etc", "layer": 5})
+        finally:
+            self.c.app.state.service = None
+        self.assertEqual(got[0], ("traj_dry", {"run": "20261126_064850", "layer": 5, "width": 60, "pass_mm": 10}))
+        self.assertNotIn("run", got[1][1])
+
+
 if __name__ == "__main__":
     unittest.main()

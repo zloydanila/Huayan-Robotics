@@ -423,6 +423,9 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
                     if k == "dir":
                         if v in JOG_DIRECTIONS:
                             args[k] = v
+                    elif k == "run":            # a scan folder name, nothing else (no paths)
+                        if isinstance(v, str) and RUN_NAME_RE.match(v):
+                            args[k] = v
                     elif isinstance(v, (int, float)) and not isinstance(v, bool):
                         args[k] = v
         svc.heartbeat()
