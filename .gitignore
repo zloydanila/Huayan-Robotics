@@ -35,3 +35,7 @@ Thumbs.db
 
 # Merged walls (wall_project.py outputs, regenerable from debug_runs)
 modules/wall_scan_test/tests/walls/
+
+# hand-eye: generated pictures and this camera's calibration
+modules/hand_eye/*.png
+modules/hand_eye/color_intrinsics.json
