@@ -192,20 +192,39 @@ class HeightmapOrientation(unittest.TestCase):
 
     def test_bump_is_positive_and_on_the_right_for_both_normal_signs(self):
         import wall_heightmap as WH
-        real_fit = WH.fit_plane
+        real_fit = WH.fit_reference_plane
         for flip in (1, -1):
-            def fit(pcd, distance_threshold=0.005, flip=flip):
-                m, i, o = real_fit(pcd, distance_threshold)
-                return tuple(flip * v for v in m), i, o
-            WH.fit_plane = fit
+            def fit(pcd, *a, flip=flip, **kw):
+                return tuple(flip * v for v in real_fit(pcd, *a, **kw))
+            WH.fit_reference_plane = fit
             try:
                 hm = WH.compute_wall_heightmap(self.cloud())
             finally:
-                WH.fit_plane = real_fit
+                WH.fit_reference_plane = real_fit
             h = hm["heightmap_mm"]
             right, left = np.nanmedian(h[:, -20:]), np.nanmedian(h[:, :20])
             self.assertGreater(np.nanmax(h), 15.0, f"flip {flip}: the bump must be + (towards the camera)")
             self.assertGreater(np.nanpercentile(h[:, -40:], 90), np.nanpercentile(h[:, :40], 90) + 10, f"flip {flip}: bump on the right")
+
+
+class ReferencePlane(unittest.TestCase):
+    def test_a_step_running_at_an_angle_does_not_tilt_the_reference(self):
+        """Two parallel levels, the step edge diagonal: the reference must be parallel to the levels
+        (scan 2026-11-26 04:28), not a diagonal through both."""
+        import open3d as o3d
+        import wall_heightmap as WH
+        rng = np.random.default_rng(1)
+        x, y = rng.uniform(-0.3, 0.3, 120000), rng.uniform(-0.18, 0.18, 120000)
+        edge = 0.05 + 0.25 * y                                   # diagonal step edge
+        z = 0.27 - 0.07 * x - np.where(x > edge, 0.035, 0.0)     # wall tilted 4 deg to the camera, +35 mm step
+        z = z + rng.normal(0, 0.0004, z.size)
+        pc = o3d.geometry.PointCloud()
+        pc.points = o3d.utility.Vector3dVector(np.c_[x, y, z])
+        a, b, c, d = WH.orient_plane_to_viewpoint(WH.fit_reference_plane(pc))
+        n = np.array([a, b, c]) / np.linalg.norm([a, b, c])
+        true = np.array([0.07, 0.0, 1.0])
+        true /= -np.linalg.norm(true)
+        self.assertLess(np.degrees(np.arccos(min(1.0, n @ true))), 0.5)
 
 
 class OtherSurface(unittest.TestCase):
