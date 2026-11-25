@@ -127,6 +127,15 @@ def read_flange_still(cps):
     return f2, joints
 
 
+def depth_on_board(depth_mm, T_cam_board, ci):
+    """Share of the board's middle that has depth -- rough (color pose projected with the depth
+    intrinsics, the sensors are a few cm apart), enough to say "depth sees it" or not."""
+    import color_depth as CD
+    intr = dict(fx=ci.fx, fy=ci.fy, cx=ci.cx, cy=ci.cy)
+    m = CD.board_mask(T_cam_board, np.eye(4), intr, depth_mm.shape, 0.5)
+    return float((depth_mm[m] > 0).mean()) if m.any() else 0.0
+
+
 def average_depth(cam, first, n=10):
     """Depth of a still arm averaged over n frames (zeros = no depth, ignored) -- for color_depth.py."""
     acc = np.zeros(first.shape, np.float64)
@@ -224,6 +233,15 @@ def collect():
             info = "доска не найдена" if r is None else f"углов {r[1]}, ошибка {r[2]:.2f} px"
             cv2.putText(show, f"{'board: ' + ('-' if r is None else f'{r[1]} corners, {r[2]:.2f} px')}"
                         f"   kept {len(run['poses'])}", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
+            if r is not None:
+                # depth sees the board? (the depth sensor gives nothing beyond ~33 cm in our setting --
+                # 2026-11-26: 8 of 18 poses at 34-48 cm had no depth, color<->depth could not be solved)
+                share = depth_on_board(f.depth_mm, r[0], ci)
+                ok_d = share >= 0.5
+                tilt = float(np.degrees(np.arccos(min(1.0, abs(r[0][2, 2])))))
+                cv2.putText(show, f"depth on board {share * 100:.0f}% {'OK' if ok_d else '- move closer (< 32 cm)'}"
+                            f"   dist {r[0][2, 3] / 10:.0f} cm   tilt {tilt:.0f} deg", (20, 120),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 0) if ok_d else (0, 0, 255), 2)
             if msg and time.time() - msg_t < 3:
                 cv2.putText(show, msg, (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 128, 255), 2)
             cv2.imshow(win, show)
@@ -255,8 +273,10 @@ def collect():
                                      corners=r2[1], err_px=r2[2]))
             with open(os.path.join(folder, "poses.json"), "w", encoding="utf-8") as fp:
                 json.dump(run, fp, indent=1, ensure_ascii=False)
+            share = depth_on_board(f2.depth_mm, r2[0], ci)
             print(f"поза {n}: углов {r2[1]}, ошибка {r2[2]:.2f} px, фланец "
-                  f"{np.round(flange[:3], 1).tolist()} мм {np.round(flange[3:], 1).tolist()}°")
+                  f"{np.round(flange[:3], 1).tolist()} мм {np.round(flange[3:], 1).tolist()}°, глубина на доске "
+                  f"{share * 100:.0f}%" + ("" if share >= 0.5 else " -- ДАЛЕКО для глубины: для цвет<->глубина не пойдёт"))
             msg, msg_t = f"pose {n} kept", time.time()
     finally:
         if cam is not None:

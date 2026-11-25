@@ -96,7 +96,8 @@ def solve_planes(pairs):
     R = Vt.T @ D @ U.T
     sv = np.linalg.svd(Nd, compute_uv=False)
     if sv[-1] / np.sqrt(len(pairs)) < MIN_SPREAD:
-        raise ValueError("наклоны доски слишком похожи -- нужны наклоны в разные стороны (влево/вправо И вверх/вниз)")
+        raise ValueError("наклоны доски слишком похожи -- нужны наклоны 20-30 градусов в разные стороны (влево/вправо "
+                         "И вверх/вниз) на расстоянии, где глубина видит доску (< 32 см)")
     b = np.array([p[3] - p[1] for p in pairs])
     t, *_ = np.linalg.lstsq(Nd, b, rcond=None)
     T = np.eye(4)
@@ -123,6 +124,9 @@ def solve_from_images(poses, depths, intr, T0=None):
             n_d, d_d, _ = fit_plane(P)
             n_c, d_c = plane_from_pose(Tcb)
             pairs.append((n_c, d_c, n_d, d_d))
+        if len(pairs) < 3:
+            raise ValueError(f"глубина видит доску только в {len(pairs)} позах -- датчик глубины не берёт дальше ~33 см, "
+                             "снимайте ближе")
         T, res = solve_planes(pairs)
         res["n_used"] = len(pairs)
     return T, res
