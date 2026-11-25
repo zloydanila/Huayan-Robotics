@@ -28,11 +28,15 @@ TOP_PERCENTILE = 99.5           # "highest bump" ignoring the noisiest 0.5% of c
 EDGE_TRIM_MM = 8.0              # frame-edge depth is the noisiest -- drop a thin border of the map
 MAX_LAYER_MM = 30.0             # thicker than this -> usually two passes (gypsum), reported separately
 KG_PER_LITRE = 0.85             # gypsum plaster consumption ~8.5 kg/m2 per 10 mm (Rotband-like)
-PLAN_VERSION = 3                # bump when the maths changes -> cached fill_*.json are recomputed
+PLAN_VERSION = 4                # bump when the maths changes -> cached fill_*.json are recomputed
 NOT_WALL_MM = 50.0              # farther than this from the plane = not the wall (opening, object) -> excluded.
                                 # 15 mm (first try) cut away a REAL 45 mm bulge (scan 2026-11-18 10:01): real walls
                                 # deviate by several cm, which is exactly what plaster is for
 NOT_WALL_GROW_MM = 6.0          # ... plus this much around it (the transition is smeared by the depth filter)
+OTHER_SURFACE_MM = 15.0         # a region this far off the wall, at the map edge, behind a STEEP edge = another
+OTHER_SURFACE_SLOPE = 1.0       # surface (inside corner, reveal, pilaster): median slope of its transition > 45 deg.
+                                # Scan 2026-11-26: a pilaster at the corner, +47 mm, transition slope 1.6 -> the plan
+                                # raised the whole wall 5 cm. A real 45 mm bulge (2026-11-18 10:01) rises at 0.2.
 
 
 def _clean(h: np.ndarray, cell_mm: float):
@@ -45,6 +49,37 @@ def _clean(h: np.ndarray, cell_mm: float):
     filled = np.where(valid, h, np.nanmedian(h)).astype(np.float32)
     smooth = cv2.medianBlur(filled, 5).astype(np.float64)
     return mask, np.where(mask, smooth, np.nan)
+
+
+def _other_surfaces(h: np.ndarray, mask: np.ndarray, cell_mm: float) -> np.ndarray:
+    """Cells of another surface seen at the map edge: a region > OTHER_SURFACE_MM off the wall
+    (either way) that touches the map border and is joined to the wall by a steep edge --
+    plus that edge itself. A bulge of the wall rises gradually and stays."""
+    import cv2
+    out = np.zeros_like(mask)
+    if int(mask.sum()) < 100:
+        return out
+    g = np.where(mask, h, np.nanmedian(h[mask])).astype(np.float32)
+    gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3) / (8 * cell_mm)
+    gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3) / (8 * cell_mm)
+    slope = np.hypot(gx, gy)
+    med = float(np.median(g[mask]))
+    border = mask & ~(cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+    border[0, :] = border[-1, :] = border[:, 0] = border[:, -1] = True
+    near = max(3, int(round(30.0 / cell_mm)))           # the transition is looked for within 3 cm of the region
+    for sign in (1, -1):
+        off = sign * (g - med)
+        n, lab, st, _ = cv2.connectedComponentsWithStats((mask & (off > OTHER_SURFACE_MM)).astype(np.uint8), 8)
+        for k in range(1, n):
+            comp = lab == k
+            if st[k, cv2.CC_STAT_AREA] < 20 or not (comp & border).any():
+                continue
+            zone = cv2.dilate(comp.astype(np.uint8), np.ones((2 * near + 1,) * 2, np.uint8)) > 0
+            trans = mask & zone & (off > 3.0) & ~comp
+            if not trans.any() or float(np.median(slope[trans])) <= OTHER_SURFACE_SLOPE:
+                continue
+            out |= comp | (trans & (slope > 0.5 * OTHER_SURFACE_SLOPE))
+    return out
 
 
 def compute_fill_plan(heightmap_mm: np.ndarray, cell_mm: float = 2.0, min_layer_mm: float = DEFAULT_MIN_LAYER_MM,
@@ -60,6 +95,10 @@ def compute_fill_plan(heightmap_mm: np.ndarray, cell_mm: float = 2.0, min_layer_
     if far.any():
         k = max(1, int(round(NOT_WALL_GROW_MM / cell_mm)))
         far = cv2.dilate(far.astype(np.uint8), np.ones((2 * k + 1, 2 * k + 1), np.uint8)) > 0
+    other = _other_surfaces(h, mask & ~far, cell_mm)
+    if other.any():
+        k = max(1, int(round(NOT_WALL_GROW_MM / cell_mm)))
+        far = far | (cv2.dilate(other.astype(np.uint8), np.ones((2 * k + 1, 2 * k + 1), np.uint8)) > 0)
     not_wall_cm2 = float((far & mask).sum()) * cell_mm * cell_mm / 100.0
     mask = mask & ~far
     h = np.where(mask, h, np.nan)
@@ -78,6 +117,7 @@ def compute_fill_plan(heightmap_mm: np.ndarray, cell_mm: float = 2.0, min_layer_
     thick = tv > max_layer_mm
     return dict(
         thickness_mm=t,
+        not_wall_mask=far,                          # cells excluded as not the wall (opening, object, another surface)
         min_layer_mm=float(min_layer_mm),
         target_offset_mm=round(target, 2),          # finished surface, mm in front of the best-fit plane
         top_mm=round(top, 2), low_mm=round(float(vals.min()), 2),
@@ -100,7 +140,7 @@ def compute_fill_plan(heightmap_mm: np.ndarray, cell_mm: float = 2.0, min_layer_
 
 def plan_summary(plan: dict) -> dict:
     """The JSON-safe part (no arrays)."""
-    return {k: v for k, v in plan.items() if k != "thickness_mm"}
+    return {k: v for k, v in plan.items() if k not in ("thickness_mm", "not_wall_mask")}
 
 
 def save_fill_png(plan: dict, extent_mm, path: str):

@@ -24,6 +24,48 @@ def wall_stats(heightmap_mm: np.ndarray, cell_mm: float = 2.0) -> dict:
     return dict(std_mm=p["h_std_mm"], p05_mm=p["h_p05_mm"], p95_mm=p["h_p95_mm"], not_wall_cm2=p["not_wall_cm2"])
 
 
+def save_heightmap_png(heightmap_mm: np.ndarray, extent_mm, path: str, cell_mm: float = 2.0, title_prefix: str = ""):
+    """The heightmap picture of the page / PDF: colour scale from the WALL only (a pilaster or a
+    reveal at the edge must not wash the wall out), not-wall cells (fill plan's mask) in grey."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from fill_plan import compute_fill_plan
+    h = np.asarray(heightmap_mm, dtype=np.float64)
+    try:
+        p = compute_fill_plan(h, cell_mm)
+        import cv2
+        from fill_plan import EDGE_TRIM_MM
+        k = max(1, int(round(EDGE_TRIM_MM / cell_mm)))       # + the trimmed map border next to it
+        nw = cv2.dilate(p["not_wall_mask"].astype(np.uint8), np.ones((2 * k + 1, 2 * k + 1), np.uint8)) > 0
+        other = np.isfinite(h) & nw
+        wall = np.isfinite(h) & ~other
+        s = dict(std_mm=p["h_std_mm"], p05_mm=p["h_p05_mm"], p95_mm=p["h_p95_mm"])
+    except ValueError:
+        wall = np.isfinite(h)
+        other = np.zeros_like(wall)
+        s = dict(std_mm=float("nan"), p05_mm=float("nan"), p95_mm=float("nan"))
+    vals = h[wall] if wall.any() else h[np.isfinite(h)]
+    lim = max(float(np.percentile(np.abs(vals - np.median(vals)), 98)) if vals.size else 1.0, 0.5)
+    u0, u1, v0, v1 = extent_mm
+    w_in = 8.0
+    h_in = max(3.0, min(10.0, w_in * (v1 - v0) / max(u1 - u0, 1.0) + 1.0))
+    fig, ax = plt.subplots(figsize=(w_in, h_in))
+    im = ax.imshow(np.where(other, np.nan, h), extent=extent_mm, origin="lower", cmap="RdBu_r", vmin=-lim, vmax=lim,
+                   interpolation="nearest")
+    if other.any():
+        ax.imshow(np.where(other, 1.0, np.nan), extent=extent_mm, origin="lower", cmap="Greys", vmin=0, vmax=2.5,
+                  interpolation="nearest")
+    ax.set_title(f"{title_prefix}std {s['std_mm']:.2f} mm   90%: {s['p05_mm']:+.1f} .. {s['p95_mm']:+.1f} mm"
+                 + ("   (серое — не стена)" if other.any() else ""))
+    ax.set_xlabel("вдоль стены, мм")
+    ax.set_ylabel("вверх, мм")
+    fig.colorbar(im, ax=ax, label="отклонение от плоскости, мм (+ к камере)")
+    fig.tight_layout()
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
+
+
 def build_report(folder: str, title: str, subtitle: str, layer_mm: float = 5.0, plumb: dict = None) -> str:
     """Writes <folder>/report.pdf and returns its path."""
     import matplotlib

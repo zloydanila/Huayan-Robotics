@@ -176,6 +176,52 @@ class CornerRotation(unittest.TestCase):
         self.assertAlmostEqual(SR.rotation_diff_deg((0, 0, 0, 180, 0, 90), (0, 0, 0, 180, 0, 93)), 3.0, places=6)
 
 
+class HeightmapOrientation(unittest.TestCase):
+    """+ = towards the camera and u = image-right, whichever way RANSAC's normal points (2026-11-26)."""
+
+    def cloud(self):
+        import open3d as o3d
+        rng = np.random.default_rng(0)
+        x, y = rng.uniform(-0.15, 0.15, 60000), rng.uniform(-0.1, 0.1, 60000)
+        z = np.full_like(x, 0.27)
+        bump = (x > 0.08) & (np.abs(y) < 0.05)                  # on the image RIGHT, 20 mm towards the camera
+        z[bump] -= 0.020
+        pc = o3d.geometry.PointCloud()
+        pc.points = o3d.utility.Vector3dVector(np.c_[x, y, z])
+        return pc
+
+    def test_bump_is_positive_and_on_the_right_for_both_normal_signs(self):
+        import wall_heightmap as WH
+        real_fit = WH.fit_plane
+        for flip in (1, -1):
+            def fit(pcd, distance_threshold=0.005, flip=flip):
+                m, i, o = real_fit(pcd, distance_threshold)
+                return tuple(flip * v for v in m), i, o
+            WH.fit_plane = fit
+            try:
+                hm = WH.compute_wall_heightmap(self.cloud())
+            finally:
+                WH.fit_plane = real_fit
+            h = hm["heightmap_mm"]
+            right, left = np.nanmedian(h[:, -20:]), np.nanmedian(h[:, :20])
+            self.assertGreater(np.nanmax(h), 15.0, f"flip {flip}: the bump must be + (towards the camera)")
+            self.assertGreater(np.nanpercentile(h[:, -40:], 90), np.nanpercentile(h[:, :40], 90) + 10, f"flip {flip}: bump on the right")
+
+
+class OtherSurface(unittest.TestCase):
+    def test_pilaster_behind_a_steep_edge_is_not_wall_but_a_gentle_bulge_is(self):
+        u = np.arange(300)[None, :] * np.ones((150, 1))
+        wall = np.zeros((150, 300))
+        pil = wall + np.clip((u - 280) * 3.0, 0, 47)            # +47 mm at the right edge, 70 deg ramp
+        hump = wall + 45 * np.exp(-((u - 150) / 40.0) ** 2)     # 45 mm bulge, gentle
+        p = FP.compute_fill_plan(pil, 2.0, 5.0)
+        self.assertGreater(p["not_wall_cm2"], 10)
+        self.assertLess(p["t_max_mm"], 10)                      # the wall itself is flat: ~ min layer
+        q = FP.compute_fill_plan(hump, 2.0, 5.0)
+        self.assertEqual(q["not_wall_cm2"], 0.0)
+        self.assertGreater(q["t_max_mm"], 40)
+
+
 class ReachCheck(unittest.TestCase):
     """Reachability check before the arm moves (scan_region.reach_job / shift_job), on a fake IK."""
 

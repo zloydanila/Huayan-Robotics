@@ -52,6 +52,36 @@ def build_plane_basis(normal: np.ndarray) -> tuple:
     return u, v
 
 
+def orient_plane_to_viewpoint(plane_model, viewpoint=(0.0, 0.0, 0.0)) -> tuple:
+    """RANSAC (Open3D segment_plane) returns the plane normal pointing EITHER way -- 50/50
+    from the 3 random points it picked. Unoriented, the heightmap's sign flips from scan to
+    scan (a bump drawn as a dip, the fill plan computed for the inverted wall) and so does
+    u (map mirrored left-right). Here: normal towards the viewpoint (the camera), so
+    + = towards the camera = bump, always. Scan clouds live in the first camera frame
+    (camera at the origin), wall clouds in the first patch's -> viewpoint (0, 0, 0)."""
+    a, b, c, d = (float(x) for x in plane_model)
+    vp = np.asarray(viewpoint, dtype=float)
+    if a * vp[0] + b * vp[1] + c * vp[2] + d < 0:
+        a, b, c, d = -a, -b, -c, -d
+    return a, b, c, d
+
+
+def camera_plane_basis(normal: np.ndarray) -> tuple:
+    """(u, v) in the plane: u = the camera's image-right (+X) projected onto the plane,
+    v = n x u = up in the image (camera Y points down). Fixed by the camera, not by
+    whichever world axis is least aligned -- the map is never mirrored or turned 90 deg
+    between scans. Requires the normal to point towards the camera (orient_plane_to_viewpoint)."""
+    n = np.asarray(normal, dtype=float)
+    n = n / np.linalg.norm(n)
+    x = np.array([1.0, 0.0, 0.0])
+    u = x - (x @ n) * n
+    if np.linalg.norm(u) < 1e-3:              # plane edge-on to the camera: fall back
+        return build_plane_basis(n)
+    u /= np.linalg.norm(u)
+    v = np.cross(n, u)
+    return u, v
+
+
 def project_to_plane_2d(points: np.ndarray, plane_model: tuple, u: np.ndarray, v: np.ndarray) -> np.ndarray:
     """Projects 3D points onto the plane's own 2D (u, v) coordinate system,
     in millimetres, centred on the point cloud's own centroid (not the
@@ -143,11 +173,12 @@ def compute_wall_heightmap(pcd: o3d.geometry.PointCloud, cell_size_mm: float = C
         raise ValueError(f"Too few points ({len(points)}) for a plane fit")
 
     plane_model, inliers, outliers = fit_plane(pcd, distance_threshold=ransac_distance_threshold_m)
+    plane_model = orient_plane_to_viewpoint(plane_model)      # + = towards the camera, every time
     dist_mm = signed_distances(points, plane_model) * 1000.0
 
     a, b, c, d = plane_model
     normal = np.array([a, b, c])
-    u, v = build_plane_basis(normal)
+    u, v = camera_plane_basis(normal)
     coords_2d_mm = project_to_plane_2d(points, plane_model, u, v)
 
     if weights is not None and len(weights) != len(points):

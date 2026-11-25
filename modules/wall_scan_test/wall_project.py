@@ -324,22 +324,6 @@ def _joint_depth(w, placed):
 
 
 def _save_png(hm, path):
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    h = hm["heightmap_mm"]
-    lim = max(float(np.nanpercentile(np.abs(h[np.isfinite(h)]), 98)), 0.5)
+    from report import save_heightmap_png
     u0, u1, v0, v1 = hm["extent_mm"]
-    w_in = 9.0
-    h_in = max(3.0, min(10.0, w_in * (v1 - v0) / max(u1 - u0, 1.0) + 1.0))
-    fig, ax = plt.subplots(figsize=(w_in, h_in))
-    im = ax.imshow(h, extent=hm["extent_mm"], origin="lower", cmap="RdBu_r", vmin=-lim, vmax=lim, interpolation="nearest")
-    from report import wall_stats
-    s = wall_stats(h)
-    ax.set_title(f"стена {u1 - u0:.0f}×{v1 - v0:.0f} мм   std {s['std_mm']:.2f} мм   90%: {s['p05_mm']:+.1f} .. {s['p95_mm']:+.1f} мм")
-    ax.set_xlabel("вдоль стены, мм")
-    ax.set_ylabel("вверх, мм")
-    fig.colorbar(im, ax=ax, label="отклонение от плоскости, мм (+ к камере)")
-    fig.tight_layout()
-    fig.savefig(path, dpi=100)
-    plt.close(fig)
+    save_heightmap_png(hm["heightmap_mm"], hm["extent_mm"], path, title_prefix=f"стена {u1 - u0:.0f}×{v1 - v0:.0f} мм   ")
