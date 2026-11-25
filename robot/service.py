@@ -723,7 +723,11 @@ class RawshanService:
         d = os.path.join(RUNS_DIR, run)
         try:
             traj = PF.load_traj(d, float(layer), float(width), float(pass_mm))
-            route = PF.camera_route(traj, PF.first_shot_pose(d), HE.load(he))
+            st = {}
+            lo, hi = PF.scan_flange_box(d)
+            da = self.controller.calibration.axis if self.controller.calibration is not None else 1
+            lo[da], hi[da] = lo[da] - 80.0, hi[da] + 80.0  # distance axis: the hold + a pilaster level -- no limit
+            route = PF.camera_route(traj, PF.first_shot_pose(d), HE.load(he), clip_box=(lo, hi), stats=st)
         except ValueError as e:
             raise RuntimeError(str(e))
         cur = self.arm.read_tcp_pose().as_tuple()
@@ -745,7 +749,10 @@ class RawshanService:
                 risk = "; ".join(t for st, t in rep["issues"] if st == "bad")[:300]
             elif rep["worst"] == "ok":
                 self._msg(f"Маршрут прогона проверен: {len(route)} точек, рука дотянется")
-        if not self._long_move_ok("trajdry", route[0][0], "к первому мазку", risk=risk):
+        if st.get("cut") or st.get("dropped"):
+            self._msg(f"Мазки обрезаны до зоны, где рука была при скане: обрезано {st.get('cut', 0)}, "
+                      f"пропущено {st.get('dropped', 0)} из {st.get('strokes', 0)} (края карты -- за кадрами скана)")
+        if not self._long_move_ok("trajdry", route[0][0], "к первому мазку", reach_red=bool(risk)):
             return
         self.heartbeat()
         self.arm.stop()

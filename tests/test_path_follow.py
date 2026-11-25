@@ -49,6 +49,19 @@ class CameraRoute(unittest.TestCase):
             PF.camera_route(dict(in_base="нет", passes=[]), FLANGE0, T_FC)
 
 
+class Clip(unittest.TestCase):
+    def test_strokes_are_cut_to_where_the_arm_was_during_the_scan(self):
+        full = PF.camera_route(traj(), FLANGE0, T_FC)
+        xs = [p[0][0] for p in full]
+        lo = np.array([min(xs) + 150.0, -1e4, -1e4])            # the scan never went this far to -X
+        hi = np.array([1e4, 1e4, 1e4])
+        st = {}
+        cut = PF.camera_route(traj(), FLANGE0, T_FC, clip_box=(lo, hi), stats=st)
+        self.assertTrue(all(p[0][0] >= lo[0] - 1e-6 for p in cut))
+        self.assertEqual(st.get("strokes"), 2)
+        self.assertGreaterEqual(st.get("cut", 0) + st.get("dropped", 0), 1)
+
+
 class RouteCheck(unittest.TestCase):
     def run_check(self, ik):
         route = PF.camera_route(traj(), FLANGE0, T_FC)
