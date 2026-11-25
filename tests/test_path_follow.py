@@ -1,0 +1,73 @@
+"""Dry run of the application path (modules/wall_scan_test/path_follow.py), no robot (<1 s)."""
+import os
+import sys
+import unittest
+
+import numpy as np
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "modules", "wall_scan_test"))
+sys.path.insert(0, os.path.join(REPO, "modules", "hand_eye"))
+
+import path_follow as PF  # noqa: E402
+from collect import pose_to_T  # noqa: E402
+
+# the wall: plane y = -750 (base), normal +Y (out of the wall, towards the robot)
+FLANGE0 = [-150.0, -446.0, 900.0, -90.0, 0.0, -171.0]       # like the real scans: camera looks at -Y
+T_FC = np.eye(4)
+T_FC[:3, 3] = [-16.4, -70.8, 46.2]
+
+
+def traj():
+    s1 = dict(v=0.0, level=1, surface_mm=9.0, base_mm=[[-300.0, -741.0, 800.0], [0.0, -741.0, 800.0]], pts=[])
+    s2 = dict(v=0.0, level=2, surface_mm=45.0, base_mm=[[40.0, -705.0, 800.0], [250.0, -705.0, 800.0]], pts=[])
+    return dict(in_base=True, normal_base=[0.0, 1.0, 0.0], passes=[{"pass": 1, "strokes": [s1, s2]}])
+
+
+class CameraRoute(unittest.TestCase):
+    def test_the_camera_axis_goes_through_every_stroke_point_at_the_standoff(self):
+        route = PF.camera_route(traj(), FLANGE0, T_FC)
+        self.assertEqual(len(route), 8)                            # 2 strokes x (lift, approach, stroke end, lift)
+        targets = [traj()["passes"][0]["strokes"][0]["base_mm"][0], traj()["passes"][0]["strokes"][0]["base_mm"][1],
+                   traj()["passes"][0]["strokes"][1]["base_mm"][0], traj()["passes"][0]["strokes"][1]["base_mm"][1]]
+        on_surface = [route[1], route[2], route[5], route[6]]
+        for (pose, _v, _l), P in zip(on_surface, targets):
+            T = pose_to_T(pose) @ T_FC                              # camera in base
+            C, z = T[:3, 3], T[:3, 2]
+            to_p = np.asarray(P) - C
+            miss = np.linalg.norm(to_p - (to_p @ z) * z)            # distance of P from the optical axis
+            self.assertLess(miss, 1e-6)
+            self.assertAlmostEqual(abs(to_p[1]), PF.STANDOFF_MM, delta=1e-6)   # 26 cm from the surface (wall normal = Y)
+            self.assertEqual(pose[3:], FLANGE0[3:])                 # the scan's orientation is kept
+
+    def test_backs_off_between_strokes(self):
+        route = PF.camera_route(traj(), FLANGE0, T_FC)
+        self.assertAlmostEqual(route[0][0][1] - route[1][0][1], PF.LIFT_MM, delta=1e-6)
+
+    def test_refuses_a_path_not_in_robot_coordinates(self):
+        with self.assertRaises(ValueError):
+            PF.camera_route(dict(in_base="нет", passes=[]), FLANGE0, T_FC)
+
+
+class RouteCheck(unittest.TestCase):
+    def run_check(self, ik):
+        route = PF.camera_route(traj(), FLANGE0, T_FC)
+        gen = PF.route_check(route, ik, FLANGE0, [0.0] * 6)
+        while True:
+            try:
+                next(gen)
+            except StopIteration as s:
+                return s.value
+
+    def test_all_reachable(self):
+        rep = self.run_check(lambda p, seed: (p[0] * 0.01, p[2] * 0.01, 0.0, 0.0, 60.0, 0.0))
+        self.assertEqual(rep["worst"], "ok", rep)
+
+    def test_unreachable_far_left_is_red(self):
+        rep = self.run_check(lambda p, seed: None if p[0] < -200 else (p[0] * 0.01, 0.0, 0.0, 0.0, 60.0, 0.0))
+        self.assertEqual(rep["worst"], "bad")
+        self.assertIn("недостижимо", rep["issues"][0][1])
+
+
+if __name__ == "__main__":
+    unittest.main()

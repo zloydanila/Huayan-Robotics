@@ -653,6 +653,12 @@
     if (sp) { jogSpeed = +sp.getAttribute("data-speed"); try { localStorage.setItem("rawshan.jog.speed", jogSpeed); } catch (x) {} render(); }
     var fl = e.target.closest("[data-layer]");
     if (fl) { fillLayer = +fl.getAttribute("data-layer"); try { localStorage.setItem("rawshan.fill.layer", fillLayer); } catch (x) {} loadFill(); loadTraj("rs-traj"); if (mapMode === "3d") showMap("rs-map"); }
+    var td = e.target.closest("[data-trajdry]");
+    if (td) {
+      var q = {};
+      td.getAttribute("data-trajdry").split("&").forEach(function (kv) { var a = kv.split("="); q[a[0]] = decodeURIComponent(a[1] || ""); });
+      send("traj_dry", { run: q.run, layer: +q.layer, width: +q.width, pass_mm: +q.pass_mm });
+    }
     var tw = e.target.closest("[data-tw]"), tp = e.target.closest("[data-tp]");
     if (tw || tp) {
       if (tw) trajWidth = +tw.getAttribute("data-tw");
@@ -897,7 +903,11 @@
         tag(t.litres + " л") + tag("подача насоса до " + t.max_flow_l_min + " л/мин") +
         (t.in_base === true ? '<span class="rs-tag ok">в координатах робота</span>' :
           '<span class="rs-tag info" title="' + esc(t.in_base || "") + '">только по карте (нет калибровки камеры на руке)</span>') +
-        '<span style="flex:1"></span><a class="rs-b small" href="' + t.json_url + '" download>Путь (JSON)</a></div>' +
+        '<span style="flex:1"></span>' +
+        (t.in_base === true && key.indexOf("run=") === 0 ? '<button class="rs-b small warn" data-trajdry="' + esc(key) +
+          '" title="Рука ведёт камеру по мазкам на 26 см: жёлтый крестик должен идти по полосам плана. Робот не должен был ' +
+          'переезжать после скана.">Прогон по стене</button> ' : "") +
+        '<a class="rs-b small" href="' + t.json_url + '" download>Путь (JSON)</a></div>' +
         '<a href="' + t.png_url + '" target="_blank" rel="noopener"><img src="' + t.png_url + "?v=" + encodeURIComponent(key) + '" alt="Траектория"></a>' +
         '<div class="rs-muted" style="margin-top:4px">Полосы снизу вверх змейкой, зелёная точка — старт прохода, пунктир — переезд без материала. ' +
         "Толще «за проход» — в несколько проходов (каждый следующий после схватывания). Ширина, подача и скорость — условные, " +
@@ -1222,7 +1232,7 @@
     $("rs-scan").textContent = cf && cf.kind === "scan" ? (cf.reach ? "Подтвердить: есть красные кадры" : "Подтвердить: рука уедет на " + cf.dist_cm + " см") : "Скан";
     var sc = s.scan;
     guard($("rs-progress")).innerHTML = sc && sc.kind !== "autocal" ?
-      "<b style=\"color:#fff\">" + (sc.kind === "dry" ? "Сухой прогон" : "Скан") + ": " + sc.phase_ru + "</b>" +
+      "<b style=\"color:#fff\">" + (sc.kind === "dry" ? "Сухой прогон" : sc.kind === "trajdry" ? "Прогон траектории" : "Скан") + ": " + sc.phase_ru + "</b>" +
       (sc.row ? " · ряд " + sc.row + " из " + sc.rows : "") + " · " + (sc.kind === "dry" ? "точка " : "кадр ") + sc.done + " из " +
       sc.total + " · " + fmtTime(sc.elapsed_s) + bar(sc.total ? 100 * sc.done / sc.total : 0) +
       '<div class="rs-muted">Не сворачивайте вкладку — без связи со страницей рука остановится.</div>' :

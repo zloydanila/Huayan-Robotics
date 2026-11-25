@@ -1,0 +1,138 @@
+"""Dry run of the application path: the arm drives the CAMERA along the strokes.
+
+The camera's optical axis goes exactly through each path point (the yellow cross in the middle
+of the color picture rides on the stroke), standoff_mm in front of the finished surface of the
+stroke's level -- the scan distance, so the operator can watch on the live picture whether the
+cross follows the strokes drawn on the plan. That checks the whole chain at once (scan ->
+map -> plan -> path -> camera on the arm), before any nozzle exists; the nozzle later gets its
+own offset instead of the camera's.
+
+Orientation: the flange keeps the orientation of the scan's first shot (the camera faced the wall
+like that, and every point of the path was seen from there). Between strokes the camera backs
+off lift_mm along the wall normal, travels, and comes back.
+
+Pure math + a reachability check of the whole route through the controller's IK (the same
+judging as the scan's check, scan_region.py). No robot here.
+"""
+import json
+import math
+import os
+import sys
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "hand_eye"))
+
+STANDOFF_MM = 260.0        # camera to the finished surface (the scan distance)
+LIFT_MM = 30.0             # backing off for the moves between strokes
+STROKE_SPEED_MM_S = 40.0
+TRAVEL_SPEED_MM_S = 60.0
+
+
+def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = STANDOFF_MM,
+                 lift_mm: float = LIFT_MM, passes=(1,)):
+    """Flange waypoints [(pose6, speed, label)] that put the camera's optical axis through every
+    stroke's start and end, standoff_mm away, flange orientation of flange_pose0 (rx, ry, rz kept)."""
+    from collect import pose_to_T
+    if traj.get("in_base") is not True:
+        raise ValueError("траектория не в координатах робота: " + str(traj.get("in_base")))
+    R_f = pose_to_T(flange_pose0)[:3, :3]
+    z_cam = R_f @ np.asarray(T_flange_cam)[:3, 2]           # the camera's viewing direction, base frame
+    t_cam = R_f @ np.asarray(T_flange_cam)[:3, 3]           # camera centre relative to the flange, base frame
+    n = np.asarray(traj["normal_base"], dtype=float)         # out of the wall
+    n /= np.linalg.norm(n)
+    if z_cam @ n > -0.5:
+        raise ValueError("камера при скане не смотрела на стену (угол к нормали > 60°)")
+    angles = list(flange_pose0[3:6])
+
+    def flange_for(point, extra=0.0):
+        P = np.asarray(point, dtype=float) + n * extra          # lifted point (extra mm off the surface)
+        # along the camera axis, so that the axis passes through P at standoff from the surface:
+        # the camera axis isn't exactly along the normal -> distance along the axis = standoff / cos
+        cos = max(0.5, float(-z_cam @ n))
+        C = P - z_cam * (standoff_mm / cos)
+        return [float(v) for v in (C - t_cam)] + angles
+
+    route = []
+    for p in traj["passes"]:
+        if passes and p["pass"] not in passes:
+            continue
+        for st in p["strokes"]:
+            pts = st.get("base_mm")
+            if not pts:
+                continue
+            a, b = pts[0], pts[-1]
+            route.append((flange_for(a, lift_mm), TRAVEL_SPEED_MM_S, f"проход {p['pass']}: к мазку на высоте {st['v']:.0f}"))
+            route.append((flange_for(a), TRAVEL_SPEED_MM_S, "подход"))
+            route.append((flange_for(b), STROKE_SPEED_MM_S, "мазок"))
+            route.append((flange_for(b, lift_mm), TRAVEL_SPEED_MM_S, "отход"))
+    if not route:
+        raise ValueError("в траектории нет мазков")
+    return route
+
+
+def route_check(route, ik, start_pose, start_joints, limits=None, joint_vmax=None, space=None,
+                start_speed: float = 30.0, step_mm: float = 5.0):
+    """Generator like scan_region.reach_job, for any route [(pose6, speed, label)]: one IK call per
+    yield, returns dict(worst, issues=[(status, text)], calls). Straight lines, constant orientation."""
+    import scan_region as SR
+    seed = list(start_joints)
+    first = ik(tuple(start_pose), seed)
+    if first is not None:
+        seed = list(first)
+    issues, worst, calls = [], "ok", 1
+    prev = tuple(start_pose)
+    total = sum(max(1, math.ceil(math.dist(a[:3], b[:3]) / step_mm))
+                for a, b in zip([tuple(start_pose)] + [r[0] for r in route], [r[0] for r in route]))
+    done = 0
+    for k, (pose, speed, label) in enumerate(route):
+        dist = math.dist(prev[:3], pose[:3])
+        n = max(1, math.ceil(dist / step_mm))
+        v = start_speed if k == 0 else speed
+        pt = SR.ReachPoint(k, 0, 0)
+        for s in range(1, n + 1):
+            p = SR._lerp_pose(prev, pose, s / n)
+            sol = ik(p, seed)
+            calls += 1
+            done += 1
+            yield done, total
+            SR._judge_space(p, space, pt, "")
+            if sol is None:
+                pt.flag("bad", "недостижимо")
+                break
+            step = dist / n
+            turn = [abs(sol[j] - seed[j]) for j in range(6)]
+            j = max(range(6), key=lambda q: turn[q])
+            rate = turn[j] * SR.REACH_STEP_MM / max(step, 1e-6)
+            if rate > SR.JUMP_BAD_DEG:
+                pt.flag("bad", f"резкий поворот J{j + 1} -- рядом сингулярность")
+            elif rate > SR.JUMP_WARN_DEG:
+                pt.flag("warn", f"быстрый поворот J{j + 1}")
+            if joint_vmax is not None and step > 0:
+                fr = max(turn[q] / step * v / max(joint_vmax[q], 1e-6) for q in range(6))
+                if fr > SR.SPEED_BAD_FRAC:
+                    pt.flag("bad", f"суставу нужно {fr * 100:.0f}% макс. скорости")
+                elif fr > SR.SPEED_WARN_FRAC:
+                    pt.flag("warn", f"суставу нужно {fr * 100:.0f}% макс. скорости")
+            SR._judge(sol, limits, pt)
+            seed = list(sol)
+        if pt.status != "ok":
+            issues.append((pt.status, f"{label} (точка {k + 1}): {pt.reason}"))
+            if SR._RANK[pt.status] > SR._RANK[worst]:
+                worst = pt.status
+        prev = tuple(pose)
+    return dict(worst=worst, issues=issues, calls=calls)
+
+
+def load_traj(run_dir: str, layer: float, width: float, pass_mm: float) -> dict:
+    """The run's trajectory JSON (computed / cached by trajectory.py)."""
+    from trajectory import trajectory_for_run
+    s = trajectory_for_run(run_dir, layer, width, pass_mm)
+    with open(os.path.join(run_dir, s["json"]), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def first_shot_pose(run_dir: str):
+    with open(os.path.join(run_dir, "shot_01", "meta.json"), encoding="utf-8") as f:
+        return json.load(f)["pose"]

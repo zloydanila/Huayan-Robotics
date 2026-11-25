@@ -88,6 +88,7 @@ AUTOCAL_SPEED_MM_S = 10.0
 AUTOCAL_SAMPLES = 12
 AUTOCAL_SKIP_FRAMES = 6  # frames ignored after each move (settling) before measuring
 SCAN_PHASE_RU = {
+    "trajdry": "прогон траектории",
     "ac_measure": "измерение", "ac_measure1": "измерение", "ac_move": "сдвиг на 15 мм", "ac_back": "возврат",
     "to_start": "едем в угол 1", "dry": "сухой прогон", "approach": "подъезд к стене",
     PHASE_CAPTURE: "снимок", PHASE_MOVING_X: "движение вдоль ряда", PHASE_MOVING_Y: "переход на новый ряд",
@@ -423,6 +424,8 @@ class RawshanService:
         done = cp._shot_index if cp is not None else 0
         if s["phase"] == "dry":
             done, total = s.get("idx", 0), len(s.get("points", []))
+        if s["phase"] == "trajdry":
+            done, total = s.get("idx", 0), len(s.get("route", []))
         if s["kind"] == "autocal":
             done, total = s.get("axis_i", 0), 3
         return dict(kind=s["kind"], phase=phase, phase_ru=SCAN_PHASE_RU.get(phase, phase), done=done, total=total,
@@ -701,6 +704,57 @@ class RawshanService:
     def _cmd_dry_run(self):
         self._start_scan("dry")
 
+    def _cmd_traj_dry(self, run: str = "", layer: float = 5.0, width: float = 60.0, pass_mm: float = 10.0):
+        """Dry run of the application path (path_follow.py): the camera's cross rides along the strokes
+        at the scan distance. Needs the camera calibrated on the arm and the robot NOT moved since the
+        scan. Checked through the controller's IK first; a route expected to fault needs a 2nd press."""
+        import re
+        import path_follow as PF
+        self._require_ready()
+        if self._scan is not None:
+            raise RuntimeError("уже идёт скан или прогон")
+        if not re.fullmatch(r"\d{8}_\d{6}", str(run)) or not os.path.isdir(os.path.join(RUNS_DIR, run)):
+            raise RuntimeError("нет такого скана")
+        sys.path.insert(0, os.path.join(_MODULES, "hand_eye"))
+        import solve as HE
+        he = os.path.join(_MODULES, "hand_eye", "hand_eye.json")
+        if not os.path.isfile(he):
+            raise RuntimeError("камера не откалибрована на руке (modules/hand_eye/hand_eye.json)")
+        d = os.path.join(RUNS_DIR, run)
+        try:
+            traj = PF.load_traj(d, float(layer), float(width), float(pass_mm))
+            route = PF.camera_route(traj, PF.first_shot_pose(d), HE.load(he))
+        except ValueError as e:
+            raise RuntimeError(str(e))
+        cur = self.arm.read_tcp_pose().as_tuple()
+        risk = None
+        if hasattr(self.arm, "inverse_kin"):
+            cal = self.controller.calibration
+            job = PF.route_check(route, self._ik(), cur, self.arm.read_joint_pose(), self._joint_limits,
+                                 self._joint_vmax, self._space, start_speed=MOVE_TO_START_SPEED_MM_S)
+            try:
+                while True:
+                    next(job)
+            except StopIteration as stop:
+                rep = stop.value
+            except ElfinError as e:
+                rep = dict(worst="warn", issues=[("warn", f"проверка не удалась: {e}")])
+            for st, text in rep["issues"][:4]:
+                self._msg(("Красное: " if st == "bad" else "Жёлтое: ") + text, "warn")
+            if rep["worst"] == "bad":
+                risk = "; ".join(t for st, t in rep["issues"] if st == "bad")[:300]
+            elif rep["worst"] == "ok":
+                self._msg(f"Маршрут прогона проверен: {len(route)} точек, рука дотянется")
+        if not self._long_move_ok("trajdry", route[0][0], "к первому мазку", risk=risk):
+            return
+        self.heartbeat()
+        self.arm.stop()
+        self.controller.state = STATE_READY
+        self._scan = dict(kind="trajdry", phase="trajdry", route=route, idx=0, sent=False, t0=time.monotonic(),
+                          first_speed=MOVE_TO_START_SPEED_MM_S)
+        self._msg(f"Прогон траектории скана {run}: {sum(1 for r in route if r[2] == 'мазок')} мазков на 26 см -- "
+                  "жёлтый крестик должен идти по полосам плана. Робот не должен был переезжать после скана.")
+
     def _cmd_scan(self):
         self._start_scan("scan")
 
@@ -847,6 +901,15 @@ class RawshanService:
             if s["phase"] == "to_resume":
                 if self._move_step(s, s["target"], MOVE_TO_START_SPEED_MM_S):
                     s.update(phase="approach")
+                return
+            if s["phase"] == "trajdry":
+                if s["idx"] >= len(s["route"]):
+                    self._scan = None
+                    self._msg("Прогон траектории завершён")
+                    return
+                pose_t, speed, _label = s["route"][s["idx"]]
+                if self._move_step(s, pose_t, s["first_speed"] if s["idx"] == 0 else speed):
+                    s["idx"] += 1
                 return
             if s["phase"] == "dry":
                 if s["idx"] >= len(s["points"]):
