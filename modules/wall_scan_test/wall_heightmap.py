@@ -52,6 +52,31 @@ def build_plane_basis(normal: np.ndarray) -> tuple:
     return u, v
 
 
+REF_PLANE_THRESHOLD_M = 0.003     # reference plane = the LARGEST FLAT part of the wall (see fit_reference_plane)
+REF_PLANE_MIN_FRACTION = 0.25
+
+
+def fit_reference_plane(pcd, loose_threshold_m: float = RANSAC_DISTANCE_THRESHOLD_M):
+    """The plane the heightmap is measured from. A loose (10 mm) RANSAC on a wall with a step
+    running at an angle across the area picks a DIAGONAL plane through both levels -- more
+    points within 10 mm of it than of either level (scan 2026-11-26 04:28: 9.5 deg instead of
+    the wall's 4 deg; both levels then showed as slopes and a fake 24 mm groove in front of the
+    step). A tight 3 mm RANSAC finds the largest flat part instead; its plane is refined by a
+    least-squares fit of those inliers. On walls without steps it differs from the loose fit
+    by < 0.35 deg (all saved scans). Falls back to the loose fit if no flat part covers
+    REF_PLANE_MIN_FRACTION of the cloud (a strongly curved wall)."""
+    down = pcd.voxel_down_sample(0.002) if len(pcd.points) > 400000 else pcd
+    model, inl, _ = fit_plane(down, distance_threshold=REF_PLANE_THRESHOLD_M, num_iterations=3000)
+    if len(inl.points) >= REF_PLANE_MIN_FRACTION * len(down.points):
+        P = np.asarray(inl.points)
+        c = P.mean(axis=0)
+        _, _, vt = np.linalg.svd(P - c, full_matrices=False)
+        n = vt[2]
+        return (float(n[0]), float(n[1]), float(n[2]), float(-n @ c))
+    model, _, _ = fit_plane(down, distance_threshold=loose_threshold_m)
+    return tuple(float(x) for x in model)
+
+
 def orient_plane_to_viewpoint(plane_model, viewpoint=(0.0, 0.0, 0.0)) -> tuple:
     """RANSAC (Open3D segment_plane) returns the plane normal pointing EITHER way -- 50/50
     from the 3 random points it picked. Unoriented, the heightmap's sign flips from scan to
@@ -172,7 +197,7 @@ def compute_wall_heightmap(pcd: o3d.geometry.PointCloud, cell_size_mm: float = C
     if len(points) < 100:
         raise ValueError(f"Too few points ({len(points)}) for a plane fit")
 
-    plane_model, inliers, outliers = fit_plane(pcd, distance_threshold=ransac_distance_threshold_m)
+    plane_model = fit_reference_plane(pcd, ransac_distance_threshold_m)
     plane_model = orient_plane_to_viewpoint(plane_model)      # + = towards the camera, every time
     dist_mm = signed_distances(points, plane_model) * 1000.0
 
@@ -186,8 +211,8 @@ def compute_wall_heightmap(pcd: o3d.geometry.PointCloud, cell_size_mm: float = C
     heightmap_mm, extent_mm = rasterize_heightmap(coords_2d_mm, dist_mm, cell_size_mm, weights)
 
     stats = dict(
-        n_points=len(points), n_inliers=len(inliers.points),
-        inlier_fraction=len(inliers.points) / len(points),
+        n_points=len(points), n_inliers=int((np.abs(dist_mm) < ransac_distance_threshold_m * 1000).sum()),
+        inlier_fraction=float((np.abs(dist_mm) < ransac_distance_threshold_m * 1000).mean()),
         mean_mm=float(dist_mm.mean()), std_mm=float(dist_mm.std()),
         min_mm=float(dist_mm.min()), max_mm=float(dist_mm.max()),
         p05_mm=float(np.percentile(dist_mm, 5)), p95_mm=float(np.percentile(dist_mm, 95)),
