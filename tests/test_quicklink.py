@@ -27,16 +27,26 @@ class FakeBridge:
         self.write_applies = True    # ...and the value is (True) or is not (False) written anyway
         self.read_raises = False     # every read raises ElfinError
         self.calls = []              # (method, slave_id, addr, value) -- to check what was sent
+        self.apply_after_reads = 0   # the written value shows up only after this many read_coil() calls
+        self._pending = None
 
     def write_coil(self, slave_id, addr, value):
         self.calls.append(("write_coil", slave_id, addr, value))
         if self.write_applies:
-            self.coils[addr] = value
+            if self.apply_after_reads:
+                self._pending = [addr, value, self.apply_after_reads]
+            else:
+                self.coils[addr] = value
         if self.write_raises:
             raise ElfinError(f"Modbus write_coil(slave={slave_id}, addr=0x{addr:04X}) failed: code=40062")
 
     def read_coil(self, slave_id, addr):
         self.calls.append(("read_coil", slave_id, addr, None))
+        if self._pending:
+            self._pending[2] -= 1
+            if self._pending[2] <= 0:
+                self.coils[self._pending[0]] = self._pending[1]
+                self._pending = None
         if self.read_raises:
             raise ElfinError("Modbus read_coil failed: code=40061")
         return self.coils[addr]
@@ -82,7 +92,7 @@ class FalseNegativeWorkaround(unittest.TestCase):
 
     def setUp(self):
         self.bridge = FakeBridge()
-        self.ql = QuickLink(self.bridge)
+        self.ql = QuickLink(self.bridge, confirm_timeout_s=0)
         self.bridge.write_raises = True
 
     def test_lock_false_error_is_swallowed(self):
@@ -101,6 +111,15 @@ class FalseNegativeWorkaround(unittest.TestCase):
         self.ql.lock()
         self.assertEqual([c[0] for c in self.bridge.calls], ["write_coil", "read_coil"])
         self.assertEqual(self.bridge.calls[1][2], COIL_LOCK)
+
+    def test_slow_lock_is_confirmed_by_polling(self):
+        # robot 2026-11-25: 40062 after ~0.2 s, the coil reads 1 only ~0.8 s later
+        self.bridge.write_applies = True
+        self.bridge.apply_after_reads = 3
+        ql = QuickLink(self.bridge, confirm_timeout_s=2.0, poll_s=0.001)
+        ql.lock()                                   # must not raise
+        self.assertTrue(ql.is_locked())
+        self.assertEqual([c[0] for c in self.bridge.calls].count("read_coil"), 4)  # 3 polls + is_locked
 
     def test_real_lock_failure_raises(self):
         self.bridge.write_applies = False
@@ -192,7 +211,7 @@ class SlaveId(unittest.TestCase):
     def test_custom_slave_id_is_used_everywhere(self):
         bridge = FakeBridge()
         bridge.write_raises = True           # also covers the re-read path
-        ql = QuickLink(bridge, slave_id=3)
+        ql = QuickLink(bridge, slave_id=3, confirm_timeout_s=0)
         ql.lock()
         ql.read_status()
         self.assertTrue(bridge.calls)
