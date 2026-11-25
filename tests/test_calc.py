@@ -44,12 +44,14 @@ class FillPlan(unittest.TestCase):
 
 class RealBulgeStaysWall(unittest.TestCase):
     def test_a_45mm_step_is_plastered_not_cut_out(self):
-        # scan 2026-11-18 10:01: a bulge with a ~45 mm sharp edge must stay in the plan
+        # scan 2026-11-18 10:01: a ~45 mm feature with a sharp edge must stay in the plan (it turned out
+        # to be a pilaster: since 2026-11-26 it is plastered as its own level, or -- if it is the
+        # larger part -- the lower part is filled up to it)
         h = np.zeros((150, 200))
         h[:, 100:] = 45.0
         p = FP.compute_fill_plan(h, 2.0, min_layer_mm=5.0)
         self.assertEqual(p["not_wall_cm2"], 0.0)
-        self.assertGreater(p["t_max_mm"], 45.0)
+        self.assertTrue(len(p["levels"]) == 2 or p["t_max_mm"] > 45.0, p["levels"])
 
 
 class Trajectory(unittest.TestCase):
@@ -174,6 +176,107 @@ class CornerRotation(unittest.TestCase):
 
     def test_three_degrees_is_three_degrees(self):
         self.assertAlmostEqual(SR.rotation_diff_deg((0, 0, 0, 180, 0, 90), (0, 0, 0, 180, 0, 93)), 3.0, places=6)
+
+
+class HeightmapOrientation(unittest.TestCase):
+    """+ = towards the camera and u = image-right, whichever way RANSAC's normal points (2026-11-26)."""
+
+    def cloud(self):
+        import open3d as o3d
+        rng = np.random.default_rng(0)
+        x, y = rng.uniform(-0.15, 0.15, 60000), rng.uniform(-0.1, 0.1, 60000)
+        z = np.full_like(x, 0.27)
+        bump = (x > 0.08) & (np.abs(y) < 0.05)                  # on the image RIGHT, 20 mm towards the camera
+        z[bump] -= 0.020
+        pc = o3d.geometry.PointCloud()
+        pc.points = o3d.utility.Vector3dVector(np.c_[x, y, z])
+        return pc
+
+    def test_bump_is_positive_and_on_the_right_for_both_normal_signs(self):
+        import wall_heightmap as WH
+        real_fit = WH.fit_reference_plane
+        for flip in (1, -1):
+            def fit(pcd, *a, flip=flip, **kw):
+                return tuple(flip * v for v in real_fit(pcd, *a, **kw))
+            WH.fit_reference_plane = fit
+            try:
+                hm = WH.compute_wall_heightmap(self.cloud())
+            finally:
+                WH.fit_reference_plane = real_fit
+            h = hm["heightmap_mm"]
+            right, left = np.nanmedian(h[:, -20:]), np.nanmedian(h[:, :20])
+            self.assertGreater(np.nanmax(h), 15.0, f"flip {flip}: the bump must be + (towards the camera)")
+            self.assertGreater(np.nanpercentile(h[:, -40:], 90), np.nanpercentile(h[:, :40], 90) + 10, f"flip {flip}: bump on the right")
+
+
+class ReferencePlane(unittest.TestCase):
+    def test_a_step_running_at_an_angle_does_not_tilt_the_reference(self):
+        """Two parallel levels, the step edge diagonal: the reference must be parallel to the levels
+        (scan 2026-11-26 04:28), not a diagonal through both."""
+        import open3d as o3d
+        import wall_heightmap as WH
+        rng = np.random.default_rng(1)
+        x, y = rng.uniform(-0.3, 0.3, 120000), rng.uniform(-0.18, 0.18, 120000)
+        edge = 0.05 + 0.25 * y                                   # diagonal step edge
+        z = 0.27 - 0.07 * x - np.where(x > edge, 0.035, 0.0)     # wall tilted 4 deg to the camera, +35 mm step
+        z = z + rng.normal(0, 0.0004, z.size)
+        pc = o3d.geometry.PointCloud()
+        pc.points = o3d.utility.Vector3dVector(np.c_[x, y, z])
+        a, b, c, d = WH.orient_plane_to_viewpoint(WH.fit_reference_plane(pc))
+        n = np.array([a, b, c]) / np.linalg.norm([a, b, c])
+        true = np.array([0.07, 0.0, 1.0])
+        true /= -np.linalg.norm(true)
+        self.assertLess(np.degrees(np.arccos(min(1.0, n @ true))), 0.5)
+
+
+class Levels(unittest.TestCase):
+    """A pilaster in front of the wall: each level plastered to its own plane (2026-11-26)."""
+
+    def pilaster(self):
+        u = np.arange(300)[None, :] * np.ones((150, 1))
+        rng = np.random.default_rng(2)
+        return np.clip((u - 180) * 3.0, 0, 38) + rng.normal(0, 0.3, (150, 300))   # right 40%: +38 mm, steep edge
+
+    def test_each_level_gets_its_own_plane(self):
+        p = FP.compute_fill_plan(self.pilaster(), 2.0, 5.0)
+        self.assertEqual(len(p["levels"]), 2)
+        self.assertAlmostEqual(p["levels"][1]["offset_mm"], 38.0, delta=2.0)
+        self.assertLess(p["t_max_mm"], 15.0)                 # not 43 mm: the wall is not buried to the pilaster face
+        self.assertGreater(p["edge_cm2"], 0.0)
+
+    def test_strokes_do_not_cross_the_edge_and_carry_their_surface(self):
+        import trajectory as TR
+        p = FP.compute_fill_plan(self.pilaster(), 2.0, 5.0)
+        tr = TR.plan_trajectory(p["thickness_mm"], (0, 600, 0, 300), 2.0, 60.0, 10.0, level_map=p["level_map"],
+                                level_surface_mm={L["n"]: L["target_offset_mm"] for L in p["levels"]})
+        strokes = [st for ps in tr["passes"] for st in ps["strokes"]]
+        self.assertEqual({st["level"] for st in strokes}, {1, 2})
+        for st in strokes:
+            us = [q[0] for q in st["pts"]]
+            self.assertTrue(max(us) < 375 or min(us) > 355, "a stroke crosses the pilaster edge at u = 360..385 mm")
+        surf = {st["level"]: st["surface_mm"] for st in strokes}
+        self.assertAlmostEqual(surf[2] - surf[1], 38.0, delta=3.0)
+
+
+class OtherSurface(unittest.TestCase):
+    def test_pilaster_behind_a_steep_edge_is_not_wall_but_a_gentle_bulge_is(self):
+        u = np.arange(300)[None, :] * np.ones((150, 1))
+        wall = np.zeros((150, 300))
+        pil = wall + np.clip((u - 280) * 3.0, 0, 47)            # +47 mm at the right edge, 70 deg ramp
+        hump = wall + 45 * np.exp(-((u - 150) / 40.0) ** 2)     # 45 mm bulge, gentle
+        p = FP.compute_fill_plan(pil, 2.0, 5.0)
+        self.assertGreater(p["not_wall_cm2"], 10)
+        self.assertLess(p["t_max_mm"], 10)                      # the wall itself is flat: ~ min layer
+        q = FP.compute_fill_plan(hump, 2.0, 5.0)
+        self.assertEqual(q["not_wall_cm2"], 0.0)
+        self.assertGreater(q["t_max_mm"], 40)
+
+    def test_a_wide_steep_step_of_the_wall_stays_wall(self):
+        u = np.arange(300)[None, :] * np.ones((150, 1))
+        step = np.clip((u - 160) * 3.0, 0, 45)                  # right 45% of the map 45 mm out, steep edge
+        p = FP.compute_fill_plan(step, 2.0, 5.0)
+        self.assertEqual(p["not_wall_cm2"], 0.0)
+        self.assertEqual(len(p["levels"]), 2)                  # kept, as its own level
 
 
 class ReachCheck(unittest.TestCase):

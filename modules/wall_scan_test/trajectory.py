@@ -36,7 +36,7 @@ BRIDGE_MM = 30.0                # a hole in the data this short inside a strip i
                                 # (interpolated thickness) instead of breaking the stroke
 WIDTHS_MM = (40.0, 60.0, 100.0)
 PASSES_MM = (5.0, 10.0, 20.0)
-TRAJ_VERSION = 1
+TRAJ_VERSION = 2
 
 
 def _block_means(t: np.ndarray, extent, cell_mm: float, v_lo: float, v_hi: float, u_edges: np.ndarray):
@@ -64,8 +64,36 @@ def _block_means(t: np.ndarray, extent, cell_mm: float, v_lo: float, v_hi: float
     return out, cover
 
 
-def _bridge_holes(lay: np.ndarray, max_len: int) -> np.ndarray:
-    """NaN runs of <= max_len samples between two samples that are laid -> linear interpolation."""
+def _sample_levels(level_map, extent, cell_mm: float, v_lo: float, v_hi: float, u_edges: np.ndarray) -> np.ndarray:
+    """Per sample: the wall level under it (fill_plan level_map: the majority level > 0),
+    0 = the edge between levels, -1 = no data. None map -> everything level 1."""
+    n = len(u_edges) - 1
+    if level_map is None:
+        return np.ones(n, dtype=int)
+    u0, _, v0, _ = extent
+    r0 = max(0, int(math.floor((v_lo - v0) / cell_mm)))
+    r1 = min(level_map.shape[0], int(math.ceil((v_hi - v0) / cell_mm)))
+    out = np.full(n, -1, dtype=int)
+    if r1 <= r0:
+        return out
+    band = level_map[r0:r1]
+    for i in range(n):
+        c0 = max(0, int(math.floor((u_edges[i] - u0) / cell_mm)))
+        c1 = min(level_map.shape[1], int(math.ceil((u_edges[i + 1] - u0) / cell_mm)))
+        if c1 <= c0:
+            continue
+        blk = band[:, c0:c1].ravel()
+        pos = blk[blk > 0]
+        if pos.size:
+            out[i] = int(np.bincount(pos).argmax())
+        elif (blk == 0).any():
+            out[i] = 0
+    return out
+
+
+def _bridge_holes(lay: np.ndarray, max_len: int, levels: np.ndarray = None) -> np.ndarray:
+    """NaN runs of <= max_len samples between two samples that are laid -> linear interpolation --
+    only over missing data (-1) on ONE level: never across the edge between two levels."""
     lay = lay.copy()
     i, n = 0, len(lay)
     while i < n:
@@ -75,7 +103,8 @@ def _bridge_holes(lay: np.ndarray, max_len: int) -> np.ndarray:
         j = i
         while j < n and not np.isfinite(lay[j]):
             j += 1
-        if 0 < i and j < n and j - i <= max_len and lay[i - 1] > MIN_LAY_MM and lay[j] > MIN_LAY_MM:
+        same = levels is None or (levels[i - 1] == levels[j] and np.isin(levels[i:j], (-1, levels[j])).all())             if 0 < i and j < n else False
+        if 0 < i and j < n and j - i <= max_len and lay[i - 1] > MIN_LAY_MM and lay[j] > MIN_LAY_MM and same:
             lay[i:j] = np.interp(np.arange(i, j), [i - 1, j], [lay[i - 1], lay[j]])
         i = j
     return lay
@@ -83,8 +112,11 @@ def _bridge_holes(lay: np.ndarray, max_len: int) -> np.ndarray:
 
 def plan_trajectory(thickness_mm: np.ndarray, extent_mm, cell_mm: float, width_mm: float = DEFAULT_WIDTH_MM,
                     pass_mm: float = DEFAULT_PASS_MM, speed_mm_s: float = DEFAULT_SPEED_MM_S,
-                    travel_mm_s: float = TRAVEL_SPEED_MM_S) -> dict:
-    """Returns dict(passes=[{"pass": k, "strokes": [{"v": mm, "pts": [[u, mm_to_lay], ...]}]}], + summary)."""
+                    travel_mm_s: float = TRAVEL_SPEED_MM_S, level_map=None, level_surface_mm=None) -> dict:
+    """Returns dict(passes=[{"pass": k, "strokes": [{"v": mm, "level": n, "surface_mm": mm,
+    "pts": [[u, mm_to_lay, share], ...]}]}], + summary). level_map / level_surface_mm (fill_plan):
+    a stroke never crosses the edge between two levels (a pilaster and the wall), and carries the
+    finished surface of its level (mm in front of the reference plane) -- the nozzle's standoff."""
     t = np.asarray(thickness_mm, dtype=np.float64)
     u0, u1, v0, v1 = (float(x) for x in extent_mm)
     n_rows = max(1, int(math.ceil((v1 - v0) / width_mm - 1e-6)))
@@ -95,8 +127,10 @@ def plan_trajectory(thickness_mm: np.ndarray, extent_mm, cell_mm: float, width_m
     rows = []
     for r in range(n_rows):
         lo = v0 + r * width_mm
-        rows.append((lo + 0.5 * width_mm, _block_means(t, (u0, u1, v0, v1), cell_mm, lo, lo + width_mm, u_edges)))
-    t_max = max((float(np.nanmax(T)) for _, (T, _c) in rows if np.isfinite(T).any()), default=0.0)
+        rows.append((lo + 0.5 * width_mm, _block_means(t, (u0, u1, v0, v1), cell_mm, lo, lo + width_mm, u_edges),
+                     _sample_levels(level_map, (u0, u1, v0, v1), cell_mm, lo, lo + width_mm, u_edges)))
+    t_max = max((float(np.nanmax(T)) for _, (T, _c), _l in rows if np.isfinite(T).any()), default=0.0)
+    surf = dict(level_surface_mm or {})
     n_pass = max(1, int(math.ceil(t_max / pass_mm - 1e-9))) if t_max > MIN_LAY_MM else 0
 
     passes = []
@@ -106,24 +140,31 @@ def plan_trajectory(thickness_mm: np.ndarray, extent_mm, cell_mm: float, width_m
     pos = None
     for k in range(n_pass):
         strokes = []
-        for ri, (v, (T, C)) in enumerate(rows):
+        for ri, (v, (T, C), LV) in enumerate(rows):
             lay = np.clip(T - k * pass_mm, 0.0, pass_mm)           # NaN stays NaN
-            lay = _bridge_holes(lay, int(BRIDGE_MM // SAMPLE_MM))
+            lay = _bridge_holes(lay, int(BRIDGE_MM // SAMPLE_MM), LV)
             on = np.isfinite(lay) & (lay > MIN_LAY_MM)
             segs, i = [], 0
             while i < len(on):
                 if not on[i]:
                     i += 1
                     continue
-                j = i
+                j = i + 1
+                lvl = LV[i] if LV[i] > 0 else None
                 while j < len(on) and on[j]:
+                    if LV[j] > 0 and lvl is not None and LV[j] != lvl:
+                        break                                       # the edge to another level: a new stroke
+                    if lvl is None and LV[j] > 0:
+                        lvl = LV[j]
                     j += 1
-                segs.append([[round(float(u_mid[q]), 1), round(float(lay[q]), 2), round(float(C[q]), 2)] for q in range(i, j)])
+                lvl = int(lvl or 1)
+                segs.append((lvl, [[round(float(u_mid[q]), 1), round(float(lay[q]), 2), round(float(C[q]), 2)]
+                                   for q in range(i, j)]))
                 i = j
             if ri % 2:                                              # serpentine: every other strip right -> left
-                segs = [s[::-1] for s in segs[::-1]]
-            for s in segs:
-                strokes.append(dict(v=round(v, 1), pts=s))
+                segs = [(lv, s[::-1]) for lv, s in segs[::-1]]
+            for lvl, s in segs:
+                strokes.append(dict(v=round(v, 1), level=lvl, surface_mm=surf.get(lvl), pts=s))
         for s in strokes:
             a = (s["pts"][0][0], s["v"])
             b = (s["pts"][-1][0], s["v"])
@@ -226,7 +267,10 @@ def trajectory_for_run(run_dir: str, min_layer_mm: float, width_mm: float = DEFA
             return out
     h, extent, cell = load_heightmap(run_dir)
     plan = compute_fill_plan(h, cell, min_layer_mm)
-    tr = plan_trajectory(plan["thickness_mm"], extent, cell, width_mm, pass_mm, speed_mm_s)
+    tr = plan_trajectory(plan["thickness_mm"], extent, cell, width_mm, pass_mm, speed_mm_s,
+                         level_map=plan.get("level_map"),
+                         level_surface_mm={L["n"]: L["target_offset_mm"] for L in plan.get("levels") or []})
+    tr["levels"] = plan.get("levels") or []
     tr.update(v=TRAJ_VERSION, min_layer_mm=float(min_layer_mm), extent_mm=[round(float(x), 1) for x in extent])
     save_trajectory_png(tr, plan["thickness_mm"], extent, os.path.join(run_dir, name + ".png"))
     with open(js, "w", encoding="utf-8") as f:

@@ -1508,25 +1508,6 @@ def _on_battery() -> bool:
 
 
 def _save_heightmap_png(hm: dict, path: str):
-    """Heightmap as a PNG for the panel (no window -- Agg backend)."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    h = hm["heightmap_mm"]
-    from report import wall_stats
-    s = wall_stats(h)
-    lim = float(np.nanpercentile(np.abs(h[np.isfinite(h)]), 98)) if np.isfinite(h).any() else 1.0
-    lim = max(lim, 0.5)
-    u0, u1, v0, v1 = hm["extent_mm"]
-    w_in = 8.0
-    h_in = max(3.0, min(10.0, w_in * (v1 - v0) / max(u1 - u0, 1.0) + 1.0))
-    fig, ax = plt.subplots(figsize=(w_in, h_in))
-    im = ax.imshow(h, extent=hm["extent_mm"], origin="lower", cmap="RdBu_r", vmin=-lim, vmax=lim,
-                   interpolation="nearest")
-    ax.set_title(f"std {s['std_mm']:.2f} mm   90%: {s['p05_mm']:+.1f} .. {s['p95_mm']:+.1f} mm")
-    ax.set_xlabel("вдоль стены, мм")
-    ax.set_ylabel("вверх, мм")
-    fig.colorbar(im, ax=ax, label="отклонение от плоскости, мм (+ к камере)")
-    fig.tight_layout()
-    fig.savefig(path, dpi=100)
-    plt.close(fig)
+    """Heightmap as a PNG for the panel (no window -- Agg backend); one picture code for scans and walls."""
+    from report import save_heightmap_png
+    save_heightmap_png(hm["heightmap_mm"], hm["extent_mm"], path)
