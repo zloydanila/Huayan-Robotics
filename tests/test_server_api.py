@@ -30,6 +30,11 @@ class ServerApi(unittest.TestCase):
             self.assertIn(name, server.ALLOWED_COMMANDS)
         self.assertEqual(server.COMMAND_ARGS["shift_area"], {"dx", "dy"})
 
+    def test_quicklink_commands_are_whitelisted(self):
+        for name in ("ql_lock", "ql_unlock"):
+            self.assertIn(name, server.ALLOWED_COMMANDS)
+            self.assertNotIn(name, server.COMMAND_ARGS)   # no arguments
+
     def test_fill_rejects_bad_run_names(self):
         for bad in ("..%2F..%2Fsecret", "20261118_082106/../x", "abc"):
             self.assertEqual(self.c.get(f"/rawshan/api/fill?run={bad}&layer=5").status_code, 404, bad)

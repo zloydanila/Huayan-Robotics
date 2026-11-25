@@ -260,6 +260,10 @@
     '     <span class="rs-seg" id="rs-speed"><button data-speed="5">5</button><button data-speed="20">20</button>' +
     '      <button data-speed="50">50 мм/с</button></span></div>' +
     '   </div>' +
+    '   <div class="rs-box"><div class="h">Инструмент (QuickLink)</div><div class="in"><div class="rs-row" style="margin:0">' +
+    '    <span class="rs-tag info" id="rs-ql-lock">—</span><span class="rs-muted" id="rs-ql-info"></span><span style="flex:1"></span>' +
+    '    <button class="rs-b small" data-ql="lock" id="rs-ql-take">Взять</button>' +
+    '    <button class="rs-b small" data-ql="unlock" id="rs-ql-drop">Отпустить</button></div></div></div>' +
     '   <div class="rs-box"><div class="h">Сообщения</div><div class="in" id="rs-msgs"></div></div>' +
     '  </div>' +
     '  <div class="rs-col">' +
@@ -619,6 +623,20 @@
     return fetch(API + "/cmd/" + cmd, opt).then(function () { if (!quiet) poll(); })["catch"](function () {});
   }
 
+  // QuickLink: both directions ask first (unlock drops whatever the arm is holding)
+  var qlBusyUntil = 0;
+  var QL_ASK = { lock: "Закрыть замок QuickLink (взять инструмент)?\nОтветная деталь должна быть прижата к замку.",
+                 unlock: "Открыть замок QuickLink (отпустить инструмент)?\nИнструмент упадёт, если его не держать или он не на стойке." };
+  root.addEventListener("click", function (e) {
+    var q = e.target.closest("[data-ql]");
+    if (!q || q.disabled) return;
+    var op = q.getAttribute("data-ql");
+    if (!window.confirm(QL_ASK[op])) return;
+    qlBusyUntil = Date.now() + 3000;   // the service may take up to 2 s to confirm
+    render();
+    send(op === "lock" ? "ql_lock" : "ql_unlock").then(function () { qlBusyUntil = 0; poll(); });
+  });
+
   root.addEventListener("click", function (e) {
     var b = e.target.closest("[data-cmd]");
     if (b && !b.disabled) send(b.getAttribute("data-cmd"));
@@ -753,6 +771,21 @@
     Object.defineProperty(o, "innerHTML", { set: function (h) { if (node.__rsHtml !== h) { node.__rsHtml = h; node.innerHTML = h; } } });
     return o;
   }
+  function renderQuickLink(s, busy) {
+    var q = ready_(s) ? s.quicklink : null, lk = $("rs-ql-lock"), wait = Date.now() < qlBusyUntil;
+    if (wait) tag(lk, "info", "выполняю…");
+    else if (!ready_(s)) tag(lk, "info", "робот не подключён");
+    else if (!q) tag(lk, "info", "читаю…");
+    else if (q.error) tag(lk, "err", "нет связи");
+    else tag(lk, q.locked ? "ok" : "warn", q.locked ? "замок закрыт" : "замок открыт");
+    guard($("rs-ql-info")).innerHTML = q && !q.error ? "питание " + (q.powered ? "есть" : "нет") + " · " + q.temp_c + " °C" :
+      q && q.error ? esc(q.error) : "";
+    var off = !ready_(s) || busy || wait || !!s.wall_step || s.state === "CALIBRATING";
+    $("rs-ql-take").disabled = off || !!(q && q.locked);
+    $("rs-ql-drop").disabled = off || !!(q && !q.error && !q.locked);
+    $("rs-ql-take").title = $("rs-ql-drop").title = busy ? "Сначала остановите руку" : "";
+  }
+  function ready_(s) { return s.status === "ready"; }
   function tag(node, cls, text) { node.className = "rs-tag " + cls; node.textContent = text; }
   function cm(mm) { return (mm / 10).toFixed(1) + " см"; }
   function fmtTime(s) { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2); }
@@ -1204,6 +1237,7 @@
       runDate(last.run) + "</span>" + (last.p05_mm != null ? '<span class="rs-muted">' + last.p05_mm + " … +" + last.p95_mm + " мм</span>" : "") +
       '<span style="flex:1"></span><button class="rs-b small primary" data-tab="results">Результаты &rarr;</button></div>' : "";
     renderResult(s);
+    renderQuickLink(s, busy);
     guard($("rs-msgs")).innerHTML = (s.messages || []).slice(-8).reverse().map(function (m) {
       return '<div class="rs-msg ' + m.level + '">' + m.t + "  " + String(m.text).replace(/</g, "&lt;") + "</div>";
     }).join("") || '<span class="rs-muted">—</span>';

@@ -39,6 +39,8 @@ for _p in (os.path.join(_MODULES, "ferret"), os.path.join(_MODULES, "ferret", "t
 from pyorbbecsdk import OBDepthPrecisionLevel  # noqa: E402
 from ferret_camera import FerretCamera  # noqa: E402
 from elfin_arm import ElfinArm, ElfinError  # noqa: E402
+from modbus_bridge import ModbusBridge  # noqa: E402
+from quicklink import QuickLink  # noqa: E402
 from standoff_safety import (  # noqa: E402
     center_distance_mm, check_protrusion, SafetyMonitor, StandoffController, Calibration, AXIS_NAMES,
     STATE_IDLE, STATE_CALIBRATING, STATE_READY, STATE_RUNNING, STATE_RECOVERING, STATE_AVOIDING, STATE_FAULT,
@@ -99,6 +101,7 @@ HEARTBEAT_TIMEOUT_S = 3.0  # no browser ping for this long while the service dri
 PREVIEW_EVERY_N_FRAMES = 3  # ~10fps preview
 PREVIEW_W = 480
 MOTION_STATES = (STATE_RUNNING, STATE_RECOVERING, STATE_AVOIDING)
+QL_POLL_S = 1.0  # QuickLink status (lock / power / temperature) re-read period, only while the arm stands still
 
 
 class RawshanService:
@@ -146,6 +149,9 @@ class RawshanService:
         self._shift = [0.0, 0.0]               # total "shift area" since the corners were marked (mm)
         self._confirm = None                   # pending long first move: dict(kind, dist_mm, until)
         self._resumable = None                 # interrupted scan that can be continued: dict(cp, run_dir, t0, plan)
+        self._ql: Optional[QuickLink] = None   # tool changer on the arm's RS485 (created on connect)
+        self._ql_state: Optional[dict] = None  # last read: dict(locked, powered, temp_c) or dict(error)
+        self._ql_next = 0.0
         self._update_snapshot(None, None, "")
 
     # --- public API (any thread) ------------------------------------------------
@@ -190,6 +196,7 @@ class RawshanService:
             try:
                 self._tick()
                 self._reach_tick()
+                self._ql_tick()
             except ElfinError as e:
                 self._fault(f"Ошибка робота: {e}")
             except Exception as e:  # never let the service thread die silently
@@ -347,6 +354,7 @@ class RawshanService:
             scan=self._scan_info(),
             result=self._result,
             heartbeat_age_s=round(time.monotonic() - self._last_heartbeat, 1),
+            quicklink=self._ql_state,
             messages=list(self._messages)[-12:],
         )
         with self._lock:
@@ -1171,6 +1179,7 @@ class RawshanService:
                 time.sleep(3.0)
                 self.arm = ElfinArm(self.host, self.port)
             self._msg("Робот подключён (рука стоит)")
+            self._ql, self._ql_state, self._ql_next = QuickLink(ModbusBridge(self.arm)), None, 0.0
             try:
                 self._arm_tcp = self.arm.read_cur_tcp()
                 self._joint_limits = self.arm.read_joint_limits()
@@ -1195,6 +1204,51 @@ class RawshanService:
             self._msg(f"Не удалось подключиться: {e}", "error")
             self._disconnect(keep_status=True)
 
+    # --- QuickLink tool changer ------------------------------------------------------
+
+    def _arm_moving(self) -> bool:
+        return (self._scan is not None or self._jog is not None or self.controller.state in MOTION_STATES
+                or self.controller.state == STATE_CALIBRATING or self.wall_cal.step in ("x", "y"))
+
+    def _ql_read(self):
+        try:
+            st = self._ql.read_status()
+            self._ql_state = dict(locked=bool(st.locked), powered=bool(st.powered), temp_c=st.temperature_c)
+        except ElfinError as e:   # no QuickLink on the bus / Modbus off: show it, never fault the arm over it
+            self._ql_state = dict(error=str(e))
+
+    def _ql_tick(self):
+        """Refresh the QuickLink status about once a second -- only while the arm stands still: each
+        Modbus read stalls this (control) loop for a moment, which a scan or a jog must not get."""
+        if self._ql is None or time.monotonic() < self._ql_next or self._arm_moving():
+            return
+        self._ql_next = time.monotonic() + QL_POLL_S
+        self._ql_read()
+
+    def _ql_switch(self, lock: bool):
+        self._require_ready()
+        if self._ql is None:
+            raise RuntimeError("QuickLink не создан -- переподключитесь")
+        if self._arm_moving():
+            raise RuntimeError("рука в движении -- сначала остановите её")
+        what = "Взять (закрыть замок)" if lock else "Отпустить (открыть замок)"
+        t0 = time.monotonic()
+        try:
+            # blocks this thread up to quicklink.CONFIRM_TIMEOUT_S (2 s): fine, the arm stands still
+            self._ql.lock() if lock else self._ql.unlock()
+        except ElfinError as e:
+            self._msg(f"{what}: не получилось -- {e}" + (". Деталь дошла до упора?" if lock else ""), "error")
+        else:
+            self._msg(f"{what}: готово за {time.monotonic() - t0:.1f} с")
+        self._ql_read()
+        self._ql_next = time.monotonic() + QL_POLL_S
+
+    def _cmd_ql_lock(self):
+        self._ql_switch(True)
+
+    def _cmd_ql_unlock(self):
+        self._ql_switch(False)
+
     def _cmd_disconnect(self):
         self._disconnect()
         self._msg("Отключено")
@@ -1217,6 +1271,7 @@ class RawshanService:
         except Exception:
             pass
         self.arm, self.cam = None, None
+        self._ql, self._ql_state = None, None
         if self.controller.state in MOTION_STATES:
             self.controller.state = STATE_READY
         if not keep_status:
