@@ -221,6 +221,13 @@ class OtherSurface(unittest.TestCase):
         self.assertEqual(q["not_wall_cm2"], 0.0)
         self.assertGreater(q["t_max_mm"], 40)
 
+    def test_a_wide_steep_step_of_the_wall_stays_wall(self):
+        u = np.arange(300)[None, :] * np.ones((150, 1))
+        step = np.clip((u - 160) * 3.0, 0, 45)                  # right 45% of the map 45 mm out, steep edge
+        p = FP.compute_fill_plan(step, 2.0, 5.0)
+        self.assertEqual(p["not_wall_cm2"], 0.0)
+        self.assertGreater(p["t_max_mm"], 40)                   # the low part gets plastered up to the step
+
 
 class ReachCheck(unittest.TestCase):
     """Reachability check before the arm moves (scan_region.reach_job / shift_job), on a fake IK."""

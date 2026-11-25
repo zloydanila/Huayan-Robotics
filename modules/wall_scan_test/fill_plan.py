@@ -28,7 +28,7 @@ TOP_PERCENTILE = 99.5           # "highest bump" ignoring the noisiest 0.5% of c
 EDGE_TRIM_MM = 8.0              # frame-edge depth is the noisiest -- drop a thin border of the map
 MAX_LAYER_MM = 30.0             # thicker than this -> usually two passes (gypsum), reported separately
 KG_PER_LITRE = 0.85             # gypsum plaster consumption ~8.5 kg/m2 per 10 mm (Rotband-like)
-PLAN_VERSION = 4                # bump when the maths changes -> cached fill_*.json are recomputed
+PLAN_VERSION = 5                # bump when the maths changes -> cached fill_*.json are recomputed
 NOT_WALL_MM = 50.0              # farther than this from the plane = not the wall (opening, object) -> excluded.
                                 # 15 mm (first try) cut away a REAL 45 mm bulge (scan 2026-11-18 10:01): real walls
                                 # deviate by several cm, which is exactly what plaster is for
@@ -37,6 +37,9 @@ OTHER_SURFACE_MM = 15.0         # a region this far off the wall, at the map edg
 OTHER_SURFACE_SLOPE = 1.0       # surface (inside corner, reveal, pilaster): median slope of its transition > 45 deg.
                                 # Scan 2026-11-26: a pilaster at the corner, +47 mm, transition slope 1.6 -> the plan
                                 # raised the whole wall 5 cm. A real 45 mm bulge (2026-11-18 10:01) rises at 0.2.
+OTHER_SURFACE_MAX_W_MM = 60.0   # ... and only a NARROW strip glimpsed at the edge: the pilaster was 38 mm wide, 2% of
+OTHER_SURFACE_MAX_FRAC = 0.10   # the map. Real steps of the wall are steep too, but 25-27 cm wide, 35-40% of the map
+                                # (2026-11-26 04:09, 2026-11-18 10:01 / 10:09) -- the area the operator chose: wall.
 
 
 def _clean(h: np.ndarray, cell_mm: float):
@@ -74,6 +77,9 @@ def _other_surfaces(h: np.ndarray, mask: np.ndarray, cell_mm: float) -> np.ndarr
             comp = lab == k
             if st[k, cv2.CC_STAT_AREA] < 20 or not (comp & border).any():
                 continue
+            narrow = min(st[k, cv2.CC_STAT_WIDTH], st[k, cv2.CC_STAT_HEIGHT]) * cell_mm <= OTHER_SURFACE_MAX_W_MM
+            if not narrow or st[k, cv2.CC_STAT_AREA] > OTHER_SURFACE_MAX_FRAC * mask.sum():
+                continue                                # a big part of the scanned area: a step of the wall itself
             zone = cv2.dilate(comp.astype(np.uint8), np.ones((2 * near + 1,) * 2, np.uint8)) > 0
             trans = mask & zone & (off > 3.0) & ~comp
             if not trans.any() or float(np.median(slope[trans])) <= OTHER_SURFACE_SLOPE:

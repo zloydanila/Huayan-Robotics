@@ -46,21 +46,42 @@ def save_heightmap_png(heightmap_mm: np.ndarray, extent_mm, path: str, cell_mm: 
         other = np.zeros_like(wall)
         s = dict(std_mm=float("nan"), p05_mm=float("nan"), p95_mm=float("nan"))
     vals = h[wall] if wall.any() else h[np.isfinite(h)]
-    lim = max(float(np.percentile(np.abs(vals - np.median(vals)), 98)) if vals.size else 1.0, 0.5)
+    # separate scales below / above the plane: 5 mm dips and a 45 mm step both get the full colour range
+    lo = min(float(np.percentile(vals, 0.5)) if vals.size else -1.0, -0.5)
+    hi = max(float(np.percentile(vals, 99.5)) if vals.size else 1.0, 0.5)
     u0, u1, v0, v1 = extent_mm
     w_in = 8.0
     h_in = max(3.0, min(10.0, w_in * (v1 - v0) / max(u1 - u0, 1.0) + 1.0))
     fig, ax = plt.subplots(figsize=(w_in, h_in))
-    im = ax.imshow(np.where(other, np.nan, h), extent=extent_mm, origin="lower", cmap="RdBu_r", vmin=-lim, vmax=lim,
+    shown = np.where(other, np.nan, h)
+    scaled = np.where(shown < 0, shown / -lo, shown / hi)          # -1 .. 0 .. +1, each side its own mm range
+    im = ax.imshow(np.clip(scaled, -1, 1), extent=extent_mm, origin="lower", cmap="RdBu_r", vmin=-1, vmax=1,
                    interpolation="nearest")
     if other.any():
         ax.imshow(np.where(other, 1.0, np.nan), extent=extent_mm, origin="lower", cmap="Greys", vmin=0, vmax=2.5,
                   interpolation="nearest")
+    # contour lines: the shape (a tilted step, a slope) is readable even where the colour saturates
+    span = hi - lo
+    step = next(x for x in (0.5, 1, 2, 5, 10, 20, 50) if span / x <= 14)
+    import cv2
+    sm = cv2.GaussianBlur(np.where(np.isfinite(shown), shown, 0).astype(np.float32), (0, 0), 2.0)
+    wt = cv2.GaussianBlur(np.isfinite(shown).astype(np.float32), (0, 0), 2.0)
+    sm = np.where(np.isfinite(shown) & (wt > 0.5), sm / np.maximum(wt, 1e-6), np.nan)
+    levels = np.arange(np.ceil(lo / step) * step, hi + 1e-9, step)
+    levels = levels[np.abs(levels) > 1e-9]
+    if len(levels):
+        ny, nx = h.shape
+        xs = np.linspace(u0, u1, nx)
+        ys = np.linspace(v0, v1, ny)
+        cs = ax.contour(xs, ys, sm, levels=levels, colors="k", linewidths=0.5, alpha=0.55)
+        ax.clabel(cs, fmt=lambda x: f"{x:+g}", fontsize=7, inline=True)
     ax.set_title(f"{title_prefix}std {s['std_mm']:.2f} mm   90%: {s['p05_mm']:+.1f} .. {s['p95_mm']:+.1f} mm"
-                 + ("   (серое — не стена)" if other.any() else ""))
+                 + ("   (серое — не стена)" if other.any() else "") + f"\nлинии через {step:g} мм", fontsize=10)
     ax.set_xlabel("вдоль стены, мм")
     ax.set_ylabel("вверх, мм")
-    fig.colorbar(im, ax=ax, label="отклонение от плоскости, мм (+ к камере)")
+    cb = fig.colorbar(im, ax=ax, label="отклонение от плоскости, мм (+ к камере)")
+    cb.set_ticks([-1, -0.5, 0, 0.5, 1])
+    cb.set_ticklabels([f"{lo:+.1f}", f"{lo / 2:+.1f}", "0", f"{hi / 2:+.1f}", f"{hi:+.1f}"])
     fig.tight_layout()
     fig.savefig(path, dpi=100)
     plt.close(fig)
