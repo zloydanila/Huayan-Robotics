@@ -1,9 +1,10 @@
 """QuickLink tool-changer control, reached through Elfin's RS485 Modbus
-bridge (modbus_bridge.py) -- not a direct serial/pyserial connection, unlike
-vendor/quicklink-sdk/handsfree_quick_link/demo/python/quick_link_driver.py,
-which talks to QuickLink over its own USB/COM port. Register map and
-semantics below are taken from that reference driver (same vendor device,
-same Modbus register layout) -- only the transport differs here.
+bridge (modbus_bridge.py) -- not a direct serial/pyserial connection. The
+register map and semantics follow the vendor's QuickLink SDK
+(handsfree_quick_link: README + demo/python/quick_link_driver.py, which talks
+to QuickLink over its own USB/COM port) -- that SDK is NOT in this repo's
+vendor/ (open item, PROJECT_LOG 2026-11-25); everything below that matters
+was confirmed on the robot. Report and memory map: ql.md in the repo root.
 
 Register map (vendor README section 6), confirmed on the robot 2026-11-25,
 firmware 1.1, slave id 1 (modules/elfin/tests/quicklink_probe.py + a dump of

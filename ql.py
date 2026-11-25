@@ -1,3 +1,8 @@
+r"""Ручная проверка QuickLink на железе: lock, затем unlock, с замером времени.
+ВНИМАНИЕ: переключает замок -- держать ответную деталь у замка.
+Запускать из корня репо (пути относительные):
+    .\.venv\Scripts\python.exe ql.py
+Подробности -- ql.md."""
 import os, sys, time
 from types import SimpleNamespace
 sys.path.insert(0, os.path.join("vendor", "elfin-sdk"))

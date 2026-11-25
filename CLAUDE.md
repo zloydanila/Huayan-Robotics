@@ -1,4 +1,4 @@
-﻿# CLAUDE.md — Rawshan
+# CLAUDE.md — Rawshan
 
 Контекст и структура проекта для будущих сессий Claude Code.
 

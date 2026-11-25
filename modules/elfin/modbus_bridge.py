@@ -13,12 +13,12 @@ write multiple holding registers -- not just holding-register codes. This
 module exposes that full range (coils + holding registers), not just the
 registers the method name implies.
 
-Not yet confirmed on real hardware: whether Elfin's controller actually
-relays a coil function code (0x01/0x05) correctly to a downstream RS485
-slave, as opposed to silently rejecting/misinterpreting it -- the claim
-above is from CPS.py's own docstring, not from a live test against
-QuickLink. First call through this bridge against real hardware should
-treat that as the thing being verified, not an already-confirmed fact.
+Confirmed on real hardware (2026-11-25, QuickLink): the controller does relay
+coil function codes -- 0x01 read coil and 0x05 write single coil work, as do
+0x02 / 0x03. Coil writes must use 0xFF00 / 0x0000 (write_coil() does); a slave
+that answers too slowly makes the controller report 40062 even though the
+write took effect -- see quicklink.py for how that is handled. An address the
+slave doesn't have comes back as 40063.
 
 Only one device (QuickLink) is known to be on this bus today -- no request
 queue/locking here. HRIF_*'s underlying sendAndRecv is a blocking

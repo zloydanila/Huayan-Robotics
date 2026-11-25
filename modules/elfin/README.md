@@ -32,8 +32,14 @@ P-регулятор коррекции, что делать при потере
 ```
 modules/elfin/
 ├── elfin_arm.py     ← МОДУЛЬ: ElfinArm (connect/bring-up/read_tcp_pose/move_rel_tcp_axis/stop)
+├── modbus_bridge.py ← Modbus RTU по RS485 на конце руки через контроллер (coil + регистры)
+├── quicklink.py     ← смена инструмента QuickLink: lock/unlock/power, состояние, температура
+│                      (отчёт проверки на железе и карта памяти — ql.md в корне репо;
+│                       тесты без железа — tests/test_quicklink.py в корне репо)
 ├── README.md           (этот файл)
-└── tests/              — испытательные проги (пока пусто)
+└── tests/
+    ├── ik_probe.py
+    └── quicklink_probe.py — проба QuickLink только на чтение (замок не переключает)
 ```
 
 ## API (`elfin_arm.py`)
