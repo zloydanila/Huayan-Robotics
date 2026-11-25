@@ -40,6 +40,8 @@ RESULT_FILE = os.path.join(HERE, "hand_eye.json")
 MIN_CORNERS = 40
 MAX_ERR_PX = 0.6
 STILL_MM, STILL_DEG = 0.05, 0.02     # two flange readings 0.3 s apart must agree this well
+TILT_GOOD_DEG = 18.0   # a pose counts for its side only if the board is tilted this much TO THE CAMERA
+TILT_NEED = 2          # ... and every side (left / right / up / down) needs this many such poses
 RPY_TOL_DEG = 0.5    # our RX/RY/RZ -> R vs the controller's quaternion. The controller rounds the quaternion
                      # to 3 decimals = up to ~0.06 deg (measured 0.0647 on 2026-11-26); a WRONG angle order
                      # is off by tens of degrees -- 0.5 deg separates the two with room to spare
@@ -127,6 +129,24 @@ def read_flange_still(cps):
     return f2, joints
 
 
+def tilt_coverage(board_poses):
+    """How many kept poses have the board tilted >= TILT_GOOD_DEG to the camera, per side
+    (L/R/U/D by the board normal in the camera frame). Rotating about the camera's own axis does
+    NOT tilt the board -- 2026-11-26: two runs with 'tilts' of the flange gave 2-17 deg to the
+    camera, color<->depth unsolvable and hand-eye 5 mm apart between the runs."""
+    cov = {"L": 0, "R": 0, "U": 0, "D": 0}
+    for T in board_poses:
+        n = np.asarray(T)[:3, 2]
+        n = n if n[2] < 0 else -n                     # towards the camera
+        if np.degrees(np.arccos(min(1.0, -n[2]))) < TILT_GOOD_DEG:
+            continue
+        if abs(n[0]) >= abs(n[1]):
+            cov["R" if n[0] > 0 else "L"] += 1
+        else:
+            cov["D" if n[1] > 0 else "U"] += 1
+    return cov
+
+
 def depth_on_board(depth_mm, T_cam_board, ci):
     """Share of the board's middle that has depth -- rough (color pose projected with the depth
     intrinsics, the sensors are a few cm apart), enough to say "depth sees it" or not."""
@@ -169,7 +189,19 @@ def solve_run(run, drop=()):
     return X, S.residuals(X, F, C), [i + 1 for i in keep]
 
 
-def report(X, res, numbers):
+def rotation_spread_deg(flange_Ts):
+    """Spread of the flange orientations, deg, per principal axis (smallest last)."""
+    rv = np.array([S.log_rot(flange_Ts[0][:3, :3].T @ F[:3, :3]) for F in flange_Ts]) * 180 / np.pi
+    return np.linalg.svd(rv - rv.mean(axis=0), compute_uv=False) / np.sqrt(len(rv))
+
+
+def report(X, res, numbers, flange_Ts=None):
+    if flange_Ts is not None:
+        sp = rotation_spread_deg(flange_Ts)
+        if sp[1] < 10.0:
+            print(f"\nВНИМАНИЕ: позы мало отличаются поворотом ({sp.round(1).tolist()}° по осям, нужно >= 10 по двум): "
+                  "маленький разброс ниже обманчив -- положение камеры вдоль одной оси определено плохо. "
+                  "Нужны наклоны доски к камере 20-30° во все стороны.")
     t = X[:3, 3]
     print(f"\nКамера на фланце (T_flange_cam): сдвиг X={t[0]:.1f} Y={t[1]:.1f} Z={t[2]:.1f} мм, "
           f"{np.linalg.norm(t):.1f} мм от центра фланца")
@@ -242,6 +274,11 @@ def collect():
                 cv2.putText(show, f"depth on board {share * 100:.0f}% {'OK' if ok_d else '- move closer (< 32 cm)'}"
                             f"   dist {r[0][2, 3] / 10:.0f} cm   tilt {tilt:.0f} deg", (20, 120),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 0) if ok_d else (0, 0, 255), 2)
+            cov = tilt_coverage([np.array(p["T_cam_board"]) for p in run["poses"]])
+            done = all(v >= TILT_NEED for v in cov.values())
+            cv2.putText(show, f"tilts >= {TILT_GOOD_DEG:.0f} deg kept: " + "  ".join(f"{k} {v}" for k, v in cov.items())
+                        + ("   ENOUGH" if done else f"   (need {TILT_NEED} each)"), (20, 160),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 0) if done else (0, 200, 255), 2)
             if msg and time.time() - msg_t < 3:
                 cv2.putText(show, msg, (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 128, 255), 2)
             cv2.imshow(win, show)
@@ -294,7 +331,7 @@ def solve_and_save(folder, drop=()):
         X, res, numbers = solve_run(run, drop)
     except ValueError as e:
         sys.exit(f"Не решается: {e}")
-    report(X, res, numbers)
+    report(X, res, numbers, [pose_to_T(run["poses"][i - 1]["flange"]) for i in numbers])
     S.save(RESULT_FILE, X, res, len(numbers))
     print(f"\nСохранено: {RESULT_FILE}  (позы {numbers})")
     import color_depth as CD
