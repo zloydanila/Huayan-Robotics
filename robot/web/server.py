@@ -301,6 +301,7 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
             return JSONResponse({"error": str(e)}, status_code=500)
         return JSONResponse(dict(out, png_url=base + out["png"], json_url=base + out["json"]),
                             headers={"Cache-Control": "no-store"})
+
     @app.get("/rawshan/api/surface")
     async def api_surface(run: str = "", wall: str = "", layer: float = 5.0):
         """Thinned heightmap + fill plan + small-detail map of a scan or a wall for the 3D view."""
@@ -325,6 +326,7 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
             log.exception("surface failed")
             return JSONResponse({"error": str(e)}, status_code=400)
         return JSONResponse(out, headers={"Cache-Control": "no-store"})
+
     @app.get("/rawshan/api/relief")
     async def api_relief(run: str = "", wall: str = ""):
         """Small-detail map (big shape removed) of a scan or a wall; cached as relief.png."""

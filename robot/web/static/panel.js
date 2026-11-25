@@ -32,6 +32,8 @@
   try { jogSpeed = +localStorage.getItem("rawshan.jog.speed") || 20; } catch (e) {}
   var mapMode = "shape";                              // heightmap view: "shape" (whole wall) | "detail" (small defects)
   try { mapMode = localStorage.getItem("rawshan.map.mode") === "detail" ? "detail" : "shape"; } catch (e) {}
+  var view3d = null, loading3d = null;              // 3D heightmap view (wall3d.js; three.js loaded on first use)
+  var layer3d = "height", exag3d = { height: 10, thickness: 10, relief: 30 };
   var fillLayer = 5, shownRun = null, fillKey = "";   // plaster plan: min layer (mm), scan picked in history
   var tab = "scan", newResult = false;                // page tab: "scan" | "results"
   try { fillLayer = +localStorage.getItem("rawshan.fill.layer") || 5; } catch (e) {}
@@ -466,6 +468,7 @@
     });
     if (tab === "results") { newResult = false; loadRuns(); }
     if (tab === "wall") { loadRuns(); loadWalls(); }
+    if (mapMode === "3d" && tab !== "scan") showMap(tab === "wall" ? "rs-wmap" : "rs-map");   // the 3D view lives in one tab at a time
     $("rs-new").classList.toggle("on", newResult);
   }
 
@@ -647,6 +650,15 @@
       try { localStorage.setItem("rawshan.map.mode", mapMode); } catch (x) {}
       showMap(tab === "wall" ? "rs-wmap" : "rs-map");
     }
+    var l3 = e.target.closest("[data-layer3d]");
+    if (l3 && view3d) {
+      layer3d = l3.getAttribute("data-layer3d");
+      page.querySelectorAll("[data-layer3d]").forEach(function (b) { b.classList.toggle("on", b === l3); });
+      view3d.setLayer(layer3d);
+      view3d.setExaggeration(exag3d[layer3d]);
+      var sl = page.querySelector("[data-exag3d]");
+      if (sl) sl.value = exag3d[layer3d];
+    }
     var rp = e.target.closest("[data-report]");
     if (rp) { e.preventDefault(); window.open(API + "/report?" + rp.getAttribute("data-report") + "&layer=" + fillLayer, "_blank"); }
     var tb = e.target.closest("[data-tab]");
@@ -658,6 +670,12 @@
       if (btn.disabled) return;
       if (Date.now() < autoArmUntil) { autoArmUntil = 0; send("auto_calibrate"); }
       else { autoArmUntil = Date.now() + 5000; render(); setTimeout(render, 5100); }
+    }
+  });
+  root.addEventListener("input", function (e) {
+    if (e.target.hasAttribute && e.target.hasAttribute("data-exag3d") && view3d) {
+      exag3d[layer3d] = +e.target.value;
+      view3d.setExaggeration(exag3d[layer3d]);
     }
   });
 
@@ -861,12 +879,61 @@
   }
   function mapModeSeg() {
     return '<span class="rs-seg"><button data-mapmode="shape"' + (mapMode === "shape" ? ' class="on"' : "") + '>вся форма</button>' +
-      '<button data-mapmode="detail"' + (mapMode === "detail" ? ' class="on"' : "") + '>мелкие неровности</button></span>';
+      '<button data-mapmode="detail"' + (mapMode === "detail" ? ' class="on"' : "") + '>мелкие неровности</button>' +
+      '<button data-mapmode="3d"' + (mapMode === "3d" ? ' class="on"' : "") + '>3D</button></span>';
+  }
+  // --- 3D view of the heightmap (wall3d.js + three.js r147, loaded on first use) ---
+  function load3d() {
+    if (window.RawshanWall3D && window.THREE && THREE.OrbitControls) return Promise.resolve();
+    if (loading3d) return loading3d;
+    function one(src) {
+      return new Promise(function (ok, bad) {
+        var s = document.createElement("script");
+        s.src = "/rawshan/static/" + src;
+        s.onload = ok;
+        s.onerror = function () { bad(new Error(src)); };
+        document.head.appendChild(s);
+      });
+    }
+    loading3d = one("vendor/three/three.min.js")
+      .then(function () { return one("vendor/three/OrbitControls.js"); })
+      .then(function () { return one("wall3d.js"); })["catch"](function (e) { loading3d = null; throw e; });
+    return loading3d;
+  }
+  function seg3d() {
+    return '<span class="rs-seg">' + [["height", "высоты"], ["thickness", "штукатурка"], ["relief", "мелкие"]].map(function (l) {
+      return '<button data-layer3d="' + l[0] + '"' + (l[0] === layer3d ? ' class="on"' : "") + ">" + l[1] + "</button>";
+    }).join("") + "</span>";
+  }
+  function show3d(id) {
+    var box = $(id), key = box.getAttribute("data-src") + "&layer=" + fillLayer;
+    box.setAttribute("data-3d", key);
+    box.innerHTML = '<div class="rs-row" style="margin:0 0 8px">' + seg3d() + '<span style="flex:1"></span>' +
+      '<span class="rs-muted">рельеф ×</span><input type="range" min="1" max="50" step="1" value="' + exag3d[layer3d] +
+      '" data-exag3d style="width:110px"></div>' +
+      '<div data-view3d><div class="rs-muted" style="padding:20px">Загружаю 3D…</div></div>' +
+      '<div class="rs-muted" style="margin-top:4px">Левая кнопка мыши — вращать, колесо — приблизить, правая — сдвинуть. ' +
+      "Высота усилена, чтобы миллиметры были видны глазом.</div>";
+    Promise.all([load3d(), fetch(API + "/surface?" + key, { cache: "no-store" }).then(function (x) { return x.json(); })])
+      .then(function (res) {
+        var d = res[1], b = $(id);
+        if (!b || b.getAttribute("data-3d") !== key || mapMode !== "3d") return;
+        var host = b.querySelector("[data-view3d]");
+        if (d.error) { host.innerHTML = '<div class="rs-err" style="padding:20px">' + esc(d.error) + "</div>"; return; }
+        if (view3d) view3d.dispose();
+        view3d = RawshanWall3D.mount(host, d, { layer: layer3d, exaggeration: exag3d[layer3d], height: 360 });
+      })["catch"](function () {
+        var b = $(id);
+        if (b && b.getAttribute("data-3d") === key) b.querySelector("[data-view3d]").innerHTML =
+          '<div class="rs-err" style="padding:20px">Не удалось открыть 3D</div>';
+      });
   }
   function showMap(id) {
     var box = $(id);
     if (!box) return;
     page.querySelectorAll("[data-mapmode]").forEach(function (b) { b.classList.toggle("on", b.getAttribute("data-mapmode") === mapMode); });
+    if (view3d) { view3d.dispose(); view3d = null; }   // one WebGL view at a time
+    if (mapMode === "3d") { show3d(id); return; }
     if (mapMode === "shape") {
       var u = box.getAttribute("data-shape");
       box.innerHTML = '<a href="' + u + '" target="_blank" rel="noopener"><img src="' + u + '" alt=""></a>' +

@@ -5,12 +5,28 @@ import math
 import numpy as np
 
 MAX_CELLS = 250
+RELIEF_RIM_MM = 10.0   # small-detail layer: cells this close to the scan border are dropped (edge spikes)
 
 
 def thin_step(shape, max_cells: int = MAX_CELLS) -> int:
     """Every k-th cell so that the longer side has at most max_cells cells (k >= 1)."""
     longest = max(shape)
     return max(1, math.ceil(longest / max_cells))
+
+
+def erode(mask: np.ndarray, n: int) -> np.ndarray:
+    """True only where the cell and all cells within n steps (4-neighbourhood, repeated) are True."""
+    m = np.asarray(mask, dtype=bool).copy()
+    for _ in range(n):
+        e = m.copy()
+        e[1:, :] &= m[:-1, :]
+        e[:-1, :] &= m[1:, :]
+        e[:, 1:] &= m[:, :-1]
+        e[:, :-1] &= m[:, 1:]
+        e[0, :] = e[-1, :] = False
+        e[:, 0] = e[:, -1] = False
+        m = e
+    return m
 
 
 def thin(a: np.ndarray, step: int) -> np.ndarray:
@@ -59,10 +75,13 @@ def surface_for_folder(folder: str, layer_mm: float = 5.0) -> dict:
     """Scan or wall folder (with heightmap.npz or stitched.ply) -> surface_payload,
     with the fill plan for the given minimum layer and the small-detail map."""
     from fill_plan import load_heightmap, compute_fill_plan
-    from relief import local_relief
+    from relief import local_relief, EDGE_MM
     h, extent, cell = load_heightmap(folder)
     thickness = compute_fill_plan(h, cell, layer_mm)["thickness_mm"]
     relief = local_relief(h, cell)
+    relief = np.where(np.abs(relief) > EDGE_MM, np.nan, relief)   # same edge cut as the 2D map (relief.py)
+    # the running median is one-sided near the scan border -> spikes there; drop a thin rim of the detail layer
+    relief = np.where(erode(np.isfinite(h), max(1, int(round(RELIEF_RIM_MM / cell)))), relief, np.nan)
     out = surface_payload(h, extent, cell, thickness=thickness, relief=relief)
     out["layer_mm"] = float(layer_mm)
     return out
