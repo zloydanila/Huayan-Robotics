@@ -229,6 +229,22 @@ class ElfinArm:
         vals = [float(v) for v in result[0:12]]
         return tuple(vals[6:12]), tuple(vals[0:6])
 
+    def read_joint_max_vel(self) -> tuple:
+        """Max joint speeds (deg/s) set on the controller (HRIF_ReadJointMaxVel)."""
+        result = []
+        self._check(self.cps.HRIF_ReadJointMaxVel(self.box_id, self.rbt_id, result), "ReadJointMaxVel")
+        return tuple(float(v) for v in result[0:6])
+
+    def read_safety_space(self) -> dict:
+        """The Cartesian space the controller keeps the TCP in: dict(xyz_min, xyz_max, planes).
+        xyz from HRIF_ReadMaxRange (result[12:15] max, [18:21] min) -- +-1800 mm on our robot
+        (2026-11-23, safety_probe.py), beyond its reach. planes: the pendant's safe planes -- none
+        are set on our robot (ReadSafePlaneList is empty), so their format is unknown: left empty."""
+        result = []
+        self._check(self.cps.HRIF_ReadMaxRange(self.box_id, self.rbt_id, result), "ReadMaxRange")
+        v = [float(x) for x in result[0:24]]
+        return dict(xyz_max=tuple(v[12:15]), xyz_min=tuple(v[18:21]), planes=[])
+
     def inverse_kin(self, pose, seed_joints, tcp=None):
         """Joints [J1..J6] (deg) that put the TCP at `pose` [X,Y,Z,Rx,Ry,Rz] (base frame, like
         read_tcp_pose / move_to_pose), on the branch nearest `seed_joints`; None if the

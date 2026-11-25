@@ -256,6 +256,30 @@ class ReachCheck(unittest.TestCase):
         self.assertEqual((done, len(calls)), (1, 2))          # + the solve at the start pose
         self.assertGreater(total, 6)
 
+    def test_joint_speed_against_the_controller_limit(self):
+        # J4 turns 0.3 deg per mm (below the jump check): at the scan's 100 mm/s that is 30 deg/s
+        def ik(pose, seed):
+            return (0.0, 0.0, 0.0, pose[0] * 0.3, 60.0, 0.0)
+        run = lambda vmax: SR.run_job(SR.reach_job(self.plan(), ik, (0, 0, 0, 180, 0, 90), [0] * 6,
+                                                   joint_vmax=(vmax,) * 6, speeds=(30.0, 100.0)))
+        self.assertEqual(run(180.0).worst, "ok")              # 17% of 180 deg/s
+        slow = run(25.0)                                       # 120% of 25 deg/s
+        self.assertEqual(slow.worst, "bad")
+        self.assertTrue(any("J4" in p.reason and "скорости" in p.reason for p in slow.points))
+        self.assertGreater(slow.to_dict()["max_speed_pct"], 100)
+
+    def test_cartesian_range_and_safe_plane(self):
+        ik = self.ik_factory(lambda p: 60.0)
+        start = (0, 0, 0, 180, 0, 90)
+        box = dict(xyz_min=(-1800, -1800, -1800), xyz_max=(150, 1800, 1800))     # X ends at 150: the 3rd column is out
+        rep = SR.run_job(SR.reach_job(self.plan(), ik, start, [0] * 6, space=box))
+        self.assertEqual(rep.points[2].status, "bad")
+        self.assertIn("рабочей зоны", rep.points[2].reason)
+        plane = dict(planes=[dict(name="пол", p=(0, 0, 50), n=(0, 0, -1))])       # allowed: z <= 50
+        rep = SR.run_job(SR.reach_job(self.plan(), ik, start, [0] * 6, space=plane))
+        self.assertEqual([p.status for p in rep.points if p.row == 1], ["bad"] * 3)
+        self.assertIn("пол", rep.points[3].reason)
+
 
 
 class LiveProbe(unittest.TestCase):

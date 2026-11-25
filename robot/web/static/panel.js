@@ -736,35 +736,27 @@
   document.addEventListener("visibilitychange", function () { if (document.hidden) stopJog(); });
 
   // --- rendering -----------------------------------------------------------------------------
-  // Which way along the wall the arm can go from here (service: live_reach, ~2 times a second):
-  // a strip on that edge of the camera picture -- green / orange / red -- and the wrist angle J5.
+  // Which way along the wall the arm can go from here (service: live_reach): the service paints a strip
+  // on that edge of the camera picture -- green / orange / red -- and the wrist angle J5.
   var EDGE_WORD = { right: "вправо", left: "влево", up: "вверх", down: "вниз" };
-  function camRect() {
-    var img = $("rs-img"), w = img.clientWidth, h = img.clientHeight, nw = img.naturalWidth, nh = img.naturalHeight;
-    if (!nw || !nh || !w || !h) return null;
-    var k = Math.min(w / nw, h / nh), cw = nw * k, ch = nh * k;   // the picture inside object-fit:contain
-    return { x: img.offsetLeft + (w - cw) / 2, y: img.offsetTop + (h - ch) / 2, w: cw, h: ch };
-  }
   function renderLiveReach(lv) {
-    var r = lv ? camRect() : null, col = { ok: C.green, warn: C.orange, bad: C.red };
-    ["right", "left", "up", "down"].forEach(function (d) {
-      var el = $("rs-edge-" + d), st = lv && lv.dirs ? lv.dirs[d] : null;
-      if (!r || !st) { el.style.display = "none"; return; }
-      var t = st.s === "ok" ? 4 : 10;
-      var box = d === "right" ? [r.x + r.w - t, r.y, t, r.h] : d === "left" ? [r.x, r.y, t, r.h] :
-        d === "up" ? [r.x, r.y, r.w, t] : [r.x, r.y + r.h - t, r.w, t];
-      el.style.cssText = "display:block;left:" + box[0] + "px;top:" + box[1] + "px;width:" + box[2] + "px;height:" + box[3] +
-        "px;background:" + col[st.s] + ";opacity:" + (st.s === "ok" ? 0.6 : 0.9);
-      el.title = "10 см " + EDGE_WORD[d] + ": " + (st.why || "можно");
-    });
-    var b = $("rs-camj5");
-    if (!lv || lv.j5 == null) { b.style.display = "none"; return; }
-    b.style.display = "block";
-    b.style.color = lv.here.s === "ok" ? "#fff" : col[lv.here.s];
-    b.textContent = "J5 " + Math.round(lv.j5) + "°" +
-      (lv.here.s === "bad" ? " — сингулярность" : lv.here.s === "warn" ? " — близко к сингулярности" : "");
-    b.title = lv.here.why || "запястье далеко от сингулярности";
+    // the edges and J5 are drawn by the service straight into the camera picture (always on its edges,
+    // as fresh as the video); here only the reasons, as the picture's tooltip
+    ["right", "left", "up", "down"].forEach(function (d) { var el = $("rs-edge-" + d); if (el) el.style.display = "none"; });
+    var b = $("rs-camj5"); if (b) b.style.display = "none";
+    var img = $("rs-img");
+    if (!img) return;
+    var t = "";
+    if (lv && lv.dirs) {
+      t = ["right", "left", "up", "down"].map(function (d) {
+        var st = lv.dirs[d];
+        return st ? "10 см " + EDGE_WORD[d] + ": " + (st.why || "можно") : "";
+      }).filter(Boolean).join("\n");
+      if (lv.here && lv.here.why) t = "здесь: " + lv.here.why + "\n" + t;
+    }
+    if (img.title !== t) img.title = t;
   }
+
 
   function guard(node) {
     var o = {};
