@@ -687,7 +687,7 @@
     if (td) {
       var q = {};
       td.getAttribute("data-trajdry").split("&").forEach(function (kv) { var a = kv.split("="); q[a[0]] = decodeURIComponent(a[1] || ""); });
-      send("traj_dry", { run: q.run, layer: +q.layer, width: +q.width, pass_mm: +q.pass_mm });
+      send("traj_dry", { run: q.run || q.wall, layer: +q.layer, width: +q.width, pass_mm: +q.pass_mm });
     }
     var tw = e.target.closest("[data-tw]"), tp = e.target.closest("[data-tp]");
     if (tw || tp) {
@@ -1056,7 +1056,7 @@
         (t.in_base === true ? '<span class="rs-tag ok">в координатах робота</span>' :
           '<span class="rs-tag info" title="' + esc(t.in_base || "") + '">только по карте (нет калибровки камеры на руке)</span>') +
         '<span style="flex:1"></span>' +
-        (t.in_base === true && key.indexOf("run=") === 0 ? '<button class="rs-b small warn" data-trajdry="' + esc(key) +
+        (t.in_base === true ? '<button class="rs-b small warn" data-trajdry="' + esc(key) +
           '" title="Рука ведёт камеру по мазкам на 26 см: жёлтый крестик должен идти по полосам плана. Робот не должен был ' +
           'переезжать после скана.">Прогон по стене</button> ' : "") +
         '<a class="rs-b small" href="' + t.json_url + '" download>Путь (JSON)</a></div>' +

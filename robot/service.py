@@ -64,6 +64,24 @@ from run_wall_scan import (  # noqa: E402
 )
 
 RUNS_DIR = os.path.join(_MODULES, "wall_scan_test", "tests", "debug_runs")
+WALLS_DIR = os.path.join(_MODULES, "wall_scan_test", "tests", "walls")
+
+
+def _map_dir(name: str):
+    """A scan (debug_runs/<time>) or a wall of several scans (walls/<id>) by its name; None if neither."""
+    import re
+    if not re.fullmatch(r"\d{8}_\d{6}", str(name)):
+        return None
+    for root in (RUNS_DIR, WALLS_DIR):
+        d = os.path.join(root, name)
+        if os.path.isdir(d):
+            return d
+    return None
+
+
+def _map_url(name: str) -> str:
+    d = _map_dir(name)
+    return f"/rawshan/walls/{name}/" if d and os.path.dirname(d) == WALLS_DIR else f"/rawshan/runs/{name}/"
 MOVE_TO_START_SPEED_MM_S = 30.0
 DRY_RUN_SPEED_MM_S = 30.0
 APPROACH_STABLE_FRAMES = 15
@@ -768,31 +786,34 @@ class RawshanService:
         self._msg("Проверяю маршрут прогона (расчёт контроллера, рука стоит)...")
         self._flush_messages()
         t_check = time.monotonic()
-        if not re.fullmatch(r"\d{8}_\d{6}", str(run)) or not os.path.isdir(os.path.join(RUNS_DIR, run)):
-            raise RuntimeError("нет такого скана")
+        d = _map_dir(run)
+        if d is None:
+            raise RuntimeError("нет такого скана или стены")
         sys.path.insert(0, os.path.join(_MODULES, "hand_eye"))
         import solve as HE
         he = os.path.join(_MODULES, "hand_eye", "hand_eye.json")
         if not os.path.isfile(he):
             raise RuntimeError("камера не откалибрована на руке (modules/hand_eye/hand_eye.json)")
         import to_base as TB_
-        d = os.path.join(RUNS_DIR, run)
+        is_wall = os.path.isfile(os.path.join(d, "wall.json"))
         try:
             traj = PF.load_traj(d, float(layer), float(width), float(pass_mm))
             clip = {}
-            lo, hi = PF.scan_flange_box(d)
-            da = self.controller.calibration.axis if self.controller.calibration is not None else 1
-            lo[da], hi[da] = lo[da] - 80.0, hi[da] + 80.0  # distance axis: the hold + a pilaster level -- no limit
+            box = None
+            if not is_wall:     # a wall's patches come from several robot places: only the IK trim applies
+                lo, hi = PF.scan_flange_box(d)
+                da = self.controller.calibration.axis if self.controller.calibration is not None else 1
+                lo[da], hi[da] = lo[da] - 80.0, hi[da] + 80.0  # distance axis: the hold + a pilaster level
+                M = TB_.base_moved(d)                   # the robot moved since the scan? (relocalized)
+                if not np.allclose(M, np.eye(4)):       # carry the box's corners -> an axis-aligned box again
+                    import itertools
+                    C = np.array([[x, y, z] for x, y, z in itertools.product(*zip(lo, hi))])
+                    C = C @ M[:3, :3].T + M[:3, 3]
+                    lo, hi = C.min(axis=0), C.max(axis=0)
+                box = (lo, hi)
             flt = (PF.ik_stroke_filter(self._ik(), self.arm.read_joint_pose(), self._joint_limits, step_mm=20.0)
                    if hasattr(self.arm, "inverse_kin") else None)
-            M = TB_.base_moved(d)                       # the robot moved since the scan? (relocalized)
-            if not np.allclose(M, np.eye(4)):           # carry the box's corners -> an axis-aligned box again
-                import itertools
-                C = np.array([[x, y, z] for x, y, z in itertools.product(*zip(lo, hi))])
-                C = C @ M[:3, :3].T + M[:3, 3]
-                lo, hi = C.min(axis=0), C.max(axis=0)
-            route = PF.camera_route(traj, TB_.move_pose(M, PF.first_shot_pose(d)), HE.load(he), clip_box=(lo, hi),
-                                    stats=clip, stroke_filter=flt)
+            route = PF.camera_route(traj, TB_.scan_pose(d), HE.load(he), clip_box=box, stats=clip, stroke_filter=flt)
         except ValueError as e:
             raise RuntimeError(str(e))
         except ElfinError as e:     # a failed IK calculation is not a robot fault: the arm stands still
@@ -966,13 +987,13 @@ class RawshanService:
         self._require_ready()
         if self._scan is not None:
             raise RuntimeError("уже идёт скан или прогон")
-        if not re.fullmatch(r"\d{8}_\d{6}", str(run)) or not os.path.isdir(os.path.join(RUNS_DIR, run)):
-            raise RuntimeError("нет такого скана")
+        d = _map_dir(run)
+        if d is None:
+            raise RuntimeError("нет такого скана или стены")
         sys.path.insert(0, os.path.join(_MODULES, "hand_eye"))
         import solve as HE
         import to_base as TB
         he = os.path.join(_MODULES, "hand_eye", "hand_eye.json")
-        d = os.path.join(RUNS_DIR, run)
         T = TB.base_from_cloud(d)
         fr = TB.map_frame(os.path.join(d, "heightmap.npz"))
         if T is None or fr is None or not os.path.isfile(he):
@@ -982,8 +1003,7 @@ class RawshanService:
             raise RuntimeError("в этой точке карты нет данных")
         P = TB.map_to_base(T, fr, float(u), float(v), h)
         try:
-            pose = PF.camera_pose_for_point(P, TB.normal_in_base(T, fr), TB.move_pose(TB.base_moved(d), PF.first_shot_pose(d)),
-                                            HE.load(he))
+            pose = PF.camera_pose_for_point(P, TB.normal_in_base(T, fr), TB.scan_pose(d), HE.load(he))
         except ValueError as e:
             raise RuntimeError(str(e))
         route = [(pose, MOVE_TO_START_SPEED_MM_S, "к точке")]
@@ -1118,7 +1138,7 @@ class RawshanService:
             import calib_color as CC
             import solve as HE
             from fill_plan import load_heightmap, compute_fill_plan
-            d = os.path.join(RUNS_DIR, run)
+            d = _map_dir(run)
             T_bc = TB.base_from_cloud(d)
             fr = TB.map_frame(os.path.join(d, "heightmap.npz"))
             K, dist = CC.load() if os.path.isfile(CC.OUT_FILE) else (None, None)
@@ -1134,7 +1154,7 @@ class RawshanService:
             rgba[~np.isfinite(t)] = (0.92, 0.92, 0.92, 1.0)
             plt.imsave(os.path.join(d, "traj_live_bg.png"), np.flipud(rgba))
             self._traj_view = dict(run=run, extent=[round(float(x), 1) for x in ext], t0=time.time(),
-                                   bg=f"/rawshan/runs/{run}/traj_live_bg.png?v={int(time.time())}",
+                                   bg=f"{_map_url(run)}traj_live_bg.png?v={int(time.time())}",
                                    segs=[[round(sg["u0"], 1), round(sg["u1"], 1), round(sg["v"], 1), sg["level"]]
                                          for sg in segments],
                                    cross=None, trail=[], cur=-1, done=0)
@@ -1190,9 +1210,10 @@ class RawshanService:
             intr = dict(width=ci.width, height=ci.height, fx=ci.fx, fy=ci.fy, cx=ci.cx, cy=ci.cy)
             depth, color, ir = grab_frames(self.cam, CAPTURE_FRAMES, CAPTURE_FLUSH_S)
             T_frame = pose_to_T(self.arm.read_tcp_pose().as_tuple()) @ X @ CD
-            d = os.path.join(RUNS_DIR, s["run"])
+            d = _map_dir(s["run"])
+            ply = "merged.ply" if os.path.isfile(os.path.join(d, "wall.json")) else "stitched.ply"
             s["verify_future"] = self._pool.submit(RL.verify_job, d, (depth, color, ir, intr, T_frame.tolist()),
-                                                   TB.base_from_cloud(d).tolist())
+                                                   TB.base_from_cloud(d).tolist(), ply)
             self._msg("Сверяю стену с картой: не сдвигали ли робота после скана...")
             return True
         fut = s["verify_future"]

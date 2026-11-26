@@ -280,17 +280,23 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
     @app.get("/rawshan/api/mapview")
     async def api_mapview(run: str, mode: str = "shape"):
         """The map without axes (pixel = cell) to click a point on -- path_follow.save_map_view()."""
-        if not RUN_NAME_RE.match(run) or not os.path.isdir(os.path.join(RUNS_DIR, run)):
+        if not RUN_NAME_RE.match(run):
+            return JSONResponse({"error": "нет такого скана"}, status_code=404)
+        if os.path.isdir(os.path.join(RUNS_DIR, run)):
+            d, base = os.path.join(RUNS_DIR, run), f"/rawshan/runs/{run}/"
+        elif os.path.isdir(os.path.join(WALLS_DIR, run)):
+            d, base = os.path.join(WALLS_DIR, run), f"/rawshan/walls/{run}/"
+        else:
             return JSONResponse({"error": "нет такого скана"}, status_code=404)
         if mode not in ("shape", "detail"):
             return JSONResponse({"error": "mode: shape | detail"}, status_code=400)
         import path_follow as PF
         try:
-            out = await asyncio.to_thread(PF.save_map_view, os.path.join(RUNS_DIR, run), mode)
+            out = await asyncio.to_thread(PF.save_map_view, d, mode)
         except Exception as e:
             log.exception("map view failed")
             return JSONResponse({"error": str(e)}, status_code=500)
-        return JSONResponse(dict(out, png_url=f"/rawshan/runs/{run}/{out['png']}?v={int(time.time())}"),
+        return JSONResponse(dict(out, png_url=f"{base}{out['png']}?v={int(time.time())}"),
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/rawshan/api/trajectory")

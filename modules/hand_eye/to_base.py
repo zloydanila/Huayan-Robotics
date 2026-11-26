@@ -42,7 +42,13 @@ def base_from_cloud(run_dir, calib=None, original: bool = False):
     calibration or without the first shot's pose. If the robot was moved and the scan re-found from the
     new place (relocalize.py -> relocalized.json), THAT is the answer, unless original=True (the base the
     scan was made from)."""
-    run_dir = scan_dir_for(run_dir)
+    if os.path.isfile(os.path.join(run_dir, "wall.json")):
+        ref = wall_reference(run_dir)
+        if ref is None:
+            return None
+        d, T_patch_wall = ref
+        Tb = base_from_cloud(d, calib, original)
+        return None if Tb is None else Tb @ np.linalg.inv(T_patch_wall)
     if not original:
         rl = relocalized(run_dir)
         if rl is not None:
@@ -127,17 +133,44 @@ def stitch_rotation(flange_pose, calib=None):
 
 # --- the robot moved since the scan (relocalize.py) ------------------------------------------------
 
-def scan_dir_for(folder):
-    """A wall folder (wall.json: several scans in the frame of its FIRST patch) -> that patch's scan folder,
-    which ties the wall to the robot; a scan folder -> itself."""
-    wj = os.path.join(folder, "wall.json")
-    if not os.path.isfile(wj):
-        return folder
-    with open(wj, encoding="utf-8") as f:
+def wall_reference(folder):
+    """A wall (wall.json: patches placed in the frame of its first patch) is tied to the robot through ONE patch:
+    the one tied most recently -- re-found after a move (relocalized.json) or else the latest scanned (the robot
+    stood there last). Returns (that patch's scan folder, T patch -> wall in mm), or None (no patches)."""
+    with open(os.path.join(folder, "wall.json"), encoding="utf-8") as f:
         w = json.load(f)
-    if not w.get("patches"):
+    runs = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(folder))), "debug_runs")
+    best = None
+    for p in w.get("patches", []):
+        d = os.path.join(runs, p["run"])
+        r = p["run"]
+        t = f"{r[0:4]}-{r[4:6]}-{r[6:8]} {r[9:11]}:{r[11:13]}:{r[13:15]}"     # scanned at
+        fn = os.path.join(d, "relocalized.json")
+        if os.path.isfile(fn):
+            with open(fn, encoding="utf-8") as f:
+                t = max(t, json.load(f).get("created", t))
+        if best is None or t >= best[0]:
+            T = np.array(p["T"], dtype=float)
+            T[:3, 3] *= 1000.0
+            best = (t, d, T)
+    return None if best is None else (best[1], best[2])
+
+
+def scan_dir_for(folder):
+    """A wall folder -> the scan folder of its reference patch (wall_reference); a scan folder -> itself."""
+    if not os.path.isfile(os.path.join(folder, "wall.json")):
         return folder
-    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(folder))), "debug_runs", w["patches"][0]["run"])
+    ref = wall_reference(folder)
+    return folder if ref is None else ref[0]
+
+
+def scan_pose(folder):
+    """The flange pose (orientation!) the map was seen from, in the robot's CURRENT base: the first shot of the
+    scan (of the wall's reference patch), carried over a move if the scan was re-found since."""
+    d = scan_dir_for(folder)
+    with open(os.path.join(d, "shot_01", "meta.json"), encoding="utf-8") as f:
+        pose = json.load(f)["pose"]
+    return move_pose(base_moved(d), pose)
 
 
 def relocalized(run_dir):
@@ -151,7 +184,9 @@ def relocalized(run_dir):
 
 
 def base_moved(run_dir):
-    """4x4 (mm): the scan's original base -> the current base (identity if not relocalized / unknown)."""
+    """4x4 (mm): the scan's original base -> the current base (identity if not relocalized / unknown).
+    For a wall: of its reference patch."""
+    run_dir = scan_dir_for(run_dir)
     rl = relocalized(run_dir)
     T_old = base_from_cloud(run_dir, original=True)
     if rl is None or T_old is None:
