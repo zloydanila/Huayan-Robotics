@@ -42,6 +42,7 @@ def base_from_cloud(run_dir, calib=None, original: bool = False):
     calibration or without the first shot's pose. If the robot was moved and the scan re-found from the
     new place (relocalize.py -> relocalized.json), THAT is the answer, unless original=True (the base the
     scan was made from)."""
+    run_dir = scan_dir_for(run_dir)
     if not original:
         rl = relocalized(run_dir)
         if rl is not None:
@@ -126,9 +127,22 @@ def stitch_rotation(flange_pose, calib=None):
 
 # --- the robot moved since the scan (relocalize.py) ------------------------------------------------
 
+def scan_dir_for(folder):
+    """A wall folder (wall.json: several scans in the frame of its FIRST patch) -> that patch's scan folder,
+    which ties the wall to the robot; a scan folder -> itself."""
+    wj = os.path.join(folder, "wall.json")
+    if not os.path.isfile(wj):
+        return folder
+    with open(wj, encoding="utf-8") as f:
+        w = json.load(f)
+    if not w.get("patches"):
+        return folder
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(folder))), "debug_runs", w["patches"][0]["run"])
+
+
 def relocalized(run_dir):
     """(T_base_cloud mm in the CURRENT base, created) if the scan was re-found after a move, else None."""
-    fn = os.path.join(run_dir, "relocalized.json")
+    fn = os.path.join(scan_dir_for(run_dir), "relocalized.json")
     if not os.path.isfile(fn):
         return None
     with open(fn, encoding="utf-8") as f:

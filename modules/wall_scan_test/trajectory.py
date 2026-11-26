@@ -259,7 +259,10 @@ def _calib_stamp(run_dir: str = None) -> str:
         fp = os.path.join(d, f)
         parts.append(f"{os.path.getmtime(fp):.0f}" if os.path.isfile(fp) else "-")
     if run_dir is not None:     # re-found after the robot moved -> the path is in the new base
-        fp = os.path.join(run_dir, "relocalized.json")
+        import sys
+        sys.path.insert(0, d)
+        import to_base as TB
+        fp = os.path.join(TB.scan_dir_for(run_dir), "relocalized.json")
         parts.append(f"{os.path.getmtime(fp):.0f}" if os.path.isfile(fp) else "-")
     return "/".join(parts)
 

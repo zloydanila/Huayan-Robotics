@@ -511,6 +511,13 @@
   function placedTag(p) {
     if (p.placed_by === "first") return '<span class="rs-tag info">основа</span>';
     if (p.placed_by === "poses") return '<span class="rs-tag ok">по позам руки</span>';
+    if (p.placed_by === "robot") {
+      var ri = p.info || {};
+      return '<span class="rs-tag ok">по роботу (калибровка руки)</span>' +
+        (ri.robot_vs_wall_mm != null ? ' <span class="rs-muted">стена поправила на ' + ri.robot_vs_wall_mm + " мм" +
+          (ri.overlap_rms_mm != null ? ", шов " + ri.overlap_rms_mm.toFixed(2) + " мм" : "") + "</span>" : "") +
+        (ri.note ? ' <span class="rs-muted">' + esc(ri.note) + "</span>" : "");
+    }
     var lead = p.placed_by === "poses+wall" ? "позы + стена" : "по стене";
     var inf = p.info || {}, weak = inf.score < 0.3 || (inf.second && inf.second / inf.score > 0.85);
     return '<span class="rs-tag ' + (weak ? "warn" : "ok") + '">' + lead + ' · ' + (inf.score != null ? inf.score.toFixed(2) : "?") + "</span>" +

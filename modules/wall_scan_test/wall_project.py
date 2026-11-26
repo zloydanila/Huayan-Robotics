@@ -116,6 +116,49 @@ def _pose_transform(run_b, run_a, check_orientation: bool = True):
     return T, ""
 
 
+def _to_base():
+    import sys
+    he = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hand_eye")
+    if he not in sys.path:
+        sys.path.insert(0, he)
+    import to_base
+    return to_base
+
+
+def _base_reference(w, moved: bool):
+    """Index of the wall patch whose robot-base placement is valid in the robot's CURRENT base, or
+    (None, why). Not moved: the latest patch of the current station. Moved: a patch the robot was
+    re-tied to from the new place (relocalized.json, the newest one)."""
+    TB = _to_base()
+    if TB.calibration() is None:
+        return None, "камера не откалибрована на руке"
+    if not moved:
+        same = [i for i, p in enumerate(w["patches"]) if p["station"] == int(w.get("stations", 1))]
+        return (same[-1], "") if same else (None, "нет участков с этого места")
+    best, t_best = None, ""
+    for i, p in enumerate(w["patches"]):
+        rl = TB.relocalized(os.path.join(RUNS_DIR, p["run"]))
+        if rl is not None and str(rl[1]) > t_best:
+            best, t_best = i, str(rl[1])
+    if best is None:
+        return None, ("робот переставлен, но ни к одному участку стены не привязан с нового места -- "
+                      "нажмите «Робот переставлен — привязаться» у одного из участков, потом добавляйте")
+    return best, ""
+
+
+def _base_transform(run_new, run_ref):
+    """new patch -> reference patch (metres, 4x4) through the robot base: both scans' clouds are known in
+    the base (hand-eye; the reference possibly re-tied after a move). ~1.5 mm along the wall."""
+    TB = _to_base()
+    Tb_new = TB.base_from_cloud(os.path.join(RUNS_DIR, run_new))
+    Tb_ref = TB.base_from_cloud(os.path.join(RUNS_DIR, run_ref))
+    if Tb_new is None or Tb_ref is None:
+        return None
+    T = np.linalg.inv(Tb_ref) @ Tb_new
+    T[:3, 3] /= 1000.0
+    return T
+
+
 def _camera_rotation(*runs):
     """Base -> camera rotation measured inside the given scans (cached next to each scan; ~1 min the
     first time). Averaged over the scans that have it; None if none could be measured."""
@@ -195,7 +238,29 @@ def add_patch(wid, run, moved: bool = False, neighbor: int = -1, direction: str 
     else:
         same = [i for i, p in enumerate(w["patches"]) if p["station"] == station]
         T = None
-        if same and not moved:
+        # 1st choice: the robot base (hand-eye calibrated; after a move, re-tied to a patch). Exact to
+        # ~1.5 mm by itself; the overlap then only refines it in a small window.
+        ref, why_base = _base_reference(w, moved)
+        Tb = None if ref is None else _base_transform(run, w["patches"][ref]["run"])
+        if Tb is not None:
+            init = np.array(w["patches"][ref]["T"]) @ Tb
+            try:
+                T, reg = register_patches(_merged(w, clouds), new, init, search_mm=30.0, rot_deg=1.0)
+                c = np.asarray(new.points).mean(axis=0)
+                shift = float(np.linalg.norm((T[:3, :3] @ c + T[:3, 3]) - (init[:3, :3] @ c + init[:3, 3])) * 1000)
+                if reg.get("overlap_cm2", 0) < 50 or shift > 15.0:
+                    T, reg = init, dict(note="без уточнения по перекрытию" + (f" (стена сдвигала на {shift:.0f} мм)"
+                                                                               if shift > 15.0 else " (мало перекрытия)"))
+                else:
+                    reg["robot_vs_wall_mm"] = round(shift, 1)
+            except Exception as e:
+                T, reg = init, dict(note=f"без уточнения по перекрытию: {e}")
+            placed_by = "robot"
+            info.update(reg)
+            info["reference"] = w["patches"][ref]["run"]
+        elif moved and why_base.startswith("робот переставлен"):
+            raise ValueError(why_base)          # calibrated, but not re-tied: refuse rather than guess
+        if T is None and same and not moved:
             # Same station: the robot poses put the patch within a few mm ALONG the wall, but not in
             # depth/tilt -- the camera's optical axis isn't parallel to the base axis that holds the
             # distance (no hand-eye calibration yet), so a 10 cm move along the wall also changes the
