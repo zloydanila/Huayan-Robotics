@@ -54,12 +54,17 @@ def _clip_segment(a, b, lo, hi):
 
 
 def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = STANDOFF_MM,
-                 lift_mm: float = LIFT_MM, passes=(1,), clip_box=None, stats=None, stroke_filter=None):
+                 lift_mm: float = LIFT_MM, passes=(1,), clip_box=None, stats=None, stroke_filter=None,
+                 tilts_deg=(10.0, -10.0, 20.0, -20.0)):
     """Flange waypoints [(pose6, speed, label)] that put the camera's optical axis through every
     stroke's start and end, standoff_mm away, flange orientation of flange_pose0 (rx, ry, rz kept).
     clip_box = (lo xyz, hi xyz) of flange positions: strokes are cut to it (stats gets the counts).
     stroke_filter(pose_a, pose_b) -> (t0, t1) or None: the usable part of a stroke (e.g. by the
-    controller's IK, see ik_stroke_filter), applied after the box."""
+    controller's IK, see ik_stroke_filter), applied after the box.
+    tilts_deg: a stroke the filter can't take whole is tried with the camera turned by these angles about
+    the vertical and about the horizontal along the wall (the axis still through the stroke's points) --
+    near the map's edges the scan's orientation takes the wrist into its singularity (J5 ~ 0), a 10-20 deg
+    turn moves it away. The turn covering the most of the stroke wins (none, if it is as good)."""
     from collect import pose_to_T
     if traj.get("in_base") is not True:
         raise ValueError("траектория не в координатах робота: " + str(traj.get("in_base")))
@@ -71,14 +76,29 @@ def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = ST
     if z_cam @ n > -0.5:
         raise ValueError("камера при скане не смотрела на стену (угол к нормали > 60°)")
     angles = list(flange_pose0[3:6])
+    from to_base import R_to_rpy
+    up = np.array([0.0, 0.0, 1.0])
+    along = np.cross(up, n)
+    along = along / np.linalg.norm(along) if np.linalg.norm(along) > 1e-6 else np.array([1.0, 0.0, 0.0])
 
-    def flange_for(point, extra=0.0):
+    def _rot(axis, deg):
+        a = np.radians(deg)
+        k = np.asarray(axis, float)
+        K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+        return np.eye(3) + np.sin(a) * K + (1 - np.cos(a)) * K @ K
+
+    candidates = [np.eye(3)] + [_rot(ax, t) for t in tilts_deg for ax in (up, along)]
+
+    def flange_for(point, extra=0.0, Rt=None):
         P = np.asarray(point, dtype=float) + n * extra          # lifted point (extra mm off the surface)
+        Rt = np.eye(3) if Rt is None else Rt
+        zc, tc = Rt @ z_cam, Rt @ t_cam                        # the camera turned by Rt (about its own centre)
         # along the camera axis, so that the axis passes through P at standoff from the surface:
         # the camera axis isn't exactly along the normal -> distance along the axis = standoff / cos
-        cos = max(0.5, float(-z_cam @ n))
-        C = P - z_cam * (standoff_mm / cos)
-        return [float(v) for v in (C - t_cam)] + angles
+        cos = max(0.5, float(-zc @ n))
+        C = P - zc * (standoff_mm / cos)
+        ang = angles if Rt is candidates[0] or np.allclose(Rt, np.eye(3)) else R_to_rpy(Rt @ R_f)
+        return [float(v) for v in (C - tc)] + list(ang)
 
     route = []
     for p in traj["passes"]:
@@ -105,7 +125,33 @@ def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = ST
                 A, B = np.asarray(a, float), np.asarray(b, float)
                 a, b = (A + (B - A) * seg[0]).tolist(), (A + (B - A) * seg[1]).tolist()
                 ua, ub = ua + (ub - ua) * seg[0], ua + (ub - ua) * seg[1]
-            if stroke_filter is not None:
+            Rt = None
+            if stroke_filter is not None and hasattr(stroke_filter, "evaluate") and len(candidates) > 1:
+                L = math.dist(a, b)
+                seg, seed = stroke_filter.evaluate(flange_for(a), flange_for(b))
+                best = (seg, seed, None, 0.0 if seg is None else seg[1] - seg[0])
+                if best[3] < 0.999:                              # not whole: try turning the camera
+                    for Rc in candidates[1:]:
+                        sg, sd = stroke_filter.evaluate(flange_for(a, 0.0, Rc), flange_for(b, 0.0, Rc))
+                        cov = 0.0 if sg is None else sg[1] - sg[0]
+                        if cov > best[3] + 10.0 / max(L, 1.0):  # at least 1 cm more of the stroke
+                            best = (sg, sd, Rc, cov)
+                        if best[3] >= 0.999:                      # whole: no need to try the rest (IK calls)
+                            break
+                seg, seed, Rt, _ = best
+                stroke_filter.commit(seed)
+                if Rt is not None and stats is not None:
+                    stats["tilted"] = stats.get("tilted", 0) + 1
+                A, B = np.asarray(a, float), np.asarray(b, float)
+                if seg is None or (seg[1] - seg[0]) * np.linalg.norm(B - A) < 10.0:
+                    if stats is not None:
+                        stats["dropped"] = stats.get("dropped", 0) + 1
+                    continue
+                if seg != (0.0, 1.0) and stats is not None:
+                    stats["cut"] = stats.get("cut", 0) + 1
+                a, b = (A + (B - A) * seg[0]).tolist(), (A + (B - A) * seg[1]).tolist()
+                ua, ub = ua + (ub - ua) * seg[0], ua + (ub - ua) * seg[1]
+            elif stroke_filter is not None:
                 seg = stroke_filter(flange_for(a), flange_for(b))
                 A, B = np.asarray(a, float), np.asarray(b, float)
                 if seg is None or (seg[1] - seg[0]) * np.linalg.norm(B - A) < 10.0:
@@ -121,10 +167,10 @@ def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = ST
                     v=float(st["v"]), u0=float(ua), u1=float(ub), level=int(st.get("level", 1)),
                     surface_mm=st.get("surface_mm"), a=[float(x) for x in a], b=[float(x) for x in b],
                     route_idx=len(route) + 2))                        # the waypoint at the stroke's END
-            route.append((flange_for(a, lift_mm), TRAVEL_SPEED_MM_S, f"проход {p['pass']}: к мазку на высоте {st['v']:.0f}"))
-            route.append((flange_for(a), TRAVEL_SPEED_MM_S, "подход"))
-            route.append((flange_for(b), STROKE_SPEED_MM_S, "мазок"))
-            route.append((flange_for(b, lift_mm), TRAVEL_SPEED_MM_S, "отход"))
+            route.append((flange_for(a, lift_mm, Rt), TRAVEL_SPEED_MM_S, f"проход {p['pass']}: к мазку на высоте {st['v']:.0f}"))
+            route.append((flange_for(a, 0.0, Rt), TRAVEL_SPEED_MM_S, "подход"))
+            route.append((flange_for(b, 0.0, Rt), STROKE_SPEED_MM_S, "мазок"))
+            route.append((flange_for(b, lift_mm, Rt), TRAVEL_SPEED_MM_S, "отход"))
     if not route:
         raise ValueError("в траектории нет мазков")
     return route
@@ -190,7 +236,8 @@ def ik_stroke_filter(ik, start_joints, limits=None, step_mm: float = 10.0):
     import scan_region as SR
     state = {"seed": list(start_joints)}
 
-    def f(pa, pb):
+    def evaluate(pa, pb):
+        """(usable part (t0, t1) or None, the IK seed after the stroke) -- does NOT move the chain on."""
         n = max(1, int(math.ceil(math.dist(pa[:3], pb[:3]) / step_mm)))
         good = []
         seed = state["seed"]
@@ -203,7 +250,6 @@ def ik_stroke_filter(ik, start_joints, limits=None, step_mm: float = 10.0):
             SR._judge(sol, limits, pt)
             good.append(pt.status != "bad")
             seed = list(sol)
-        state["seed"] = seed
         best, cur, start = (0, -1), 0, 0
         for k, g in enumerate(good):
             if g:
@@ -215,8 +261,18 @@ def ik_stroke_filter(ik, start_joints, limits=None, step_mm: float = 10.0):
             else:
                 cur = 0
         if best[1] < 0:
-            return None
-        return best[0] / n, best[1] / n
+            return None, seed
+        return (best[0] / n, best[1] / n), seed
+
+    def f(pa, pb):
+        seg, seed = evaluate(pa, pb)
+        state["seed"] = seed
+        return seg
+
+    def commit(seed):
+        state["seed"] = list(seed)
+
+    f.evaluate, f.commit = evaluate, commit
     return f
 
 

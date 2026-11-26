@@ -125,6 +125,26 @@ class ClickMiss(unittest.TestCase):
         self.assertAlmostEqual(abs(m @ np.array([0, 1.0, 0])), 0.0, delta=1e-6)   # stays on the wall plane
 
 
+class Tilt(unittest.TestCase):
+    def test_a_stroke_red_at_the_scan_orientation_goes_whole_with_the_camera_turned(self):
+        # wrist singularity left of x = -250 -- but only at the scan's orientation (rz as in FLANGE0)
+        def ik(p, seed):
+            turned = abs(((p[5] - FLANGE0[5]) + 180) % 360 - 180) > 5 or abs(p[3] - FLANGE0[3]) > 5 or abs(p[4] - FLANGE0[4]) > 5
+            return (0.0, 0.0, 0.0, 0.0, 40.0 if turned else 10.0 + (p[0] + 250.0) * 0.2, 0.0)
+        st = {}
+        route = PF.camera_route(traj(), FLANGE0, T_FC, stats=st, stroke_filter=PF.ik_stroke_filter(ik, [0.0] * 6))
+        self.assertGreaterEqual(st.get("tilted", 0), 1, st)
+        self.assertEqual(st.get("dropped", 0), 0, st)
+        # the tilted stroke still has the camera axis through its points at the standoff
+        P = traj()["passes"][0]["strokes"][0]["base_mm"][0]
+        T = pose_to_T(route[1][0]) @ T_FC
+        to_p = np.asarray(P) - T[:3, 3]
+        z = T[:3, 2]
+        self.assertLess(np.linalg.norm(to_p - (to_p @ z) * z), 1e-6)
+        self.assertAlmostEqual(abs(to_p[1]), PF.STANDOFF_MM, delta=1e-6)
+        self.assertNotEqual([round(v, 3) for v in route[1][0][3:]], [round(v, 3) for v in FLANGE0[3:]])
+
+
 class RouteCheck(unittest.TestCase):
     def run_check(self, ik):
         route = PF.camera_route(traj(), FLANGE0, T_FC)

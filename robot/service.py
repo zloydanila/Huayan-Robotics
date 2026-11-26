@@ -841,6 +841,9 @@ class RawshanService:
         if clip.get("cut") or clip.get("dropped"):
             self._msg(f"Мазки обрезаны до зоны, куда рука дотянется без сингулярности: обрезано {clip.get('cut', 0)}, "
                       f"пропущено {clip.get('dropped', 0)} из {clip.get('strokes', 0)} (края карты)")
+        if clip.get("tilted"):
+            self._msg(f"У {clip['tilted']} мазков камера наклонена на 10-20°, чтобы обойти сингулярность запястья "
+                      "(ось всё равно через точку мазка)")
         if not self._long_move_ok("trajdry", route[0][0], "к первому мазку", reach_red=bool(risk)):
             self._traj_pending = dict(key=key, route=route, red=bool(risk), pose=cur, segments=clip.get("segments"),
                                       until=time.monotonic() + CONFIRM_WINDOW_S)
