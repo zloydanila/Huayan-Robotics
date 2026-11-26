@@ -888,8 +888,17 @@ class RawshanService:
                 s["phase"] = "reloc_move"
             else:
                 import relocalize as RL
-                s["future"] = self._pool.submit(RL.relocalize_job, os.path.join(RUNS_DIR, s["run"]), s["raws"],
-                                                s["T_old"].tolist())
+                d = os.path.join(RUNS_DIR, s["run"])
+                try:    # keep the frames: a doubtful result can be re-run offline (relocalize.relocalize_job)
+                    fn = os.path.join(d, time.strftime("reloc_frames_%Y%m%d_%H%M%S.npz"))
+                    np.savez_compressed(fn, **{f"{k}{i}": v for i, r in enumerate(s["raws"])
+                                               for k, v in zip(("depth", "color", "ir"), r[:3])},
+                                        intr=json.dumps(s["raws"][0][3]), T=np.array([r[4] for r in s["raws"]]),
+                                        T_old=np.asarray(s["T_old"]),
+                                        M=np.asarray(s["M"]) if s.get("M") is not None else np.eye(4))
+                except Exception:
+                    log.exception("saving relocalization frames")
+                s["future"] = self._pool.submit(RL.relocalize_job, d, s["raws"], s["T_old"].tolist())
                 s["raws"] = None
                 s["phase"] = "reloc_wait"
             return

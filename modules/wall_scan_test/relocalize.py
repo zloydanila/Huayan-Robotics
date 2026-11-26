@@ -89,7 +89,7 @@ def locate(map_cloud_m: o3d.geometry.PointCloud, frame_m: o3d.geometry.PointClou
 
 
 def relocalize(run_dir: str, frame_m: o3d.geometry.PointCloud, T_newbase_frame_mm, T_oldbase_cloud_mm,
-               map_ply: str = "stitched.ply"):
+               map_ply: str = "stitched.ply", coarse_cell_mm: float = 4.0):
     """The scan's map -> the robot's NEW base. T_newbase_frame_mm: the frame's depth camera in the new base
     (flange pose x hand-eye x color<->depth). T_oldbase_cloud_mm: the map in the base it was scanned from
     (the guess: as if the robot had not moved). Returns (T_newbase_cloud_mm, info)."""
@@ -97,7 +97,7 @@ def relocalize(run_dir: str, frame_m: o3d.geometry.PointCloud, T_newbase_frame_m
     init = np.linalg.inv(T_oldbase_cloud_mm) @ np.asarray(T_newbase_frame_mm)     # frame -> map if not moved
     t0 = time.monotonic()
     # coarse "where am I" over the whole map: 4 mm cells, no 0.1-deg refinement (~4x faster) ...
-    T_map_frame, info = locate(A, frame_m, init, cell_mm=4.0, refine=False)
+    T_map_frame, info = locate(A, frame_m, init, cell_mm=coarse_cell_mm, refine=coarse_cell_mm <= 2.0)
     if info["ok"]:
         # 2nd pass from the match found: a small window, fine rotation. The coarse pass starts from a guess
         # off by the whole move (metres, ~10 deg) -- its plane alignment and 1-deg rotation grid leave a few mm
@@ -128,7 +128,8 @@ def load(run_dir: str):
     return np.array(d["T_base_cloud_mm"], dtype=float), d.get("created")
 
 
-def relocalize_job(run_dir: str, raws: list, T_oldbase_cloud_mm, map_ply: str = "stitched.ply"):
+def relocalize_job(run_dir: str, raws: list, T_oldbase_cloud_mm, map_ply: str = "stitched.ply",
+                   coarse_cell_mm: float = 4.0):
     """Worker-process body (picklable, plain data in / out): raws = [(depth_mm, color_bgr, ir_gray, intr dict,
     T_newbase_frame_mm)], the first frame is the reference. The frames are joined by the robot poses
     (hand-eye) into one wider patch -- two frames 13 cm apart pin the rotation about the wall normal ~2x
@@ -140,7 +141,7 @@ def relocalize_job(run_dir: str, raws: list, T_oldbase_cloud_mm, map_ply: str = 
         c.transform(mm_to_m(np.linalg.inv(T0) @ np.asarray(Tk, dtype=float)))
         patch += c
     patch = patch.voxel_down_sample(0.0015)
-    T, info = relocalize(run_dir, patch, T0, np.asarray(T_oldbase_cloud_mm, dtype=float), map_ply)
+    T, info = relocalize(run_dir, patch, T0, np.asarray(T_oldbase_cloud_mm, dtype=float), map_ply, coarse_cell_mm)
     info["frames"] = len(raws)
     return np.asarray(T).tolist(), info
 
