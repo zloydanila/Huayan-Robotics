@@ -745,6 +745,53 @@
   // Which way along the wall the arm can go from here (service: live_reach): the service paints a strip
   // on that edge of the camera picture -- green / orange / red -- and the wrist angle J5.
   var EDGE_WORD = { right: "вправо", left: "влево", up: "вверх", down: "вниз" };
+  // Trajectory dry run pop-up: the plan with the strokes and where the camera looks right now
+  // (service: traj_view -- the optical axis hitting the wall, in map coordinates). Floats over any tab.
+  var trajWinClosed = "";
+  function renderTrajWin(v) {
+    var win = document.getElementById("rs-trajwin");
+    var key = v ? v.run + "/" + v.t0 : "";
+    if (!v || trajWinClosed === key) { if (win) win.style.display = "none"; return; }
+    if (!win) {
+      win = document.createElement("div");
+      win.id = "rs-trajwin";
+      win.style.cssText = "position:fixed;right:16px;top:70px;width:460px;max-width:calc(100vw - 32px);z-index:99999;" +
+        "background:#1f2329;border:1px solid #3a4250;border-radius:8px;box-shadow:0 8px 30px rgba(0,0,0,.5);color:#ddd;" +
+        "font:13px/1.35 " + FONT;
+      win.innerHTML = '<div style="display:flex;align-items:center;gap:8px;padding:8px 10px;background:#3790fc;color:#fff;' +
+        'border-radius:8px 8px 0 0"><b style="flex:1">Прогон траектории — где смотрит камера</b><span id="rs-tw-st"></span>' +
+        '<button id="rs-tw-x" title="Закрыть" style="background:none;border:0;color:#fff;font-size:20px;line-height:1;cursor:pointer">×</button></div>' +
+        '<div id="rs-tw-body" style="padding:8px"></div>';
+      document.body.appendChild(win);
+      win.querySelector("#rs-tw-x").addEventListener("click", function () {
+        trajWinClosed = win.getAttribute("data-key");
+        win.style.display = "none";
+      });
+    }
+    win.setAttribute("data-key", key);
+    win.style.display = "";
+    var n = v.segs.length, cur = Math.min(v.cur, n);
+    win.querySelector("#rs-tw-st").textContent = v.running ? "мазок " + Math.min(cur + 1, n) + " из " + n : "завершён";
+    var e = v.extent, W = e[1] - e[0], H = e[3] - e[2];
+    var svg = '<svg viewBox="' + e[0] + " " + (-e[3]) + " " + W + " " + H + '" style="width:100%;display:block;background:#fff;border-radius:4px">' +
+      '<image href="' + v.bg + '" x="' + e[0] + '" y="' + (-e[3]) + '" width="' + W + '" height="' + H + '" preserveAspectRatio="none" opacity="0.75"/>';
+    v.segs.forEach(function (sg, i) {
+      var col = i < cur ? "#2e9e44" : i === cur && v.running ? "#ffb300" : "#3790fc";
+      svg += '<line x1="' + sg[0] + '" y1="' + (-sg[2]) + '" x2="' + sg[1] + '" y2="' + (-sg[2]) + '" stroke="' + col +
+        '" stroke-width="' + (i === cur ? 9 : 6) + '" stroke-linecap="round" opacity="0.9"/>';
+    });
+    if (v.trail && v.trail.length > 1) {
+      svg += '<polyline fill="none" stroke="#d61f1f" stroke-width="2.5" opacity="0.8" points="' +
+        v.trail.map(function (p) { return p[0] + "," + (-p[1]); }).join(" ") + '"/>';
+    }
+    if (v.cross) {
+      svg += '<circle cx="' + v.cross[0] + '" cy="' + (-v.cross[1]) + '" r="10" fill="#d61f1f" stroke="#fff" stroke-width="3"/>';
+    }
+    svg += "</svg>";
+    guard(win.querySelector("#rs-tw-body")).innerHTML = svg +
+      '<div style="margin-top:6px;color:#aab">Зелёное — пройдено, жёлтое — сейчас, синее — дальше. Красная точка и след — ' +
+      "куда смотрит крестик камеры. Те же линии — на картинке камеры: они должны «прилипнуть» к стене.</div>";
+  }
   function renderLiveReach(lv) {
     // the edges and J5 are drawn by the service straight into the camera picture (always on its edges,
     // as fresh as the video); here only the reasons, as the picture's tooltip
@@ -1105,6 +1152,7 @@
     // camera overlay
     $("rs-dist").innerHTML = (s.distance_mm != null ? cm(s.distance_mm) : "— см") + "<small>цель " + cm(s.target_mm || 260) + "</small>";
     renderLiveReach(s.live_reach);
+    renderTrajWin(s.traj_view);
     var ob = $("rs-obstacle"); ob.textContent = s.obstacle || ""; ob.style.display = s.obstacle ? "block" : "none";
     var cs = $("rs-camstate");
     if (!ready) tag(cs, "info", s.status === "warming" ? "прогрев…" : "камера не подключена"); else { cs.className = ""; cs.textContent = ""; }

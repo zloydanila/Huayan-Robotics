@@ -17,6 +17,7 @@ laptop must not leave the arm moving with nobody watching).
 """
 import json
 import logging
+import math
 import os
 import queue
 import sys
@@ -155,6 +156,9 @@ class RawshanService:
         self._shift = [0.0, 0.0]               # total "shift area" since the corners were marked (mm)
         self._confirm = None                   # pending long first move: dict(kind, dist_mm, until)
         self._resumable = None                 # interrupted scan that can be continued: dict(cp, run_dir, t0, plan)
+        self._traj_live = None                 # path_follow.LiveView of the trajectory dry run
+        self._traj_view = None                 # its state for the panel's pop-up (plan, cross, trail)
+        self._last_pose = None
         self._ql: Optional[QuickLink] = None   # tool changer on the arm's RS485 (created on connect)
         self._ql_state: Optional[dict] = None  # last read: dict(locked, powered, temp_c) or dict(error)
         self._ql_next = 0.0
@@ -241,6 +245,7 @@ class RawshanService:
         if frame is None:
             return
         pose = self.arm.read_tcp_pose().as_tuple()
+        self._last_pose = pose
         dist_mm = center_distance_mm(frame.depth_mm)
 
         protrusion_text, prot = "", None
@@ -266,6 +271,7 @@ class RawshanService:
                 self._autocal_tick(frame, pose, dist_mm)
             else:
                 self._scan_tick(pose, dist_mm)
+                self._traj_live_tick(pose)
             self._frame_no += 1
             if self._frame_no % PREVIEW_EVERY_N_FRAMES == 0:
                 self._encode_preview(frame, prot)
@@ -301,6 +307,7 @@ class RawshanService:
         ph = int(PREVIEW_W * h / w)
         color = cv2.resize(frame.color_bgr, (PREVIEW_W, ph))
         depth = cv2.resize(colorize_depth(frame.depth_mm), (PREVIEW_W, ph))
+        self._draw_traj_overlay(color)
         for img in (color, depth):
             cv2.drawMarker(img, (PREVIEW_W // 2, ph // 2), (0, 255, 255), cv2.MARKER_CROSS, 22, 2)
         if prot is not None and prot.is_protruding and prot.closest_yx:
@@ -349,6 +356,7 @@ class RawshanService:
                             else round(rotation_diff_deg(self._corners[0], pose), 1)),
             corner_rot_max=MAX_ROTATION_DIFF_DEG,
             reach=self._reach_info(),
+            traj_view=self._traj_view_info(),
             live_reach=self._live_info(),
             overlap=self._overlap,
             shift_mm=[round(self._shift[0]), round(self._shift[1])],
@@ -572,6 +580,13 @@ class RawshanService:
             cv2.putText(img, txt, (16, h - 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
                         (255, 255, 255) if st == "ok" else col[st], 1, cv2.LINE_AA)
 
+    def _traj_view_info(self):
+        vw = getattr(self, "_traj_view", None)
+        if vw is None:
+            return None
+        running = self._scan is not None and self._scan.get("kind") == "trajdry"
+        return dict(vw, running=running, trail=vw["trail"][-400:])
+
     def _live_info(self):
         lv = self._live
         if lv is None or self._scan is not None or time.monotonic() - lv["t"] > LIVE_PROBE_MAX_AGE_S:
@@ -730,7 +745,7 @@ class RawshanService:
             # the 2nd press: the route was checked a moment ago from this very pose -- go, no recheck
             self._traj_pending = None
             if self._long_move_ok("trajdry", pend["route"][0][0], "к первому мазку", reach_red=pend["red"]):
-                self._start_traj(run, pend["route"])
+                self._start_traj(run, pend["route"], pend.get("segments"))
             return
         self._traj_pending = None
         self._msg("Проверяю маршрут прогона (расчёт контроллера, рука стоит)...")
@@ -782,12 +797,82 @@ class RawshanService:
             self._msg(f"Мазки обрезаны до зоны, куда рука дотянется без сингулярности: обрезано {clip.get('cut', 0)}, "
                       f"пропущено {clip.get('dropped', 0)} из {clip.get('strokes', 0)} (края карты)")
         if not self._long_move_ok("trajdry", route[0][0], "к первому мазку", reach_red=bool(risk)):
-            self._traj_pending = dict(key=key, route=route, red=bool(risk), pose=cur,
+            self._traj_pending = dict(key=key, route=route, red=bool(risk), pose=cur, segments=clip.get("segments"),
                                       until=time.monotonic() + CONFIRM_WINDOW_S)
             return
-        self._start_traj(run, route)
+        self._start_traj(run, route, clip.get("segments"))
 
-    def _start_traj(self, run, route):
+    def _traj_live_setup(self, run, segments):
+        """The live view of the dry run (path_follow.LiveView): the strokes in the camera picture and
+        the pop-up plan with where the camera looks. Optional -- the run goes on without it."""
+        self._traj_live, self._traj_view = None, None
+        try:
+            import path_follow as PF
+            import to_base as TB
+            import calib_color as CC
+            import solve as HE
+            from fill_plan import load_heightmap, compute_fill_plan
+            d = os.path.join(RUNS_DIR, run)
+            T_bc = TB.base_from_cloud(d)
+            fr = TB.map_frame(os.path.join(d, "heightmap.npz"))
+            K, dist = CC.load() if os.path.isfile(CC.OUT_FILE) else (None, None)
+            self._traj_live = PF.LiveView(segments, T_bc, fr, HE.load(os.path.join(_MODULES, "hand_eye", "hand_eye.json")),
+                                          K, dist)
+            h, ext, cell = load_heightmap(d)
+            t = compute_fill_plan(h, cell)["thickness_mm"]
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            lo, hi = np.nanpercentile(t, [2, 98]) if np.isfinite(t).any() else (0, 1)
+            rgba = plt.get_cmap("YlOrBr")(np.clip((t - lo) / max(hi - lo, 1e-6), 0, 1))
+            rgba[~np.isfinite(t)] = (0.92, 0.92, 0.92, 1.0)
+            plt.imsave(os.path.join(d, "traj_live_bg.png"), np.flipud(rgba))
+            self._traj_view = dict(run=run, extent=[round(float(x), 1) for x in ext], t0=time.time(),
+                                   bg=f"/rawshan/runs/{run}/traj_live_bg.png?v={int(time.time())}",
+                                   segs=[[round(sg["u0"], 1), round(sg["u1"], 1), round(sg["v"], 1), sg["level"]]
+                                         for sg in segments],
+                                   cross=None, trail=[], cur=-1, done=0)
+        except Exception as e:
+            log.exception("trajectory live view")
+            self._msg(f"Живой вид прогона недоступен: {e}", "warn")
+
+    def _traj_live_tick(self, pose):
+        s, lv, vw = self._scan, self._traj_live, self._traj_view
+        if lv is None or vw is None or s is None or s.get("kind") != "trajdry":
+            return
+        idx = s.get("idx", 0)
+        cur = next((i for i, sg in enumerate(lv.segs) if sg["route_idx"] >= idx), len(lv.segs))
+        vw["cur"], vw["done"] = cur, cur
+        surf = lv.segs[min(cur, len(lv.segs) - 1)].get("surface_mm") if lv.segs else 0.0
+        uv = lv.cross_uv(pose, surf or 0.0)
+        if uv is None:
+            return
+        vw["cross"] = [round(uv[0], 1), round(uv[1], 1)]
+        tr = vw["trail"]
+        if not tr or math.hypot(uv[0] - tr[-1][0], uv[1] - tr[-1][1]) > 3.0:
+            tr.append(vw["cross"])
+            if len(tr) > 800:
+                del tr[: len(tr) - 800]
+
+    def _draw_traj_overlay(self, color):
+        """The strokes projected into the color preview: done green, current yellow, next cyan."""
+        lv, vw, pose = self._traj_live, self._traj_view, getattr(self, "_last_pose", None)
+        running = self._scan is not None and self._scan.get("kind") == "trajdry"
+        if lv is None or vw is None or pose is None or not running:
+            return
+        h, w = color.shape[:2]
+        try:
+            lines = lv.project(pose, w, h)
+        except Exception:
+            return
+        for i, pts in lines:
+            col = (80, 200, 80) if i < vw["cur"] else (0, 220, 255) if i == vw["cur"] else (230, 180, 60)
+            arr = np.round(np.array(pts)).astype(np.int32).reshape(-1, 1, 2)
+            cv2.polylines(color, [arr], False, (0, 0, 0), 5, cv2.LINE_AA)
+            cv2.polylines(color, [arr], False, col, 3 if i == vw["cur"] else 2, cv2.LINE_AA)
+
+    def _start_traj(self, run, route, segments=None):
+        self._traj_live_setup(run, segments or [])
         self.heartbeat()
         self.arm.stop()
         self.controller.state = STATE_READY

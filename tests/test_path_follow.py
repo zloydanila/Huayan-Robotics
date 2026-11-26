@@ -72,6 +72,31 @@ class IkTrim(unittest.TestCase):
         self.assertGreaterEqual(st.get("cut", 0), 1)
 
 
+class Live(unittest.TestCase):
+    """The dry run's live view: where the camera looks on the plan, the strokes in the picture."""
+
+    def view(self):
+        st = {}
+        route = PF.camera_route(traj(), FLANGE0, T_FC, stats=st)
+        frame = (np.array([0.0, -750.0, 0.0]), np.array([1.0, 0, 0]), np.array([0, 0, 1.0]), np.array([0, 1.0, 0]))
+        K = np.array([[841.0, 0, 640.0], [0, 936.0, 400.0], [0, 0, 1]])
+        return route, st["segments"], PF.LiveView(st["segments"], np.eye(4), frame, T_FC, K, np.zeros(5))
+
+    def test_the_cross_lands_on_the_stroke_point_on_the_plan(self):
+        route, segs, lv = self.view()
+        sg = segs[0]                                   # level 1, surface 9 mm, from x = -300 to 0 at z = 800
+        u, v = lv.cross_uv(route[1][0], sg["surface_mm"])
+        self.assertAlmostEqual(u, -300.0, delta=0.01)
+        self.assertAlmostEqual(v, 800.0, delta=0.01)
+
+    def test_the_point_the_camera_looks_at_is_in_the_middle_of_the_picture(self):
+        route, segs, lv = self.view()
+        lines = dict(lv.project(route[2][0], 1280, 800))   # the camera at the END of stroke 0
+        x, y = lines[0][-1]
+        self.assertAlmostEqual(x, 640.0, delta=0.5)
+        self.assertAlmostEqual(y, 400.0, delta=0.5)
+
+
 class RouteCheck(unittest.TestCase):
     def run_check(self, ik):
         route = PF.camera_route(traj(), FLANGE0, T_FC)

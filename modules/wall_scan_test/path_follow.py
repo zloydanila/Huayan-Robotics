@@ -89,6 +89,8 @@ def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = ST
             if not pts:
                 continue
             a, b = pts[0], pts[-1]
+            mp = st.get("pts") or [[0.0], [0.0]]
+            ua, ub = mp[0][0], mp[-1][0]                            # the same ends on the map (u along the wall)
             if stats is not None:
                 stats["strokes"] = stats.get("strokes", 0) + 1
             if clip_box is not None:
@@ -102,6 +104,7 @@ def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = ST
                     stats["cut"] = stats.get("cut", 0) + 1
                 A, B = np.asarray(a, float), np.asarray(b, float)
                 a, b = (A + (B - A) * seg[0]).tolist(), (A + (B - A) * seg[1]).tolist()
+                ua, ub = ua + (ub - ua) * seg[0], ua + (ub - ua) * seg[1]
             if stroke_filter is not None:
                 seg = stroke_filter(flange_for(a), flange_for(b))
                 A, B = np.asarray(a, float), np.asarray(b, float)
@@ -112,6 +115,12 @@ def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = ST
                 if seg != (0.0, 1.0) and stats is not None:
                     stats["cut"] = stats.get("cut", 0) + 1
                 a, b = (A + (B - A) * seg[0]).tolist(), (A + (B - A) * seg[1]).tolist()
+                ua, ub = ua + (ub - ua) * seg[0], ua + (ub - ua) * seg[1]
+            if stats is not None:     # where each stroke is, for the live view (map u/v + base points)
+                stats.setdefault("segments", []).append(dict(
+                    v=float(st["v"]), u0=float(ua), u1=float(ub), level=int(st.get("level", 1)),
+                    surface_mm=st.get("surface_mm"), a=[float(x) for x in a], b=[float(x) for x in b],
+                    route_idx=len(route) + 2))                        # the waypoint at the stroke's END
             route.append((flange_for(a, lift_mm), TRAVEL_SPEED_MM_S, f"проход {p['pass']}: к мазку на высоте {st['v']:.0f}"))
             route.append((flange_for(a), TRAVEL_SPEED_MM_S, "подход"))
             route.append((flange_for(b), STROKE_SPEED_MM_S, "мазок"))
@@ -235,3 +244,70 @@ def scan_flange_box(run_dir: str, margin: float = CLIP_MARGIN_MM):
 def first_shot_pose(run_dir: str):
     with open(os.path.join(run_dir, "shot_01", "meta.json"), encoding="utf-8") as f:
         return json.load(f)["pose"]
+
+
+class LiveView:
+    """What the operator sees during the dry run:
+      * cross_uv(): where the camera's optical axis hits the wall, in map coordinates (u, v) --
+        the red dot on the plan in the panel's pop-up;
+      * project(): the strokes drawn INTO the live color picture (AR) -- if the calibration is
+        right they stick to the wall while the camera moves and the yellow cross rides on them.
+    Everything from the arm's current flange pose + the calibration; mm."""
+
+    def __init__(self, segments, T_base_cloud, frame, T_flange_cam, K=None, dist=None, image_size=(1280, 800)):
+        self.segs = segments
+        self.T = np.asarray(T_base_cloud, dtype=float)
+        o, U, V, N = frame
+        self.o, self.U, self.V, self.N = (np.asarray(x, dtype=float) for x in (o, U, V, N))
+        self.X = np.asarray(T_flange_cam, dtype=float)
+        self.K = None if K is None else np.asarray(K, dtype=float)
+        self.dist = None if dist is None else np.asarray(dist, dtype=float)
+        self.size = image_size
+
+    def camera(self, flange_pose):
+        from collect import pose_to_T
+        return pose_to_T(flange_pose) @ self.X              # camera -> base
+
+    def cross_uv(self, flange_pose, surface_mm: float = 0.0):
+        """(u, v) on the map where the optical axis meets the plane h = surface_mm; None if parallel."""
+        Tc = self.camera(flange_pose)
+        R, t = self.T[:3, :3], self.T[:3, 3]
+        C = R.T @ (Tc[:3, 3] - t)                           # camera centre in the cloud frame
+        z = R.T @ Tc[:3, 2]                                 # optical axis in the cloud frame
+        p0 = self.o + self.N * float(surface_mm or 0.0)
+        den = float(z @ self.N)
+        if abs(den) < 1e-6:
+            return None
+        s = float((p0 - C) @ self.N) / den
+        if s <= 0:
+            return None
+        P = C + z * s
+        return float((P - self.o) @ self.U), float((P - self.o) @ self.V)
+
+    def project(self, flange_pose, out_w: int, out_h: int, samples: int = 16):
+        """Each segment as a pixel polyline in an out_w x out_h picture (the color image resized):
+        [(i, [(x, y), ...])]; points behind the camera are dropped. Needs K (color intrinsics)."""
+        import cv2
+        if self.K is None:
+            return []
+        Tc = self.camera(flange_pose)
+        Tinv = np.linalg.inv(Tc)
+        K = self.K.copy()
+        K[0, :] *= out_w / self.size[0]
+        K[1, :] *= out_h / self.size[1]
+        out = []
+        for i, sg in enumerate(self.segs):
+            A, B = np.asarray(sg["a"]), np.asarray(sg["b"])
+            P = A + (B - A) * np.linspace(0, 1, samples)[:, None]
+            Pc = (Tinv[:3, :3] @ P.T).T + Tinv[:3, 3]
+            Pc = Pc[Pc[:, 2] > 10.0]
+            if len(Pc) < 2:
+                continue
+            uv, _ = cv2.projectPoints(Pc, np.zeros(3), np.zeros(3), K, self.dist)
+            uv = uv.reshape(-1, 2)
+            # finite and not absurdly far off the picture (the lens model goes wild far outside the frame)
+            ok = np.isfinite(uv).all(axis=1) & (np.abs(uv[:, 0]) < 4 * out_w) & (np.abs(uv[:, 1]) < 4 * out_h)
+            uv = uv[ok]
+            if len(uv) >= 2:
+                out.append((i, [(float(x), float(y)) for x, y in uv]))
+        return out
