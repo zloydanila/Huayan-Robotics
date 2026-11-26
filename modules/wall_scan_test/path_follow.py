@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "hand_eye"))
 
 STANDOFF_MM = 260.0        # camera to the finished surface (the scan distance)
 LIFT_MM = 30.0             # backing off for the moves between strokes
-CLIP_MARGIN_MM = 30.0      # strokes are cut to where the flange WAS during the scan, + this
+CLIP_MARGIN_MM = 10.0      # strokes are cut to where the flange WAS during the scan, + this
                            # (2026-11-26, scan 4x5: the map reaches half a frame beyond the shots' centres,
                            # and out there the fixed-orientation route hit the wrist singularity: J5 = -10)
 STROKE_SPEED_MM_S = 40.0
@@ -51,6 +51,26 @@ def _clip_segment(a, b, lo, hi):
             if t0 > t1:
                 return None
     return t0, t1
+
+
+def _clip_to_boxes(a, b, boxes):
+    """The longest part (t0, t1) of segment a-b inside the UNION of boxes [(lo, hi)], or None."""
+    iv = sorted(x for x in (_clip_segment(a, b, lo, hi) for lo, hi in boxes) if x is not None)
+    if not iv:
+        return None
+    best, cur = None, list(iv[0])
+    for t0, t1 in iv[1:] + [(2.0, 2.0)]:
+        if t0 <= cur[1] + 1e-9:
+            cur[1] = max(cur[1], t1)
+            continue
+        if best is None or cur[1] - cur[0] > best[1] - best[0]:
+            best = tuple(cur)
+        cur = [t0, t1]
+    return best
+
+
+def _inside(p, boxes, tol=1e-6):
+    return any(all(lo[k] - tol <= p[k] <= hi[k] + tol for k in range(3)) for lo, hi in boxes)
 
 
 def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = STANDOFF_MM,
@@ -113,9 +133,10 @@ def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = ST
             ua, ub = mp[0][0], mp[-1][0]                            # the same ends on the map (u along the wall)
             if stats is not None:
                 stats["strokes"] = stats.get("strokes", 0) + 1
-            if clip_box is not None:
+            boxes = None if clip_box is None else (clip_box if isinstance(clip_box, list) else [clip_box])
+            if boxes is not None:
                 fa, fb = np.array(flange_for(a)[:3]), np.array(flange_for(b)[:3])
-                seg = _clip_segment(fa, fb, clip_box[0], clip_box[1])
+                seg = _clip_to_boxes(fa, fb, boxes)
                 if seg is None or (seg[1] - seg[0]) * np.linalg.norm(fb - fa) < 10.0:
                     if stats is not None:
                         stats["dropped"] = stats.get("dropped", 0) + 1
@@ -132,7 +153,11 @@ def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = ST
                 best = (seg, seed, None, 0.0 if seg is None else seg[1] - seg[0])
                 if best[3] < 0.999:                              # not whole: try turning the camera
                     for Rc in candidates[1:]:
-                        sg, sd = stroke_filter.evaluate(flange_for(a, 0.0, Rc), flange_for(b, 0.0, Rc))
+                        pa_, pb_ = flange_for(a, 0.0, Rc), flange_for(b, 0.0, Rc)
+                        if boxes is not None and not all(_inside(np.array(q[:3]), boxes) for q in (
+                                pa_, pb_, flange_for(a, lift_mm, Rc), flange_for(b, lift_mm, Rc))):
+                            continue                         # the turn would take the flange out of the known-free space
+                        sg, sd = stroke_filter.evaluate(pa_, pb_)
                         cov = 0.0 if sg is None else sg[1] - sg[0]
                         if cov > best[3] + 10.0 / max(L, 1.0):  # at least 1 cm more of the stroke
                             best = (sg, sd, Rc, cov)
@@ -335,6 +360,44 @@ def load_traj(run_dir: str, layer: float, width: float, pass_mm: float, plumb: b
     s = trajectory_for_run(run_dir, layer, width, pass_mm, plumb=plumb)
     with open(os.path.join(run_dir, s["json"]), encoding="utf-8") as f:
         return json.load(f)
+
+
+AWAY_MM = 80.0      # the known-free space reaches this much farther from the wall than the scan went (lifts, a
+                    # pilaster level the camera backs off from) -- and NOT closer to it
+
+
+def visited_boxes(folder: str, dist_axis: int, dist_sign: int, margin: float = CLIP_MARGIN_MM):
+    """The space the arm KNOWS to be free, in the robot's current base: per scan, the box of its shots' flange
+    positions (+margin; + AWAY_MM away from the wall). A wall: its scans from the robot place the wall is tied
+    to now (to_base.wall_reference), carried over a move if re-tied. 2026-11-26: a wall's dry run had no such
+    limit, went half a frame below the lowest shot and ran the arm into a pipe -- the IK check knows joints and
+    singularities, not pipes."""
+    import to_base as TB
+    runs = [folder]
+    if os.path.isfile(os.path.join(folder, "wall.json")):
+        with open(os.path.join(folder, "wall.json"), encoding="utf-8") as f:
+            w = json.load(f)
+        ref_dir = TB.scan_dir_for(folder)
+        ref = next((p for p in w["patches"] if os.path.basename(ref_dir) == p["run"]), None)
+        root = os.path.dirname(ref_dir)
+        runs = [os.path.join(root, p["run"]) for p in w["patches"] if ref is not None and p["station"] == ref["station"]]
+        M = TB.base_moved(ref_dir)
+    else:
+        M = TB.base_moved(folder)
+    boxes = []
+    for d in runs:
+        lo, hi = scan_flange_box(d, margin)
+        if dist_sign > 0:
+            hi[dist_axis] += AWAY_MM
+        else:
+            lo[dist_axis] -= AWAY_MM
+        if not np.allclose(M, np.eye(4)):
+            import itertools
+            C = np.array([[x, y, z] for x, y, z in itertools.product(*zip(lo, hi))])
+            C = C @ M[:3, :3].T + M[:3, 3]
+            lo, hi = C.min(axis=0), C.max(axis=0)
+        boxes.append((lo, hi))
+    return boxes
 
 
 def scan_flange_box(run_dir: str, margin: float = CLIP_MARGIN_MM):

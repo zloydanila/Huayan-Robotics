@@ -145,6 +145,29 @@ class Tilt(unittest.TestCase):
         self.assertNotEqual([round(v, 3) for v in route[1][0][3:]], [round(v, 3) for v in FLANGE0[3:]])
 
 
+class KnownFreeSpace(unittest.TestCase):
+    def test_clip_to_the_union_of_two_boxes(self):
+        a, b = np.array([0.0, 0, 0]), np.array([100.0, 0, 0])
+        boxes = [(np.array([-5.0, -5, -5]), np.array([40.0, 5, 5])), (np.array([35.0, -5, -5]), np.array([70.0, 5, 5]))]
+        t0, t1 = PF._clip_to_boxes(a, b, boxes)
+        self.assertAlmostEqual(t0, 0.0)
+        self.assertAlmostEqual(t1, 0.7)                     # through both overlapping boxes, not beyond 70
+
+    def test_no_waypoint_leaves_the_free_space_even_with_turns(self):
+        def ik(p, seed):                                    # red at the scan orientation, fine when turned
+            turned = abs(((p[5] - FLANGE0[5]) + 180) % 360 - 180) > 5 or abs(p[3] - FLANGE0[3]) > 5 or abs(p[4] - FLANGE0[4]) > 5
+            return (0.0, 0.0, 0.0, 0.0, 40.0 if turned else 5.0, 0.0)
+        full = PF.camera_route(traj(), FLANGE0, T_FC)
+        P = np.array([q[0][:3] for q in full])
+        lo, hi = P.min(axis=0) - 1.0, P.max(axis=0) + 1.0
+        lo[0] += 100.0                                      # the scan never went to the left 10 cm of the strokes
+        st = {}
+        route = PF.camera_route(traj(), FLANGE0, T_FC, clip_box=(lo, hi), stats=st,
+                                stroke_filter=PF.ik_stroke_filter(ik, [0.0] * 6))
+        for pose, _v, label in route:
+            self.assertTrue(PF._inside(np.array(pose[:3]), [(lo, hi)]), (label, pose[:3]))
+
+
 class RouteCheck(unittest.TestCase):
     def run_check(self, ik):
         route = PF.camera_route(traj(), FLANGE0, T_FC)

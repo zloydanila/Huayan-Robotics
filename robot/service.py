@@ -800,18 +800,11 @@ class RawshanService:
         try:
             traj = PF.load_traj(d, float(layer), float(width), float(pass_mm), plumb=bool(plumb))
             clip = {}
-            box = None
-            if not is_wall:     # a wall's patches come from several robot places: only the IK trim applies
-                lo, hi = PF.scan_flange_box(d)
-                da = self.controller.calibration.axis if self.controller.calibration is not None else 1
-                lo[da], hi[da] = lo[da] - 80.0, hi[da] + 80.0  # distance axis: the hold + a pilaster level
-                M = TB_.base_moved(d)                   # the robot moved since the scan? (relocalized)
-                if not np.allclose(M, np.eye(4)):       # carry the box's corners -> an axis-aligned box again
-                    import itertools
-                    C = np.array([[x, y, z] for x, y, z in itertools.product(*zip(lo, hi))])
-                    C = C @ M[:3, :3].T + M[:3, 3]
-                    lo, hi = C.min(axis=0), C.max(axis=0)
-                box = (lo, hi)
+            # only where the arm has already been while scanning (known free of pipes, frames, people's things)
+            cal = self.controller.calibration
+            if cal is None:
+                raise ValueError("нужна калибровка дистанции (какая ось -- к стене)")
+            box = PF.visited_boxes(d, cal.axis, cal.sign)
             flt = (PF.ik_stroke_filter(self._ik(), self.arm.read_joint_pose(), self._joint_limits, step_mm=20.0)
                    if hasattr(self.arm, "inverse_kin") else None)
             route = PF.camera_route(traj, TB_.scan_pose(d), HE.load(he), clip_box=box, stats=clip, stroke_filter=flt)
@@ -1010,6 +1003,10 @@ class RawshanService:
             pose = PF.camera_pose_for_point(P, TB.normal_in_base(T, fr), TB.scan_pose(d), HE.load(he))
         except ValueError as e:
             raise RuntimeError(str(e))
+        cal = self.controller.calibration
+        if cal is not None and not PF._inside(np.array(pose[:3]), PF.visited_boxes(d, cal.axis, cal.sign)):
+            raise RuntimeError("для этой точки руке пришлось бы выйти за зону, где она была при скане (там могут быть "
+                               "трубы, рамы) -- выберите точку ближе к середине скана")
         route = [(pose, MOVE_TO_START_SPEED_MM_S, "к точке")]
         red = False
         if hasattr(self.arm, "inverse_kin"):
