@@ -158,6 +158,12 @@ def verify_job(run_dir: str, raw, T_base_cloud_mm, map_ply: str = "stitched.ply"
     depth, color, ir, intr, T_frame = raw
     fr = frame_cloud(depth, color, ir, intr)
     init = np.linalg.inv(np.asarray(T_base_cloud_mm, float)) @ np.asarray(T_frame, float)
+    # only the part of the map around where the frame should be (+ the search window): the whole wall made
+    # the correlation ~8x bigger -- 50 s on a 2-patch wall (2026-11-26) for a +-40 mm check
+    Pf = np.asarray(fr.points) * 1000.0
+    Pf = Pf @ init[:3, :3].T + init[:3, 3]
+    lo, hi = Pf.min(axis=0) - 80.0, Pf.max(axis=0) + 80.0
+    A = A.crop(o3d.geometry.AxisAlignedBoundingBox(lo / 1000.0, hi / 1000.0))
     T, info = locate(A, fr, init, search_mm=40.0, rot_deg=1.5)
     P = np.asarray(fr.points)[::200] * 1000.0
     d = np.linalg.norm((P @ T[:3, :3].T + T[:3, 3]) - (P @ init[:3, :3].T + init[:3, 3]), axis=1)

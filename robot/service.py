@@ -620,7 +620,7 @@ class RawshanService:
         if vw is None:
             return None
         running = self._scan is not None and self._scan.get("kind") == "trajdry"
-        return dict(vw, running=running, trail=vw["trail"][-400:])
+        return dict(vw, running=running, trail=vw["trail"][::max(1, len(vw["trail"]) // 1500)])
 
     def _live_info(self):
         lv = self._live
@@ -1176,10 +1176,10 @@ class RawshanService:
             return
         vw["cross"] = [round(uv[0], 1), round(uv[1], 1)]
         tr = vw["trail"]
-        if not tr or math.hypot(uv[0] - tr[-1][0], uv[1] - tr[-1][1]) > 3.0:
+        if not tr or math.hypot(uv[0] - tr[-1][0], uv[1] - tr[-1][1]) > 6.0:
             tr.append(vw["cross"])
-            if len(tr) > 800:
-                del tr[: len(tr) - 800]
+            if len(tr) > 4000:                     # a whole wall: ~15 strokes x 0.5 m / 6 mm + moves
+                del tr[: len(tr) - 4000]
 
     def _draw_traj_overlay(self, color):
         """The strokes projected into the color preview: done green, current yellow, next cyan."""
