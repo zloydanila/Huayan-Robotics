@@ -192,6 +192,12 @@ class RawshanService:
         log.log(logging.WARNING if level != "info" else logging.INFO, text)
         self._messages.append(dict(t=time.strftime("%H:%M:%S"), level=level, text=text))
 
+    def _flush_messages(self):
+        """Publish the messages NOW (a long command blocks the loop that normally refreshes the
+        snapshot) -- so 'checking the route...' shows up right after the press, not at the end."""
+        with self._lock:
+            self._snapshot = dict(self._snapshot, messages=list(self._messages)[-12:])
+
     def _loop(self):
         while self._running:
             self._handle_commands()
@@ -460,7 +466,9 @@ class RawshanService:
         if self.arm is None or self._plan is None:
             return
         cal = self.controller.calibration
-        job = reach_job(self._plan, self._ik(), self.arm.read_tcp_pose().as_tuple(), self.arm.read_joint_pose(),
+        self._reach_from_pose = self.arm.read_tcp_pose().as_tuple()
+        self._reach_report_pose = None
+        job = reach_job(self._plan, self._ik(), self._reach_from_pose, self.arm.read_joint_pose(),
                         self._joint_limits, depth_axis=None if cal is None else cal.axis,
                         depth_sign=1 if cal is None else -cal.sign,   # cal.sign +1: + along the axis = farther
                         joint_vmax=self._joint_vmax, speeds=(MOVE_TO_START_SPEED_MM_S, X_SPEED_MM_S),
@@ -583,6 +591,7 @@ class RawshanService:
 
     def _reach_finished(self, report):
         self._reach_report = report
+        self._reach_report_pose = getattr(self, "_reach_from_pose", None)   # the report is valid from this pose
         n = report.counts()
         if report.worst == "ok":
             self._msg(f"Досягаемость: все {len(report.points)} кадров в порядке")
@@ -713,6 +722,20 @@ class RawshanService:
         self._require_ready()
         if self._scan is not None:
             raise RuntimeError("уже идёт скан или прогон")
+        key = (str(run), float(layer), float(width), float(pass_mm))
+        pend = getattr(self, "_traj_pending", None)
+        cur = self.arm.read_tcp_pose().as_tuple()
+        if (pend is not None and pend["key"] == key and time.monotonic() < pend["until"]
+                and float(np.linalg.norm(np.subtract(cur[:3], pend["pose"][:3]))) < 3.0):
+            # the 2nd press: the route was checked a moment ago from this very pose -- go, no recheck
+            self._traj_pending = None
+            if self._long_move_ok("trajdry", pend["route"][0][0], "к первому мазку", reach_red=pend["red"]):
+                self._start_traj(run, pend["route"])
+            return
+        self._traj_pending = None
+        self._msg("Проверяю маршрут прогона (расчёт контроллера, рука стоит)...")
+        self._flush_messages()
+        t_check = time.monotonic()
         if not re.fullmatch(r"\d{8}_\d{6}", str(run)) or not os.path.isdir(os.path.join(RUNS_DIR, run)):
             raise RuntimeError("нет такого скана")
         sys.path.insert(0, os.path.join(_MODULES, "hand_eye"))
@@ -727,7 +750,7 @@ class RawshanService:
             lo, hi = PF.scan_flange_box(d)
             da = self.controller.calibration.axis if self.controller.calibration is not None else 1
             lo[da], hi[da] = lo[da] - 80.0, hi[da] + 80.0  # distance axis: the hold + a pilaster level -- no limit
-            flt = (PF.ik_stroke_filter(self._ik(), self.arm.read_joint_pose(), self._joint_limits)
+            flt = (PF.ik_stroke_filter(self._ik(), self.arm.read_joint_pose(), self._joint_limits, step_mm=20.0)
                    if hasattr(self.arm, "inverse_kin") else None)
             route = PF.camera_route(traj, PF.first_shot_pose(d), HE.load(he), clip_box=(lo, hi), stats=clip,
                                     stroke_filter=flt)
@@ -740,7 +763,7 @@ class RawshanService:
         if hasattr(self.arm, "inverse_kin"):
             cal = self.controller.calibration
             job = PF.route_check(route, self._ik(), cur, self.arm.read_joint_pose(), self._joint_limits,
-                                 self._joint_vmax, self._space, start_speed=MOVE_TO_START_SPEED_MM_S)
+                                 self._joint_vmax, self._space, start_speed=MOVE_TO_START_SPEED_MM_S, step_mm=10.0)
             try:
                 while True:
                     next(job)
@@ -754,11 +777,17 @@ class RawshanService:
                 risk = "; ".join(t for st, t in rep["issues"] if st == "bad")[:300]
             elif rep["worst"] == "ok":
                 self._msg(f"Маршрут прогона проверен: {len(route)} точек, рука дотянется")
+            log.info("trajectory dry run check: %d IK calls, %.1f s", rep.get("calls", 0), time.monotonic() - t_check)
         if clip.get("cut") or clip.get("dropped"):
             self._msg(f"Мазки обрезаны до зоны, куда рука дотянется без сингулярности: обрезано {clip.get('cut', 0)}, "
                       f"пропущено {clip.get('dropped', 0)} из {clip.get('strokes', 0)} (края карты)")
         if not self._long_move_ok("trajdry", route[0][0], "к первому мазку", reach_red=bool(risk)):
+            self._traj_pending = dict(key=key, route=route, red=bool(risk), pose=cur,
+                                      until=time.monotonic() + CONFIRM_WINDOW_S)
             return
+        self._start_traj(run, route)
+
+    def _start_traj(self, run, route):
         self.heartbeat()
         self.arm.stop()
         self.controller.state = STATE_READY
@@ -778,15 +807,27 @@ class RawshanService:
             raise RuntimeError("сначала отметьте оба угла области" + (f" ({self._plan_error})" if self._plan_error else ""))
         if self.controller.state not in (STATE_READY, STATE_RUNNING):
             raise RuntimeError("удержание в ошибке или калибровка не завершена")
-        # Always a FRESH check from where the arm is now: the arm may have been jogged since the corners
-        # were marked (another route to corner 1), the area shifted... ~0.5 s of IK, the arm stands still.
-        try:
-            self._start_reach()
-            if self._reach is not None:
-                self._reach_to_end()
-        except ElfinError as e:
-            self._reach = None
-            self._msg(f"Проверка досягаемости перед стартом не удалась: {e}", "warn")
+        # A check from where the arm is NOW: the arm may have been jogged since the corners were marked
+        # (another route to corner 1). Reused if the last finished check of this plan started from this
+        # pose (a 2nd press to confirm, or the background check already done) -- every press used to
+        # redo ~600 IK calls, long enough for the 10 s confirm window to run out.
+        cur = self.arm.read_tcp_pose().as_tuple()
+        rp = getattr(self, "_reach_report_pose", None)
+        fresh = (self._reach_report is not None and rp is not None
+                 and (self._reach is None or self._reach["kind"] == "shift")
+                 and float(np.linalg.norm(np.subtract(cur[:3], rp[:3]))) < 3.0)
+        if not fresh:
+            try:
+                self._msg("Проверяю, дотянется ли рука по всему маршруту...")
+                self._flush_messages()
+                t0 = time.monotonic()
+                self._start_reach()
+                if self._reach is not None:
+                    self._reach_to_end()
+                log.info("reach check before start: %.1f s", time.monotonic() - t0)
+            except ElfinError as e:
+                self._reach = None
+                self._msg(f"Проверка досягаемости перед стартом не удалась: {e}", "warn")
         red = self._reach_report is not None and self._reach_report.worst == "bad"
         if not self._long_move_ok(kind, self._plan.start_pose, "в угол 1", red):
             return
