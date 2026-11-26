@@ -305,19 +305,30 @@ class RawshanService:
             self._encode_preview(frame, prot)
         self._update_snapshot(pose, dist_mm, protrusion_text)
 
+    def _safe_overlay(self, name, fn, img):
+        """Drawing ON the preview must never cost the preview itself (or the control loop): an error is
+        logged once per kind and the picture goes out without that overlay."""
+        try:
+            fn(img)
+        except Exception:
+            seen = self.__dict__.setdefault("_overlay_errors", set())
+            if name not in seen:
+                seen.add(name)
+                log.exception("preview %s failed (picture sent without it)", name)
+
     def _encode_preview(self, frame, prot):
         h, w = frame.color_bgr.shape[:2]
         ph = int(PREVIEW_W * h / w)
         color = cv2.resize(frame.color_bgr, (PREVIEW_W, ph))
         depth = cv2.resize(colorize_depth(frame.depth_mm), (PREVIEW_W, ph))
-        self._draw_traj_overlay(color)
+        self._safe_overlay("trajectory overlay", self._draw_traj_overlay, color)
         for img in (color, depth):
             cv2.drawMarker(img, (PREVIEW_W // 2, ph // 2), (0, 255, 255), cv2.MARKER_CROSS, 22, 2)
         if prot is not None and prot.is_protruding and prot.closest_yx:
             py, px = prot.closest_yx
             cv2.circle(depth, (int(px * PREVIEW_W / w), int(py * ph / h)), 12, (0, 0, 255), 2)
         img = np.vstack([color, depth])
-        self._draw_live_edges(img)
+        self._safe_overlay("live edges", self._draw_live_edges, img)
         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
         if ok:
             with self._lock:
