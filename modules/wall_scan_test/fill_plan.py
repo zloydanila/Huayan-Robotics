@@ -28,10 +28,12 @@ TOP_PERCENTILE = 99.5           # "highest bump" ignoring the noisiest 0.5% of c
 EDGE_TRIM_MM = 8.0              # frame-edge depth is the noisiest -- drop a thin border of the map
 MAX_LAYER_MM = 30.0             # thicker than this -> usually two passes (gypsum), reported separately
 KG_PER_LITRE = 0.85             # gypsum plaster consumption ~8.5 kg/m2 per 10 mm (Rotband-like)
-PLAN_VERSION = 6                # bump when the maths changes -> cached fill_*.json are recomputed
+PLAN_VERSION = 7                # bump when the maths changes -> cached fill_*.json are recomputed
 NOT_WALL_MM = 50.0              # farther than this from the plane = not the wall (opening, object) -> excluded.
                                 # 15 mm (first try) cut away a REAL 45 mm bulge (scan 2026-11-18 10:01): real walls
                                 # deviate by several cm, which is exactly what plaster is for
+NOT_WALL_FRONT_MM = 120.0       # ... but IN FRONT of the wall only this far: a pilaster / a step is a LEVEL, not
+                                # "not the wall" (2026-11-26: a +49..+50 mm pilaster was cut in half at 50 mm)
 NOT_WALL_GROW_MM = 6.0          # ... plus this much around it (the transition is smeared by the depth filter)
 OTHER_SURFACE_MM = 15.0         # a region this far off the wall, at the map edge, behind a STEEP edge = another
 OTHER_SURFACE_SLOPE = 1.0       # surface (inside corner, reveal, pilaster): median slope of its transition > 45 deg.
@@ -158,7 +160,7 @@ def compute_fill_plan(heightmap_mm: np.ndarray, cell_mm: float = 2.0, min_layer_
         raise ValueError("слишком мало данных на карте для расчёта")
     # not the wall: plywood edge and what's behind it, a door frame, a box... far off the plane
     med = float(np.median(h[mask]))
-    far = mask & (np.abs(h - med) > NOT_WALL_MM)
+    far = mask & (((h - med) < -NOT_WALL_MM) | ((h - med) > NOT_WALL_FRONT_MM))
     if far.any():
         k = max(1, int(round(NOT_WALL_GROW_MM / cell_mm)))
         far = cv2.dilate(far.astype(np.uint8), np.ones((2 * k + 1, 2 * k + 1), np.uint8)) > 0

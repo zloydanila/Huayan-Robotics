@@ -529,6 +529,9 @@ class WallScanCheckpoint1:
         _advance_to_next_shot() appends captures in that same order as the
         scan actually proceeds.
         """
+        import time as _time
+        self.timings = getattr(self, "timings", {})
+        _t0 = _time.monotonic()
         self._join_dumps()
         try:
             # Captures may still be processing in the background (the caller's
@@ -540,6 +543,8 @@ class WallScanCheckpoint1:
         except Exception as e:
             self._fail(f"background processing of a capture failed: {e}")
             return
+        self.timings["ожидание обработки кадров"] = _time.monotonic() - _t0
+        _t0 = _time.monotonic()
         log.info("Running pose-graph stitch across %d captures (%d x %d grid)...",
                   len(clouds), self.x_steps, self.y_steps)
         # with the camera calibrated on the arm, frames are laid out by the robot's moves through the REAL
@@ -569,12 +574,15 @@ class WallScanCheckpoint1:
         # the overlaps (seam_adjust.py). Optional -- a failure keeps the plain merge.
         intr = next((r.get("intrinsics") for r in self._raws if isinstance(r, dict) and r.get("intrinsics") is not None), None)
         if SEAM_ADJUST and intr is not None and len(clouds) > 1:
+            self.timings["сшивка"] = _time.monotonic() - _t0
+            _t0 = _time.monotonic()
             try:
                 from seam_adjust import adjust_and_merge
                 self.result, info = adjust_and_merge(clouds, abs_poses, intr, return_info=True)
                 self.result_weights = info["weights"]
             except Exception as e:
                 log.warning("seam adjust skipped: %s", e)
+        self.timings["швы"] = _time.monotonic() - _t0
         self.state = PHASE_DONE
         log.info("Grid scan done: %d captures (%d x %d), %d total points",
                   self._shot_index, self.x_steps, self.y_steps, len(self.result.points))

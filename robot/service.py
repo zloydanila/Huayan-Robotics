@@ -1472,6 +1472,11 @@ class RawshanService:
                 return
             if s["phase"] == "scan":
                 cp = s["cp"]
+                now = time.monotonic()                     # where the scan's time goes (shown at the end)
+                tst = s.setdefault("tstat", {})
+                key = "съёмка" if cp.state != PHASE_STITCHING else "обработка"
+                tst[key] = tst.get(key, 0.0) + now - s.get("t_last", now)
+                s["t_last"] = now
                 if cp.state == PHASE_STITCHING:
                     self._update_snapshot(pose, dist_mm, "")  # show "stitching" before the blocking stitch
                 cp.update(pose, dist_mm, self.controller, self.arm)
@@ -1522,6 +1527,7 @@ class RawshanService:
     def _finish_scan(self, cp):
         s = self._scan
         s["phase"] = "saving"
+        t_save = time.monotonic()
         self.arm.stop()
         self.controller.state = STATE_READY  # the approach left distance hold RUNNING -- don't keep driving the arm
         self._update_snapshot(None, None, "")
@@ -1553,7 +1559,13 @@ class RawshanService:
             json.dump(result, f, indent=2, ensure_ascii=False)
         self._result = result
         self._scan = None
-        self._msg(f"Скан готов за {result['seconds']} с: {result['points']} точек")
+        tm = dict(s.get("tstat", {}))
+        tm.pop("обработка", None)                   # = the stitch stage below, split into its parts
+        tm.update(getattr(cp, "timings", {}) or {})
+        tm["карта и файлы"] = time.monotonic() - t_save
+        parts = ", ".join(f"{k} {v:.0f} с" for k, v in tm.items())
+        self._msg(f"Скан готов за {result['seconds']} с: {result['points']} точек ({parts})"
+                  + (" -- ноутбук от батареи: скан в ~3 раза медленнее" if _on_battery() else ""))
 
     # --- jog from the Rawshan page (hold-to-move) --------------------------------
 

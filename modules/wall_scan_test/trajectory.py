@@ -310,7 +310,9 @@ def trajectory_for_run(run_dir: str, min_layer_mm: float, width_mm: float = DEFA
     if os.path.exists(js) and (not os.path.exists(hm_npz) or os.path.getmtime(js) >= os.path.getmtime(hm_npz)):
         with open(js, encoding="utf-8") as f:
             cached = json.load(f)
-        if cached.get("v") == TRAJ_VERSION and cached.get("calib_stamp") == _calib_stamp(run_dir):
+        from fill_plan import PLAN_VERSION
+        if (cached.get("v") == TRAJ_VERSION and cached.get("calib_stamp") == _calib_stamp(run_dir)
+                and cached.get("plan_v") == PLAN_VERSION):
             out = traj_summary(cached)
             out.update(png=name + ".png", json=name + ".json")
             return out
@@ -329,6 +331,8 @@ def trajectory_for_run(run_dir: str, min_layer_mm: float, width_mm: float = DEFA
     tr["levels"] = plan.get("levels") or []
     _add_base_coordinates(tr, run_dir)
     tr["calib_stamp"] = _calib_stamp(run_dir)
+    from fill_plan import PLAN_VERSION
+    tr["plan_v"] = PLAN_VERSION              # a new plan (maths changed) -> a new path
     tr.update(v=TRAJ_VERSION, min_layer_mm=float(min_layer_mm), extent_mm=[round(float(x), 1) for x in extent])
     save_trajectory_png(tr, plan["thickness_mm"], extent, os.path.join(run_dir, name + ".png"))
     with open(js, "w", encoding="utf-8") as f:
