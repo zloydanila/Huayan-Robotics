@@ -82,5 +82,11 @@ class ServerApi(unittest.TestCase):
         self.assertNotIn("run", got[1][1])
 
 
+    def test_mapview_rejects_bad_input(self):
+        self.assertEqual(self.c.get("/rawshan/api/mapview?run=../x").status_code, 404)
+        self.assertIn("point_at", server.ALLOWED_COMMANDS)
+        self.assertEqual(server.COMMAND_ARGS["point_at"], {"run", "u", "v"})
+
+
 if __name__ == "__main__":
     unittest.main()

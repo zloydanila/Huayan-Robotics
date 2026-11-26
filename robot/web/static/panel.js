@@ -653,6 +653,17 @@
     if (sp) { jogSpeed = +sp.getAttribute("data-speed"); try { localStorage.setItem("rawshan.jog.speed", jogSpeed); } catch (x) {} render(); }
     var fl = e.target.closest("[data-layer]");
     if (fl) { fillLayer = +fl.getAttribute("data-layer"); try { localStorage.setItem("rawshan.fill.layer", fillLayer); } catch (x) {} loadFill(); loadTraj("rs-traj"); if (mapMode === "3d") showMap("rs-map"); }
+    var pvm = e.target.closest("[data-pvmode]");
+    if (pvm) { pvMode = pvm.getAttribute("data-pvmode"); loadPointView(true); }
+    var pvs = e.target.closest("#rs-pv svg");
+    if (pvs && pvs.getScreenCTM()) {
+      var pt = pvs.createSVGPoint();
+      pt.x = e.clientX; pt.y = e.clientY;
+      var q = pt.matrixTransform(pvs.getScreenCTM().inverse());
+      pointPick = { run: $("rs-pv").getAttribute("data-run"), u: Math.round(q.x), v: Math.round(-q.y) };
+      drawPointView();
+    }
+    if (e.target.closest("[data-pointgo]") && pointPick) send("point_at", { run: pointPick.run, u: pointPick.u, v: pointPick.v });
     var td = e.target.closest("[data-trajdry]");
     if (td) {
       var q = {};
@@ -913,11 +924,55 @@
         '<span class="rs-seg"><button data-layer="2">2</button><button data-layer="5">5</button><button data-layer="10">10 мм</button></span></div>' +
         '<div class="in" id="rs-fill-img"><div class="rs-muted" style="padding:20px">Считаю…</div></div></div>' +
         "</div>" +
-        trajBox("rs-traj", "run=" + encodeURIComponent(r.run)) +
+        trajBox("rs-traj", "run=" + encodeURIComponent(r.run)) + pointBox(r.run) +
         '<div class="rs-muted">Гипсовая штукатурка, ~0.85 кг на 1 л слоя. Плоскость готовой стены — параллельно средней плоскости скана ' +
         "(не по отвесу). Отвес считается по позам руки и замерам дистанции — верен, если основание робота стоит по уровню.</div>" : "");
     fillKey = "";
-    if (r.heightmap) { loadFill(); showMap("rs-map"); loadTraj("rs-traj"); }
+    if (r.heightmap) { loadFill(); showMap("rs-map"); loadTraj("rs-traj"); loadPointView(); }
+  }
+  // Accuracy check: click a detail on the map, the arm points the camera's cross at it (service: point_at)
+  var pvMode = "detail", pointPick = null, pvData = null;
+  function pointBox(run) {
+    return '<div class="rs-box" style="margin-top:12px"><div class="h">Навести камеру на точку — проверка точности' +
+      '<span class="sp"></span><span class="rs-seg"><button data-pvmode="shape">вся форма</button>' +
+      '<button data-pvmode="detail">мелкие неровности</button></span></div>' +
+      '<div class="in" id="rs-pv" data-run="' + esc(run) + '"><div class="rs-muted" style="padding:20px">Загружаю карту…</div></div></div>';
+  }
+  function loadPointView(force) {
+    var box = $("rs-pv");
+    if (!box) return;
+    page.querySelectorAll("[data-pvmode]").forEach(function (b) { b.classList.toggle("on", b.getAttribute("data-pvmode") === pvMode); });
+    var key = box.getAttribute("data-run") + "/" + pvMode;
+    if (!force && box.getAttribute("data-key") === key) return;
+    box.setAttribute("data-key", key);
+    fetch(API + "/mapview?run=" + encodeURIComponent(box.getAttribute("data-run")) + "&mode=" + pvMode, { cache: "no-store" })
+      .then(function (x) { return x.json(); }).then(function (m) {
+        if (!$("rs-pv") || $("rs-pv").getAttribute("data-key") !== key) return;
+        if (m.error) { $("rs-pv").innerHTML = '<div class="rs-err" style="padding:20px">' + esc(m.error) + "</div>"; return; }
+        pvData = m;
+        drawPointView();
+      })["catch"](function () {});
+  }
+  function drawPointView() {
+    var box = $("rs-pv"), m = pvData;
+    if (!box || !m) return;
+    var e = m.extent, W = e[1] - e[0], H = e[3] - e[2], run = box.getAttribute("data-run");
+    var pk = pointPick && pointPick.run === run ? pointPick : null;
+    var svg = '<svg viewBox="' + e[0] + " " + (-e[3]) + " " + W + " " + H + '" style="width:100%;display:block;cursor:crosshair;' +
+      'border-radius:4px;background:#ddd"><image href="' + m.png_url + '" x="' + e[0] + '" y="' + (-e[3]) + '" width="' + W +
+      '" height="' + H + '" preserveAspectRatio="none"/>';
+    if (pk) {
+      svg += '<g stroke="#ffd400" stroke-width="3"><line x1="' + (pk.u - 14) + '" y1="' + (-pk.v) + '" x2="' + (pk.u + 14) + '" y2="' + (-pk.v) +
+        '"/><line x1="' + pk.u + '" y1="' + (-pk.v - 14) + '" x2="' + pk.u + '" y2="' + (-pk.v + 14) + '"/></g>' +
+        '<circle cx="' + pk.u + '" cy="' + (-pk.v) + '" r="9" fill="none" stroke="#000" stroke-width="1.5"/>';
+    }
+    svg += "</svg>";
+    box.innerHTML = svg + '<div class="rs-row" style="margin:8px 0 0">' +
+      '<button class="rs-b warn" data-pointgo' + (pk ? "" : " disabled") + '>Навести камеру</button>' +
+      '<span class="rs-muted">' + (pk ? "точка: вдоль стены " + pk.u + " мм, вверх " + pk.v + " мм" : "кликните по карте") + "</span></div>" +
+      '<div class="rs-muted" style="margin-top:6px">Кликните по заметной детали — ребру выступа, ямке, трещине или крестику маркером на ' +
+      "стене — и нажмите «Навести камеру». Рука поставит камеру на 26 см так, что жёлтый крестик смотрит в эту точку. " +
+      "Крестик на детали — цепочка точная; промах в мм — её ошибка. Робот не должен был переезжать после скана.</div>";
   }
   function trajBox(id, q) {
     function seg(attr, vals, cur, unit) {
@@ -1280,7 +1335,7 @@
     $("rs-scan").textContent = cf && cf.kind === "scan" ? (cf.reach ? "Подтвердить: есть красные кадры" : "Подтвердить: рука уедет на " + cf.dist_cm + " см") : "Скан";
     var sc = s.scan;
     guard($("rs-progress")).innerHTML = sc && sc.kind !== "autocal" ?
-      "<b style=\"color:#fff\">" + (sc.kind === "dry" ? "Сухой прогон" : sc.kind === "trajdry" ? "Прогон траектории" : "Скан") + ": " + sc.phase_ru + "</b>" +
+      "<b style=\"color:#fff\">" + (sc.kind === "dry" ? "Сухой прогон" : sc.kind === "trajdry" ? "Прогон траектории" : sc.kind === "pointat" ? "Наведение на точку" : "Скан") + ": " + sc.phase_ru + "</b>" +
       (sc.row ? " · ряд " + sc.row + " из " + sc.rows : "") + " · " + (sc.kind === "dry" ? "точка " : "кадр ") + sc.done + " из " +
       sc.total + " · " + fmtTime(sc.elapsed_s) + bar(sc.total ? 100 * sc.done / sc.total : 0) +
       '<div class="rs-muted">Не сворачивайте вкладку — без связи со страницей рука остановится.</div>' :

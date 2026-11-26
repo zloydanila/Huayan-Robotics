@@ -130,6 +130,58 @@ def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = ST
     return route
 
 
+def camera_pose_for_point(P, normal, flange_pose0, T_flange_cam, standoff_mm: float = STANDOFF_MM):
+    """Flange pose (orientation of flange_pose0) with the camera's optical axis through base point P,
+    standoff_mm from the surface (the same as for the strokes) -- the "point the camera at" check."""
+    from collect import pose_to_T
+    R_f = pose_to_T(flange_pose0)[:3, :3]
+    z_cam = R_f @ np.asarray(T_flange_cam)[:3, 2]
+    t_cam = R_f @ np.asarray(T_flange_cam)[:3, 3]
+    n = np.asarray(normal, dtype=float)
+    n /= np.linalg.norm(n)
+    cos = float(-z_cam @ n)
+    if cos < 0.5:
+        raise ValueError("камера при скане не смотрела на стену (угол к нормали > 60°)")
+    C = np.asarray(P, dtype=float) - z_cam * (standoff_mm / cos)
+    return [float(v) for v in (C - t_cam)] + list(flange_pose0[3:6])
+
+
+def save_map_view(run_dir: str, mode: str = "shape") -> dict:
+    """A picture of the map WITHOUT axes (pixel = map cell, north up) for clicking a point in the panel:
+    'shape' = deviation from the wall plane (separate -/+ scales), 'detail' = small defects (relief).
+    Returns dict(png, extent)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from fill_plan import load_heightmap
+    h, ext, cell = load_heightmap(run_dir)
+    if mode == "detail":
+        from relief import local_relief
+        h = local_relief(h, cell)
+    v = h[np.isfinite(h)]
+    lo = min(float(np.percentile(v, 0.5)), -0.3) if v.size else -1.0
+    hi = max(float(np.percentile(v, 99.5)), 0.3) if v.size else 1.0
+    x = np.where(h < 0, h / -lo, h / hi)
+    rgba = plt.get_cmap("RdBu_r")((np.clip(x, -1, 1) + 1) / 2)
+    rgba[~np.isfinite(h)] = (0.85, 0.85, 0.85, 1.0)
+    name = f"map_view_{mode}.png"
+    plt.imsave(os.path.join(run_dir, name), np.flipud(rgba))
+    return dict(png=name, extent=[round(float(e), 1) for e in ext], lo_mm=round(lo, 1), hi_mm=round(hi, 1))
+
+
+def map_height(run_dir: str, u: float, v: float, radius_mm: float = 4.0):
+    """Height of the map (mm, + towards the camera) around (u, v): median of the cells within radius."""
+    from fill_plan import load_heightmap
+    h, (u0, u1, v0, v1), cell = load_heightmap(run_dir)
+    j, i = (u - u0) / cell, (v - v0) / cell
+    r = max(1, int(round(radius_mm / cell)))
+    ii, jj = int(round(i)), int(round(j))
+    blk = h[max(0, ii - r): ii + r + 1, max(0, jj - r): jj + r + 1]
+    if blk.size == 0 or not np.isfinite(blk).any():
+        return None
+    return float(np.nanmedian(blk))
+
+
 def ik_stroke_filter(ik, start_joints, limits=None, step_mm: float = 10.0):
     """A stroke_filter for camera_route: samples the stroke every step_mm through the controller's IK
     (chained from the previous stroke's joints, the way the arm will drive) and keeps the LONGEST run

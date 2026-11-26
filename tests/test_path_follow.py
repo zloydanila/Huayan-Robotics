@@ -97,6 +97,17 @@ class Live(unittest.TestCase):
         self.assertAlmostEqual(y, 400.0, delta=0.5)
 
 
+class PointAt(unittest.TestCase):
+    def test_the_camera_axis_goes_through_the_picked_point(self):
+        P = np.array([-120.0, -748.0, 830.0])
+        pose = PF.camera_pose_for_point(P, [0.0, 1.0, 0.0], FLANGE0, T_FC)
+        T = pose_to_T(pose) @ T_FC
+        to_p = P - T[:3, 3]
+        z = T[:3, 2]
+        self.assertLess(np.linalg.norm(to_p - (to_p @ z) * z), 1e-6)
+        self.assertAlmostEqual(abs(to_p[1]), PF.STANDOFF_MM, delta=1e-6)
+
+
 class RouteCheck(unittest.TestCase):
     def run_check(self, ik):
         route = PF.camera_route(traj(), FLANGE0, T_FC)

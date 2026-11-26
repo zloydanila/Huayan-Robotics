@@ -802,6 +802,62 @@ class RawshanService:
             return
         self._start_traj(run, route, clip.get("segments"))
 
+    def _cmd_point_at(self, run: str = "", u: float = 0.0, v: float = 0.0):
+        """Accuracy check: the camera's optical axis to a point picked on the map (u, v, mm), 26 cm off
+        the wall, the scan's orientation. The yellow cross should land on the detail picked -- the miss
+        is the error of the whole chain (scan -> map -> hand-eye -> arm)."""
+        import re
+        import path_follow as PF
+        self._require_ready()
+        if self._scan is not None:
+            raise RuntimeError("уже идёт скан или прогон")
+        if not re.fullmatch(r"\d{8}_\d{6}", str(run)) or not os.path.isdir(os.path.join(RUNS_DIR, run)):
+            raise RuntimeError("нет такого скана")
+        sys.path.insert(0, os.path.join(_MODULES, "hand_eye"))
+        import solve as HE
+        import to_base as TB
+        he = os.path.join(_MODULES, "hand_eye", "hand_eye.json")
+        d = os.path.join(RUNS_DIR, run)
+        T = TB.base_from_cloud(d)
+        fr = TB.map_frame(os.path.join(d, "heightmap.npz"))
+        if T is None or fr is None or not os.path.isfile(he):
+            raise RuntimeError("скан не в координатах робота (нет калибровки камеры на руке или карта старая)")
+        h = PF.map_height(d, float(u), float(v))
+        if h is None:
+            raise RuntimeError("в этой точке карты нет данных")
+        P = TB.map_to_base(T, fr, float(u), float(v), h)
+        try:
+            pose = PF.camera_pose_for_point(P, TB.normal_in_base(T, fr), PF.first_shot_pose(d), HE.load(he))
+        except ValueError as e:
+            raise RuntimeError(str(e))
+        route = [(pose, MOVE_TO_START_SPEED_MM_S, "к точке")]
+        red = False
+        if hasattr(self.arm, "inverse_kin"):
+            try:
+                job = PF.route_check(route, self._ik(), self.arm.read_tcp_pose().as_tuple(), self.arm.read_joint_pose(),
+                                     self._joint_limits, self._joint_vmax, self._space,
+                                     start_speed=MOVE_TO_START_SPEED_MM_S, step_mm=10.0)
+                while True:
+                    next(job)
+            except StopIteration as stop:
+                rep = stop.value
+                for st_, text in rep["issues"][:3]:
+                    self._msg(("Красное: " if st_ == "bad" else "Жёлтое: ") + text, "warn")
+                red = rep["worst"] == "bad"
+            except ElfinError as e:
+                raise RuntimeError(f"проверка не удалась: {e}")
+        if not self._long_move_ok("pointat", pose, "к точке", reach_red=red):
+            return
+        self.heartbeat()
+        self.arm.stop()
+        self.controller.state = STATE_READY
+        self._point_target = dict(run=run, u=round(float(u), 1), v=round(float(v), 1), h=round(h, 1),
+                                  base=[round(float(x), 1) for x in P])
+        self._scan = dict(kind="pointat", phase="trajdry", route=route, idx=0, sent=False, t0=time.monotonic(),
+                          first_speed=MOVE_TO_START_SPEED_MM_S)
+        self._msg(f"Навожу камеру на точку карты ({float(u):.0f}, {float(v):.0f}) мм -- робот в "
+                  f"({P[0]:.0f}, {P[1]:.0f}, {P[2]:.0f}) мм")
+
     def _traj_live_setup(self, run, segments):
         """The live view of the dry run (path_follow.LiveView): the strokes in the camera picture and
         the pop-up plan with where the camera looks. Optional -- the run goes on without it."""
@@ -1043,7 +1099,11 @@ class RawshanService:
             if s["phase"] == "trajdry":
                 if s["idx"] >= len(s["route"]):
                     self._scan = None
-                    self._msg("Прогон траектории завершён")
+                    if s["kind"] == "pointat":
+                        self._msg("Камера смотрит на выбранную точку: жёлтый крестик должен стоять на детали. "
+                                  "Промах в мм = точность всей цепочки")
+                    else:
+                        self._msg("Прогон траектории завершён")
                     return
                 pose_t, speed, _label = s["route"][s["idx"]]
                 if self._move_step(s, pose_t, s["first_speed"] if s["idx"] == 0 else speed):

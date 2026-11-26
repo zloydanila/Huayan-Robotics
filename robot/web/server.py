@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import sys
+import time
 
 import httpx
 import uvicorn
@@ -50,10 +51,10 @@ ALLOWED_COMMANDS = {"connect", "disconnect", "stop", "cal_distance_start", "cal_
                     "cal_confirm", "cal_cancel", "save_calibration", "load_calibration", "hold_start", "reset_fault",
                     "corner", "corners_clear", "set_overlap", "dry_run", "scan",
                     "jog", "jog_stop", "auto_calibrate", "shift_area", "scan_resume",
-                    "ql_lock", "ql_unlock", "traj_dry"}
+                    "ql_lock", "ql_unlock", "traj_dry", "point_at"}
 # Arguments a command may carry in its JSON body (anything else is dropped).
 COMMAND_ARGS = {"corner": {"n"}, "set_overlap": {"value"}, "jog": {"dir", "speed"}, "shift_area": {"dx", "dy"},
-                "traj_dry": {"run", "layer", "width", "pass_mm"}}
+                "traj_dry": {"run", "layer", "width", "pass_mm"}, "point_at": {"run", "u", "v"}}
 JOG_DIRECTIONS = {"x+", "x-", "y+", "y-", "z+", "z-", "toward", "away", "left", "right", "up", "down"}
 WALL_SCAN_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                              "modules", "wall_scan_test")
@@ -275,6 +276,22 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
         except Exception as e:
             return _wall_error(e)
         return JSONResponse(dict(out, png_url=f"/rawshan/walls/{wid}/{out['png']}"), headers={"Cache-Control": "no-store"})
+
+    @app.get("/rawshan/api/mapview")
+    async def api_mapview(run: str, mode: str = "shape"):
+        """The map without axes (pixel = cell) to click a point on -- path_follow.save_map_view()."""
+        if not RUN_NAME_RE.match(run) or not os.path.isdir(os.path.join(RUNS_DIR, run)):
+            return JSONResponse({"error": "нет такого скана"}, status_code=404)
+        if mode not in ("shape", "detail"):
+            return JSONResponse({"error": "mode: shape | detail"}, status_code=400)
+        import path_follow as PF
+        try:
+            out = await asyncio.to_thread(PF.save_map_view, os.path.join(RUNS_DIR, run), mode)
+        except Exception as e:
+            log.exception("map view failed")
+            return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse(dict(out, png_url=f"/rawshan/runs/{run}/{out['png']}?v={int(time.time())}"),
+                            headers={"Cache-Control": "no-store"})
 
     @app.get("/rawshan/api/trajectory")
     async def api_trajectory(run: str = "", wall: str = "", layer: float = 5.0, width: float = 60.0, pass_mm: float = 10.0):
