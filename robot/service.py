@@ -90,7 +90,7 @@ AUTOCAL_SAMPLES = 12
 AUTOCAL_SKIP_FRAMES = 6  # frames ignored after each move (settling) before measuring
 SCAN_PHASE_RU = {
     "reloc_cap": "привязка: снимок стены",
-    "reloc_move": "привязка: сдвиг на 13 см",
+    "reloc_move": "привязка: сдвиг вдоль стены",
     "reloc_wait": "привязка: ищу себя на карте скана (~15 с)",
     "trajdry": "прогон траектории",
     "ac_measure": "измерение", "ac_measure1": "измерение", "ac_move": "сдвиг на 15 мм", "ac_back": "возврат",
@@ -456,7 +456,7 @@ class RawshanService:
         if s["phase"] == "trajdry":
             done, total = s.get("idx", 0), len(s.get("route", []))
         if s["kind"] == "reloc":
-            done, total = s.get("step", 0) + (1 if s["phase"] == "reloc_wait" else 0), 3
+            done, total = s.get("step", 0) + (1 if s["phase"] == "reloc_wait" else 0), 4
         if s["kind"] == "autocal":
             done, total = s.get("axis_i", 0), 3
         return dict(kind=s["kind"], phase=phase, phase_ru=SCAN_PHASE_RU.get(phase, phase), done=done, total=total,
@@ -851,7 +851,10 @@ class RawshanService:
         pose0 = self.arm.read_tcp_pose().as_tuple()
         X, CD = TB.calibration()
         right = (pose_to_T(pose0)[:3, :3] @ X[:3, :3])[:, 0]           # the camera's image-right, base frame
+        # three frames: here, 13 cm right, 13 cm left (26 cm of extra width pins the rotation about the
+        # wall normal: offline 2 -> 3 frames took the error at the wall 2.45 -> 1.08 mm, max 5.6 -> 1.4 mm)
         pose1 = tuple(list(np.add(pose0[:3], right * self.RELOC_STEP_MM)) + list(pose0[3:6]))
+        pose2 = tuple(list(np.add(pose0[:3], -right * self.RELOC_STEP_MM)) + list(pose0[3:6]))
         if self._gap_mm is not None and self._gap_mm < 200.0:
             raise RuntimeError("камера ближе 20 см к стене -- отъедьте на ~26 см")
         self.heartbeat()
@@ -861,13 +864,14 @@ class RawshanService:
         # RELOC_TEST_MOVE -- the search must find exactly that move; the answer is compared, NOT saved
         M = pose_to_T(self.RELOC_TEST_MOVE) if test else None
         self._scan = dict(kind="reloc", phase="reloc_cap", step=0, t0=time.monotonic(), sent=False, run=run,
-                          route=[(pose1, MOVE_TO_START_SPEED_MM_S, "сдвиг")], idx=0, raws=[], T_old=T_old,
+                          route=[(pose1, MOVE_TO_START_SPEED_MM_S, "вправо"), (pose2, MOVE_TO_START_SPEED_MM_S, "влево"),
+                                 (tuple(pose0), MOVE_TO_START_SPEED_MM_S, "назад")], idx=0, raws=[], T_old=T_old,
                           X=X, CD=CD, settle_until=time.monotonic() + 0.6, M=M)
         if test:
             self._msg("Проверка привязки: робот стоит, но расчёт считает, что его сдвинули на 40 см и повернули на 5°. "
                       "Ответ сравнится с этим и НЕ сохранится")
-        self._msg(f"Привязка к скану {run}: снимок здесь, потом сдвиг на {self.RELOC_STEP_MM / 10:.0f} см вдоль кадра "
-                  "и второй снимок. Камера должна смотреть на уже снятую стену")
+        self._msg(f"Привязка к скану {run}: 3 снимка -- здесь, на {self.RELOC_STEP_MM / 10:.0f} см вправо и влево вдоль "
+                  "кадра, потом рука вернётся. Камера должна смотреть на уже снятую стену")
 
     def _reloc_tick(self, s):
         from collect import pose_to_T
@@ -884,8 +888,8 @@ class RawshanService:
                 T_frame = s["M"] @ T_frame                  # as seen from the virtually moved base
             s["raws"].append((depth, color, ir, intr, T_frame.tolist()))
             s["step"] += 1
-            if len(s["raws"]) == 1:
-                s["phase"] = "reloc_move"
+            if len(s["raws"]) < 3:
+                s.update(phase="reloc_move", idx=len(s["raws"]) - 1)
             else:
                 import relocalize as RL
                 d = os.path.join(RUNS_DIR, s["run"])
@@ -900,13 +904,17 @@ class RawshanService:
                     log.exception("saving relocalization frames")
                 s["future"] = self._pool.submit(RL.relocalize_job, d, s["raws"], s["T_old"].tolist())
                 s["raws"] = None
-                s["phase"] = "reloc_wait"
+                s.update(phase="reloc_wait", idx=2, back=False)
             return
         if s["phase"] == "reloc_move":
-            if self._move_step(s, s["route"][0][0], MOVE_TO_START_SPEED_MM_S):
+            if self._move_step(s, s["route"][s["idx"]][0], MOVE_TO_START_SPEED_MM_S):
                 s.update(phase="reloc_cap", settle_until=time.monotonic() + 0.6)
             return
         if s["phase"] == "reloc_wait":
+            if not s["back"]:                       # back to where the operator put the camera, while it computes
+                if self._move_step(s, s["route"][2][0], MOVE_TO_START_SPEED_MM_S):
+                    s["back"] = True
+                return
             fut = s["future"]
             if not fut.done():
                 return
