@@ -143,3 +143,21 @@ def relocalize_job(run_dir: str, raws: list, T_oldbase_cloud_mm, map_ply: str = 
     T, info = relocalize(run_dir, patch, T0, np.asarray(T_oldbase_cloud_mm, dtype=float), map_ply)
     info["frames"] = len(raws)
     return np.asarray(T).tolist(), info
+
+
+VERIFY_MAX_MM = 4.0      # the wall seen now vs where the map says it is: more than this = the robot was moved
+
+
+def verify_job(run_dir: str, raw, T_base_cloud_mm, map_ply: str = "stitched.ply"):
+    """Worker-process body: is the scan's tie to the robot still right? One frame (depth, color, ir, intr,
+    T_base_frame mm) is found on the map in a SMALL window around where the tie puts it. Returns dict:
+    matched (a unique match was found), shift_mm (mean displacement of the frame's points between the
+    tie's placement and the wall's), score."""
+    A = o3d.io.read_point_cloud(os.path.join(run_dir, map_ply))
+    depth, color, ir, intr, T_frame = raw
+    fr = frame_cloud(depth, color, ir, intr)
+    init = np.linalg.inv(np.asarray(T_base_cloud_mm, float)) @ np.asarray(T_frame, float)
+    T, info = locate(A, fr, init, search_mm=40.0, rot_deg=1.5)
+    P = np.asarray(fr.points)[::200] * 1000.0
+    d = np.linalg.norm((P @ T[:3, :3].T + T[:3, 3]) - (P @ init[:3, :3].T + init[:3, 3]), axis=1)
+    return dict(matched=bool(info["ok"]), shift_mm=round(float(d.mean()), 1), score=info["score"])

@@ -1160,12 +1160,52 @@ class RawshanService:
             cv2.polylines(color, [arr], False, (0, 0, 0), 5, cv2.LINE_AA)
             cv2.polylines(color, [arr], False, col, 3 if i == vw["cur"] else 2, cv2.LINE_AA)
 
+    def _traj_verify_tick(self, s) -> bool:
+        """True while the check runs (the arm waits at the first stroke). Moved -> the run stops."""
+        import relocalize as RL
+        if "verify_future" not in s:
+            sys.path.insert(0, os.path.join(_MODULES, "hand_eye"))
+            import to_base as TB
+            from collect import pose_to_T
+            self.arm.wait_until_ready()
+            X, CD = TB.calibration()
+            ci = self.cam.intrinsics
+            intr = dict(width=ci.width, height=ci.height, fx=ci.fx, fy=ci.fy, cx=ci.cx, cy=ci.cy)
+            depth, color, ir = grab_frames(self.cam, CAPTURE_FRAMES, CAPTURE_FLUSH_S)
+            T_frame = pose_to_T(self.arm.read_tcp_pose().as_tuple()) @ X @ CD
+            d = os.path.join(RUNS_DIR, s["run"])
+            s["verify_future"] = self._pool.submit(RL.verify_job, d, (depth, color, ir, intr, T_frame.tolist()),
+                                                   TB.base_from_cloud(d).tolist())
+            self._msg("Сверяю стену с картой: не сдвигали ли робота после скана...")
+            return True
+        fut = s["verify_future"]
+        if not fut.done():
+            return True
+        s["verified"] = True
+        try:
+            r = fut.result()
+        except Exception as e:
+            log.exception("verify failed")
+            self._msg(f"Сверку со стеной сделать не удалось ({e}) -- продолжаю, следите за крестиком", "warn")
+            return False
+        if not r["matched"]:
+            self._msg(f"Сверка неуверенная (ровный участок, совпадение {r['score']}) -- продолжаю, следите за крестиком",
+                      "warn")
+            return False
+        if r["shift_mm"] > RL.VERIFY_MAX_MM:
+            self._abort_scan(f"стена не там, где по карте: расхождение {r['shift_mm']:.1f} мм -- робота сдвинули? "
+                             "Нажмите «Робот переставлен — привязаться» у этого скана. (Скан снят до 26.11 ~09:00? "
+                             "Его карта сшита без калибровки руки и скошена на 6-9 мм -- переснимите)")
+            return True
+        self._msg(f"Стена на месте: расхождение с картой {r['shift_mm']:.1f} мм (совпадение {r['score']})")
+        return False
+
     def _start_traj(self, run, route, segments=None):
         self._traj_live_setup(run, segments or [])
         self.heartbeat()
         self.arm.stop()
         self.controller.state = STATE_READY
-        self._scan = dict(kind="trajdry", phase="trajdry", route=route, idx=0, sent=False, t0=time.monotonic(),
+        self._scan = dict(kind="trajdry", phase="trajdry", route=route, idx=0, sent=False, t0=time.monotonic(), run=run,
                           first_speed=MOVE_TO_START_SPEED_MM_S)
         self._msg(f"Прогон траектории скана {run}: {sum(1 for r in route if r[2] == 'мазок')} мазков на 26 см -- "
                   "жёлтый крестик должен идти по полосам плана. Робот не должен был переезжать после скана.")
@@ -1343,6 +1383,11 @@ class RawshanService:
                     else:
                         self._msg("Прогон траектории завершён")
                     return
+                # at the start of the first stroke (on the map, the camera looking at the scanned wall): is the
+                # scan's tie to the robot still right, or was the robot moved / pushed since? (relocalize.verify_job)
+                if s["kind"] == "trajdry" and s["idx"] == 2 and not s.get("verified") and self._pool is not None:
+                    if self._traj_verify_tick(s):
+                        return
                 pose_t, speed, _label = s["route"][s["idx"]]
                 if self._move_step(s, pose_t, s["first_speed"] if s["idx"] == 0 else speed):
                     s["idx"] += 1
