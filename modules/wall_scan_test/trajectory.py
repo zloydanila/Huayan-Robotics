@@ -255,7 +255,7 @@ def _calib_stamp() -> str:
     """Changes when the camera calibration on the arm appears / is redone -> cached paths are recomputed."""
     d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hand_eye")
     parts = []
-    for f in ("hand_eye.json", "color_depth.json"):
+    for f in ("hand_eye.json", "color_depth.json", "aim_correction.json"):
         fp = os.path.join(d, f)
         parts.append(f"{os.path.getmtime(fp):.0f}" if os.path.isfile(fp) else "-")
     return "/".join(parts)

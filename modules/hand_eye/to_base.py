@@ -47,7 +47,41 @@ def base_from_cloud(run_dir, calib=None):
     with open(meta, encoding="utf-8") as f:
         pose = json.load(f)["pose"]
     T_flange_color, T_color_depth = calib
-    return pose_to_T(pose) @ T_flange_color @ T_color_depth
+    T = pose_to_T(pose) @ T_flange_color @ T_color_depth
+    c = aim_correction()
+    if c is not None:                       # measured systematic miss (point checks), added in the base
+        T = T.copy()
+        T[:3, 3] += c
+    return T
+
+
+AIM_FILE = os.path.join(HERE, "aim_correction.json")
+CHECKS_FILE = os.path.join(HERE, "point_checks.json")
+
+
+def aim_correction():
+    """Base-frame shift (mm, 3) learnt from point checks, or None. Applies to everything map -> base."""
+    if not os.path.isfile(AIM_FILE):
+        return None
+    with open(AIM_FILE, encoding="utf-8") as f:
+        return np.array(json.load(f)["shift_base_mm"], dtype=float)
+
+
+def miss_from_click(flange_pose, T_flange_cam, K, dist, px, py, target_base, normal_base):
+    """The operator clicked (px, py) -- full-size color pixel -- where the detail REALLY is, with the
+    camera pointed at target_base. Returns (detail point in base, miss vector in base = detail - target):
+    the click's ray from the camera intersected with the wall plane through the target."""
+    import cv2
+    Tc = pose_to_T(flange_pose) @ np.asarray(T_flange_cam, dtype=float)
+    x, y = cv2.undistortPoints(np.array([[[float(px), float(py)]]]), np.asarray(K, float),
+                               None if dist is None else np.asarray(dist, float)).reshape(2)
+    d = Tc[:3, :3] @ np.array([x, y, 1.0])
+    C = Tc[:3, 3]
+    n = np.asarray(normal_base, dtype=float)
+    P = np.asarray(target_base, dtype=float)
+    s = float((P - C) @ n) / float(d @ n)
+    D = C + d * s
+    return D, D - P
 
 
 def map_frame(npz_path):

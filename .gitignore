@@ -44,3 +44,7 @@ modules/hand_eye/color_intrinsics.json
 modules/hand_eye/runs/
 modules/hand_eye/hand_eye.json
 modules/hand_eye/color_depth.json
+
+# hand-eye: aim correction learnt from point checks (this camera / mount)
+modules/hand_eye/aim_correction.json
+modules/hand_eye/point_checks.json

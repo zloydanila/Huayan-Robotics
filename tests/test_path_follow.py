@@ -108,6 +108,23 @@ class PointAt(unittest.TestCase):
         self.assertAlmostEqual(abs(to_p[1]), PF.STANDOFF_MM, delta=1e-6)
 
 
+class ClickMiss(unittest.TestCase):
+    def test_a_click_off_the_centre_gives_the_miss_in_mm_on_the_wall(self):
+        import to_base as TB
+        K = np.array([[841.0, 0, 640.0], [0, 936.0, 400.0], [0, 0, 1]])
+        P = np.array([-120.0, -748.0, 830.0])
+        pose = PF.camera_pose_for_point(P, [0.0, 1.0, 0.0], FLANGE0, T_FC)
+        _, m0 = TB.miss_from_click(pose, T_FC, K, None, 640.0, 400.0, P, [0, 1.0, 0])
+        self.assertLess(np.linalg.norm(m0), 1e-6)                      # clicked the centre: no miss
+        _, m = TB.miss_from_click(pose, T_FC, K, None, 740.0, 400.0, P, [0, 1.0, 0])
+        T = pose_to_T(pose) @ T_FC
+        along = m @ T[:3, 0]                                           # along the camera's image-right
+        dist = abs((P - T[:3, 3]) @ T[:3, 2])                          # distance along the optical axis
+        # 100 px at fx = 841 ~ 0.119 rad; the camera is turned ~9 deg to the wall -> a little more on the wall
+        self.assertAlmostEqual(along, 100.0 / 841.0 * dist, delta=1.5)
+        self.assertAlmostEqual(abs(m @ np.array([0, 1.0, 0])), 0.0, delta=1e-6)   # stays on the wall plane
+
+
 class RouteCheck(unittest.TestCase):
     def run_check(self, ik):
         route = PF.camera_route(traj(), FLANGE0, T_FC)

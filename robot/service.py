@@ -357,6 +357,7 @@ class RawshanService:
             corner_rot_max=MAX_ROTATION_DIFF_DEG,
             reach=self._reach_info(),
             traj_view=self._traj_view_info(),
+            aim=self._aim_info_cached(),
             live_reach=self._live_info(),
             overlap=self._overlap,
             shift_mm=[round(self._shift[0]), round(self._shift[1])],
@@ -851,12 +852,106 @@ class RawshanService:
         self.heartbeat()
         self.arm.stop()
         self.controller.state = STATE_READY
+        R = T[:3, :3]
         self._point_target = dict(run=run, u=round(float(u), 1), v=round(float(v), 1), h=round(h, 1),
-                                  base=[round(float(x), 1) for x in P])
+                                  base=[float(x) for x in P], normal=TB.normal_in_base(T, fr).tolist(),
+                                  U=(R @ fr[1]).tolist(), V=(R @ fr[2]).tolist(), arrived=False)
         self._scan = dict(kind="pointat", phase="trajdry", route=route, idx=0, sent=False, t0=time.monotonic(),
                           first_speed=MOVE_TO_START_SPEED_MM_S)
         self._msg(f"Навожу камеру на точку карты ({float(u):.0f}, {float(v):.0f}) мм -- робот в "
                   f"({P[0]:.0f}, {P[1]:.0f}, {P[2]:.0f}) мм")
+
+    # --- aim check: the miss of "point the camera at", measured by a click on the picture --------------
+
+    def _aim_checks(self):
+        import to_base as TB
+        try:
+            with open(TB.CHECKS_FILE, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return []
+
+    def _cmd_point_miss(self, x: float = 0.5, y: float = 0.5):
+        """The operator clicked the color picture where the detail really is (x, y in 0..1 of the color
+        image) after "point the camera at": the miss in mm along the wall / up, kept for statistics."""
+        sys.path.insert(0, os.path.join(_MODULES, "hand_eye"))
+        import to_base as TB
+        import calib_color as CC
+        import solve as HE
+        pt = getattr(self, "_point_target", None)
+        if pt is None or not pt.get("arrived") or self._scan is not None or self._last_pose is None:
+            raise RuntimeError("сначала «Навести камеру» и дождаться, пока рука встанет")
+        if not os.path.isfile(CC.OUT_FILE):
+            raise RuntimeError("нет калибровки цветной камеры (color_intrinsics.json)")
+        K, dist = CC.load()
+        D, miss = TB.miss_from_click(self._last_pose, HE.load(os.path.join(_MODULES, "hand_eye", "hand_eye.json")),
+                                     K, dist, float(x) * 1280.0, float(y) * 800.0, pt["base"], pt["normal"])
+        du, dv = float(miss @ np.asarray(pt["U"])), float(miss @ np.asarray(pt["V"]))
+        corr = TB.aim_correction()
+        rec = dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), run=pt["run"], u=pt["u"], v=pt["v"],
+                   du=round(du, 2), dv=round(dv, 2), miss_base=[round(float(m), 2) for m in miss],
+                   correction=None if corr is None else [round(float(c), 2) for c in corr])
+        checks = self._aim_checks()
+        checks.append(rec)
+        with open(TB.CHECKS_FILE, "w", encoding="utf-8") as f:
+            json.dump(checks, f, indent=1, ensure_ascii=False)
+        st = self._aim_info()
+        self._msg(f"Промах: {abs(du):.1f} мм {'вправо' if du > 0 else 'влево'}, {abs(dv):.1f} мм "
+                  f"{'вверх' if dv > 0 else 'вниз'} (всего {math.hypot(du, dv):.1f} мм) -- деталь относительно крестика. "
+                  f"По {st['n']} точкам: в среднем {st['mean_du']:+.1f} / {st['mean_dv']:+.1f} мм, разброс {st['sd_mm']:.1f} мм")
+
+    def _aim_info(self):
+        import to_base as TB
+        corr = TB.aim_correction() if "to_base" in sys.modules else None
+        cur = None if corr is None else [round(float(c), 2) for c in corr]
+        rs = [r for r in self._aim_checks() if r.get("correction") == cur]    # measured with the current correction
+        pt = getattr(self, "_point_target", None)
+        out = dict(n=len(rs), awaiting=bool(pt and pt.get("arrived") and self._scan is None),
+                   correction_mm=None if corr is None else round(float(np.linalg.norm(corr)), 1))
+        if rs:
+            du = np.array([r["du"] for r in rs])
+            dv = np.array([r["dv"] for r in rs])
+            out.update(mean_du=round(float(du.mean()), 1), mean_dv=round(float(dv.mean()), 1),
+                       sd_mm=round(float(np.sqrt(((du - du.mean()) ** 2 + (dv - dv.mean()) ** 2).mean())), 1),
+                       last=rs[-1])
+        else:
+            out.update(mean_du=0.0, mean_dv=0.0, sd_mm=0.0, last=None)
+        return out
+
+    def _aim_info_cached(self):
+        """_aim_info at most once a second (the snapshot is rebuilt every frame; it reads two files)."""
+        if "to_base" not in sys.modules:
+            return None
+        c = getattr(self, "_aim_cache", None)
+        pt = getattr(self, "_point_target", None)
+        key = (bool(pt and pt.get("arrived")), self._scan is None)
+        if c is None or time.monotonic() - c[0] > 1.0 or c[1] != key:
+            self._aim_cache = (time.monotonic(), key, self._aim_info())
+        return self._aim_cache[2]
+
+    def _cmd_aim_apply(self):
+        """Add the mean miss (checks made with the current correction) to the map -> robot transform."""
+        sys.path.insert(0, os.path.join(_MODULES, "hand_eye"))
+        import to_base as TB
+        corr = TB.aim_correction()
+        cur = None if corr is None else [round(float(c), 2) for c in corr]
+        rs = [r for r in self._aim_checks() if r.get("correction") == cur]
+        if len(rs) < 3:
+            raise RuntimeError("нужно хотя бы 3 проверки по разным точкам")
+        mean = np.mean([r["miss_base"] for r in rs], axis=0)
+        new = (np.zeros(3) if corr is None else corr) + mean
+        with open(TB.AIM_FILE, "w", encoding="utf-8") as f:
+            json.dump(dict(shift_base_mm=[round(float(c), 2) for c in new], n_checks=len(rs),
+                           created=time.strftime("%Y-%m-%d %H:%M:%S")), f, indent=2)
+        self._msg(f"Поправка применена: сдвиг {np.linalg.norm(new):.1f} мм (по {len(rs)} точкам). Траектории "
+                  "пересчитаются; проверьте ещё 2-3 точки -- промах должен стать маленьким и случайным")
+
+    def _cmd_aim_reset(self):
+        sys.path.insert(0, os.path.join(_MODULES, "hand_eye"))
+        import to_base as TB
+        if os.path.isfile(TB.AIM_FILE):
+            os.remove(TB.AIM_FILE)
+        self._msg("Поправка наведения сброшена")
 
     def _traj_live_setup(self, run, segments):
         """The live view of the dry run (path_follow.LiveView): the strokes in the camera picture and
@@ -1100,6 +1195,8 @@ class RawshanService:
                 if s["idx"] >= len(s["route"]):
                     self._scan = None
                     if s["kind"] == "pointat":
+                        if getattr(self, "_point_target", None):
+                            self._point_target["arrived"] = True
                         self._msg("Камера смотрит на выбранную точку: жёлтый крестик должен стоять на детали. "
                                   "Промах в мм = точность всей цепочки")
                     else:

@@ -653,6 +653,14 @@
     if (sp) { jogSpeed = +sp.getAttribute("data-speed"); try { localStorage.setItem("rawshan.jog.speed", jogSpeed); } catch (x) {} render(); }
     var fl = e.target.closest("[data-layer]");
     if (fl) { fillLayer = +fl.getAttribute("data-layer"); try { localStorage.setItem("rawshan.fill.layer", fillLayer); } catch (x) {} loadFill(); loadTraj("rs-traj"); if (mapMode === "3d") showMap("rs-map"); }
+    if (e.target.id === "rs-img" && state && state.aim && state.aim.awaiting) {
+      var im = e.target, rc = im.getBoundingClientRect(), nw = im.naturalWidth, nh = im.naturalHeight;
+      if (nw && nh) {
+        var k = Math.min(rc.width / nw, rc.height / nh), cw = nw * k, ch = nh * k;    // object-fit: contain
+        var fx = (e.clientX - rc.left - (rc.width - cw) / 2) / cw, fy = (e.clientY - rc.top - (rc.height - ch) / 2) / ch;
+        if (fx >= 0 && fx <= 1 && fy >= 0 && fy < 0.5) send("point_miss", { x: fx, y: fy * 2 });   // color = top half
+      }
+    }
     var pvm = e.target.closest("[data-pvmode]");
     if (pvm) { pvMode = pvm.getAttribute("data-pvmode"); loadPointView(true); }
     var pvs = e.target.closest("#rs-pv svg");
@@ -936,7 +944,8 @@
     return '<div class="rs-box" style="margin-top:12px"><div class="h">Навести камеру на точку — проверка точности' +
       '<span class="sp"></span><span class="rs-seg"><button data-pvmode="shape">вся форма</button>' +
       '<button data-pvmode="detail">мелкие неровности</button></span></div>' +
-      '<div class="in" id="rs-pv" data-run="' + esc(run) + '"><div class="rs-muted" style="padding:20px">Загружаю карту…</div></div></div>';
+      '<div class="in" id="rs-pv" data-run="' + esc(run) + '"><div class="rs-muted" style="padding:20px">Загружаю карту…</div></div>' +
+      '<div class="in" id="rs-aim" style="padding-top:0"></div></div>';
   }
   function loadPointView(force) {
     var box = $("rs-pv");
@@ -952,6 +961,29 @@
         pvData = m;
         drawPointView();
       })["catch"](function () {});
+  }
+  // the miss statistics of "point the camera at" (service: aim) + applying the correction
+  function renderAim(a) {
+    var box = $("rs-aim");
+    if (!box) return;
+    if (!a) { guard(box).innerHTML = ""; return; }
+    var h = "";
+    if (a.awaiting) h += '<div class="rs-tag warn" style="height:auto;white-space:normal;padding:4px 8px;margin-bottom:6px">' +
+      "Рука навела камеру. Кликните на ЦВЕТНОЙ картинке камеры (верхняя половина) точно в деталь — сервис посчитает промах в мм</div>";
+    if (a.n) {
+      h += '<div class="rs-row" style="margin:0">' +
+        '<span class="rs-tag info">проверок: ' + a.n + "</span>" +
+        '<span class="rs-tag info">средний промах: ' + Math.abs(a.mean_du) + " мм " + (a.mean_du > 0 ? "вправо" : "влево") + ", " +
+        Math.abs(a.mean_dv) + " мм " + (a.mean_dv > 0 ? "вверх" : "вниз") + "</span>" +
+        '<span class="rs-tag info">разброс ' + a.sd_mm + " мм</span>" +
+        (a.last ? '<span class="rs-muted">последний: ' + a.last.du + " / " + a.last.dv + " мм</span>" : "") + "</div>";
+    }
+    h += '<div class="rs-row" style="margin:6px 0 0">' +
+      '<button class="rs-b small" data-cmd="aim_apply"' + (a.n >= 3 ? "" : " disabled") + '>Применить поправку</button>' +
+      (a.correction_mm != null ? '<span class="rs-tag ok">поправка включена: ' + a.correction_mm + ' мм</span>' +
+        '<button class="rs-b small" data-cmd="aim_reset">Сбросить</button>' : "") +
+      '<span class="rs-muted">средний промах вычитается из всего: траектории, прогона, наведения (нужно ≥ 3 точки)</span></div>';
+    guard(box).innerHTML = h;
   }
   function drawPointView() {
     var box = $("rs-pv"), m = pvData;
@@ -1208,6 +1240,7 @@
     $("rs-dist").innerHTML = (s.distance_mm != null ? cm(s.distance_mm) : "— см") + "<small>цель " + cm(s.target_mm || 260) + "</small>";
     renderLiveReach(s.live_reach);
     renderTrajWin(s.traj_view);
+    renderAim(s.aim);
     var ob = $("rs-obstacle"); ob.textContent = s.obstacle || ""; ob.style.display = s.obstacle ? "block" : "none";
     var cs = $("rs-camstate");
     if (!ready) tag(cs, "info", s.status === "warming" ? "прогрев…" : "камера не подключена"); else { cs.className = ""; cs.textContent = ""; }
