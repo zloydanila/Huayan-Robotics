@@ -817,7 +817,9 @@ class RawshanService:
 
     RELOC_STEP_MM = 130.0      # the 2nd frame: this far along the camera's image-right (wider patch -> rotation)
 
-    def _cmd_relocalize(self, run: str = ""):
+    RELOC_TEST_MOVE = [400.0, 0.0, 0.0, 0.0, 0.0, 5.0]    # the "virtual move" of the self-test: 40 cm + 5 deg
+
+    def _cmd_relocalize(self, run: str = "", test: float = 0.0):
         """The robot was moved: find the scan's map from the NEW place (relocalize.py). Two frames of the
         scanned wall (here + 13 cm along the camera's right), joined by the robot poses, are searched on the
         map in a worker process; the result ties the map to the current base (relocalized.json)."""
@@ -844,9 +846,15 @@ class RawshanService:
         self.heartbeat()
         self.arm.stop()
         self.controller.state = STATE_READY
+        # self-test without moving the robot: the frames are handed over as if the base had been moved by
+        # RELOC_TEST_MOVE -- the search must find exactly that move; the answer is compared, NOT saved
+        M = pose_to_T(self.RELOC_TEST_MOVE) if test else None
         self._scan = dict(kind="reloc", phase="reloc_cap", step=0, t0=time.monotonic(), sent=False, run=run,
                           route=[(pose1, MOVE_TO_START_SPEED_MM_S, "сдвиг")], idx=0, raws=[], T_old=T_old,
-                          X=X, CD=CD, settle_until=time.monotonic() + 0.6)
+                          X=X, CD=CD, settle_until=time.monotonic() + 0.6, M=M)
+        if test:
+            self._msg("Проверка привязки: робот стоит, но расчёт считает, что его сдвинули на 40 см и повернули на 5°. "
+                      "Ответ сравнится с этим и НЕ сохранится")
         self._msg(f"Привязка к скану {run}: снимок здесь, потом сдвиг на {self.RELOC_STEP_MM / 10:.0f} см вдоль кадра "
                   "и второй снимок. Камера должна смотреть на уже снятую стену")
 
@@ -860,7 +868,10 @@ class RawshanService:
             intr = dict(width=ci.width, height=ci.height, fx=ci.fx, fy=ci.fy, cx=ci.cx, cy=ci.cy)
             depth, color, ir = grab_frames(self.cam, CAPTURE_FRAMES, CAPTURE_FLUSH_S)
             pose = self.arm.read_tcp_pose().as_tuple()
-            s["raws"].append((depth, color, ir, intr, (pose_to_T(pose) @ s["X"] @ s["CD"]).tolist()))
+            T_frame = pose_to_T(pose) @ s["X"] @ s["CD"]
+            if s.get("M") is not None:
+                T_frame = s["M"] @ T_frame                  # as seen from the virtually moved base
+            s["raws"].append((depth, color, ir, intr, T_frame.tolist()))
             s["step"] += 1
             if len(s["raws"]) == 1:
                 s["phase"] = "reloc_move"
@@ -892,11 +903,31 @@ class RawshanService:
                           "warn")
                 return
             import relocalize as RL
+            if s.get("M") is not None:
+                self._reloc_test_report(s, np.array(T), info)
+                return
             RL.save(os.path.join(RUNS_DIR, s["run"]), np.array(T), info)
             self._msg(f"Нашёл себя на скане {s['run']}: робот сдвинут на {info['moved_mm'] / 10:.1f} см, повёрнут на "
                       f"{info['moved_deg']:.1f}° (совпадение {info['score']}, {info['seconds']:.0f} с). Траектория, прогон и "
                       "наведение теперь от нового места -- проверьте наведением 2-3 детали")
             return
+
+    def _reloc_test_report(self, s, T, info):
+        """Self-test result: the error AT THE WALL over the whole map between the answer and the truth
+        (virtual move x the scan's own tie to the base)."""
+        import to_base as TB
+        d = os.path.join(RUNS_DIR, s["run"])
+        truth = s["M"] @ s["T_old"]
+        fr = TB.map_frame(os.path.join(d, "heightmap.npz"))
+        from fill_plan import load_heightmap
+        h, (u0, u1, v0, v1), cell = load_heightmap(d)
+        uu, vv = np.meshgrid(np.linspace(u0, u1, 15), np.linspace(v0, v1, 9))
+        P = fr[0] + uu.ravel()[:, None] * fr[1] + vv.ravel()[:, None] * fr[2]          # map points, cloud frame mm
+        e = np.linalg.norm((P @ T[:3, :3].T + T[:3, 3]) - (P @ truth[:3, :3].T + truth[:3, 3]), axis=1)
+        self._msg(f"Проверка привязки: нашёл переезд {info['moved_mm'] / 10:.1f} см / {info['moved_deg']:.1f}° "
+                  f"(задано 40 см / 5°, учтите и сам наклон основания). Ошибка у стены по всей карте: в среднем "
+                  f"{e.mean():.1f} мм, максимум {e.max():.1f} мм (совпадение {info['score']}, {info['seconds']:.0f} с)",
+                  "info" if e.mean() < 5 else "warn")
 
     def _cmd_point_at(self, run: str = "", u: float = 0.0, v: float = 0.0):
         """Accuracy check: the camera's optical axis to a point picked on the map (u, v, mm), 26 cm off

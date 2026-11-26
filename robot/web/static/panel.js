@@ -663,6 +663,8 @@
     }
     var rl = e.target.closest("[data-reloc]");
     if (rl) send("relocalize", { run: rl.getAttribute("data-reloc") });
+    var rlt = e.target.closest("[data-reloctest]");
+    if (rlt) send("relocalize", { run: rlt.getAttribute("data-reloctest"), test: 1 });
     var pvm = e.target.closest("[data-pvmode]");
     if (pvm) { pvMode = pvm.getAttribute("data-pvmode"); loadPointView(true); }
     var pvs = e.target.closest("#rs-pv svg");
@@ -949,7 +951,9 @@
       '<div class="in" id="rs-pv" data-run="' + esc(run) + '"><div class="rs-muted" style="padding:20px">Загружаю карту…</div></div>' +
       '<div class="in" id="rs-aim" style="padding-top:0"></div>' +
       '<div class="in" style="padding-top:0"><div class="rs-row" style="margin:0"><button class="rs-b" data-reloc="' + esc(run) +
-      '">Робот переставлен — привязаться к этому скану</button><span class="rs-muted">наведите камеру джогом на любую часть ' +
+      '">Робот переставлен — привязаться к этому скану</button><button class="rs-b small" data-reloctest="' + esc(run) +
+      '" title="Робот стоит на месте, а расчёт делает вид, что его сдвинули на 40 см и повернули на 5°: проверка, что привязка ' +
+      'находит именно это. Ничего не сохраняется">Проверить (виртуальный переезд)</button><span class="rs-muted">наведите камеру джогом на любую часть ' +
       'этой стены (~26 см, лучше где трещины или ребро): рука снимет 2 кадра со сдвигом 13 см и найдёт себя на карте (~1 мин)' +
       '</span></div></div></div>';
   }
