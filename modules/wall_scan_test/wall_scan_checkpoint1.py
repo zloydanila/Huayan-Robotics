@@ -542,11 +542,25 @@ class WallScanCheckpoint1:
             return
         log.info("Running pose-graph stitch across %d captures (%d x %d grid)...",
                   len(clouds), self.x_steps, self.y_steps)
+        # with the camera calibrated on the arm, frames are laid out by the robot's moves through the REAL
+        # camera axes (hand-eye) -- the old "camera axes = base axes" formula sheared maps by 6-9 mm
+        cam_R = None
+        try:
+            import os as _os
+            import sys as _sys
+            _he = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))), "hand_eye")
+            if _he not in _sys.path:
+                _sys.path.insert(0, _he)
+            import to_base
+            cam_R = to_base.stitch_rotation(self._poses_mm[0])
+        except Exception as e:
+            log.warning("hand-eye rotation for the stitch not available: %s", e)
+        log.info("Stitch layout: %s", "hand-eye camera axes" if cam_R is not None else "axes formula")
         try:
             self.result, abs_poses = stitch_serpentine_grid_parallel(
                 clouds, self._poses_mm, rows=self.y_steps, cols=self.x_steps,
                 x_axis=self.x_axis, x_sign=self.x_sign, y_axis=self.y_axis,
-                dist_axis=self.dist_axis, dist_sign=self.dist_sign, return_poses=True,
+                dist_axis=self.dist_axis, dist_sign=self.dist_sign, return_poses=True, cam_R=cam_R,
             )
         except Exception as e:
             self._fail(f"stitch failed: {e}")

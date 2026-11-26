@@ -251,12 +251,15 @@ def _fmt_time(s: float) -> str:
     return f"{s // 60} мин {s % 60:02d} с" if s >= 60 else f"{s} с"
 
 
-def _calib_stamp() -> str:
+def _calib_stamp(run_dir: str = None) -> str:
     """Changes when the camera calibration on the arm appears / is redone -> cached paths are recomputed."""
     d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hand_eye")
     parts = []
     for f in ("hand_eye.json", "color_depth.json", "aim_correction.json"):
         fp = os.path.join(d, f)
+        parts.append(f"{os.path.getmtime(fp):.0f}" if os.path.isfile(fp) else "-")
+    if run_dir is not None:     # re-found after the robot moved -> the path is in the new base
+        fp = os.path.join(run_dir, "relocalized.json")
         parts.append(f"{os.path.getmtime(fp):.0f}" if os.path.isfile(fp) else "-")
     return "/".join(parts)
 
@@ -288,6 +291,8 @@ def _add_base_coordinates(tr: dict, run_dir: str):
             st["base_mm"] = np.round(TB.map_to_base(T, frame, u, np.full(len(u), st["v"]), h), 2).tolist()
     tr["normal_base"] = np.round(TB.normal_in_base(T, frame), 5).tolist()
     tr["in_base"] = True
+    rl = TB.relocalized(run_dir)
+    tr["relocalized"] = None if rl is None else rl[1]
 
 
 def trajectory_for_run(run_dir: str, min_layer_mm: float, width_mm: float = DEFAULT_WIDTH_MM,
@@ -301,7 +306,7 @@ def trajectory_for_run(run_dir: str, min_layer_mm: float, width_mm: float = DEFA
     if os.path.exists(js) and (not os.path.exists(hm_npz) or os.path.getmtime(js) >= os.path.getmtime(hm_npz)):
         with open(js, encoding="utf-8") as f:
             cached = json.load(f)
-        if cached.get("v") == TRAJ_VERSION and cached.get("calib_stamp") == _calib_stamp():
+        if cached.get("v") == TRAJ_VERSION and cached.get("calib_stamp") == _calib_stamp(run_dir):
             out = traj_summary(cached)
             out.update(png=name + ".png", json=name + ".json")
             return out
@@ -312,7 +317,7 @@ def trajectory_for_run(run_dir: str, min_layer_mm: float, width_mm: float = DEFA
                          level_surface_mm={L["n"]: L["target_offset_mm"] for L in plan.get("levels") or []})
     tr["levels"] = plan.get("levels") or []
     _add_base_coordinates(tr, run_dir)
-    tr["calib_stamp"] = _calib_stamp()
+    tr["calib_stamp"] = _calib_stamp(run_dir)
     tr.update(v=TRAJ_VERSION, min_layer_mm=float(min_layer_mm), extent_mm=[round(float(x), 1) for x in extent])
     save_trajectory_png(tr, plan["thickness_mm"], extent, os.path.join(run_dir, name + ".png"))
     with open(js, "w", encoding="utf-8") as f:

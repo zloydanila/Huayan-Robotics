@@ -183,6 +183,8 @@ def main():
     ap.add_argument("--no-seam-adjust", action="store_true", help="не выравнивать кадры по перекрытиям (seam_adjust)")
     ap.add_argument("--no-feather", action="store_true", help="карта как раньше: медиана, без плавного смешивания у краёв кадров")
     ap.add_argument("--no-view", action="store_true")
+    ap.add_argument("--no-handeye", action="store_true",
+                    help="раскладывать кадры по старой формуле осей, без калибровки камеры на руке")
     args = ap.parse_args()
 
     run_dir = os.path.abspath(args.run_dir)
@@ -220,10 +222,16 @@ def main():
           f"позы: {real_poses} настоящих, {len(clouds) - real_poses} из плана")
 
     weights = None
+    cam_R = None
+    if not args.no_handeye:
+        sys.path.insert(0, os.path.join(_MODULES_DIR, "hand_eye"))
+        import to_base
+        cam_R = to_base.stitch_rotation(poses[0])
+    print("Раскладка кадров: " + ("по калибровке камеры на руке (hand-eye)" if cam_R is not None else "по формуле осей"))
     merged, abs_poses = stitch_serpentine_grid_parallel(
         clouds, poses, rows=plan.rows, cols=plan.cols, x_axis=plan.x_axis, x_sign=plan.x_sign,
         y_axis=plan.y_axis, dist_axis=dist["axis"], dist_sign=dist["sign"], max_workers=args.workers,
-        merge_clouds=fuse_clouds if args.fuse_crop is not None else None, return_poses=True)
+        merge_clouds=fuse_clouds if args.fuse_crop is not None else None, return_poses=True, cam_R=cam_R)
     if not args.no_seam_adjust:
         from seam_adjust import adjust_and_merge
         merged, info = adjust_and_merge(fuse_clouds if args.fuse_crop is not None else clouds, abs_poses, intr,

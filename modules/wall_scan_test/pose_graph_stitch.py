@@ -413,7 +413,8 @@ class Edge:
     is_loop_closure: bool
 
 
-def register_pair(clouds, poses_mm, source: int, target: int, x_axis, x_sign, y_axis, dist_axis, dist_sign) -> Edge:
+def register_pair(clouds, poses_mm, source: int, target: int, x_axis, x_sign, y_axis, dist_axis, dist_sign,
+                  cam_R=None) -> Edge:
     """Registers clouds[source] onto clouds[target] (TCP-seeded adaptive
     GICP, see adaptive_gicp()), and packages the result as a pose graph
     Edge with its information matrix. Sign conventions for the TCP-based
@@ -427,6 +428,11 @@ def register_pair(clouds, poses_mm, source: int, target: int, x_axis, x_sign, y_
     d_dist_tcp = pose_s[dist_axis] - pose_t[dist_axis]
     moved_towards_wall_mm = -dist_sign * d_dist_tcp
     shift_camera_frame = np.array([-dx_tcp, -dy_tcp, moved_towards_wall_mm]) / 1000.0
+    if cam_R is not None:
+        # the camera's real axes (hand-eye: base -> depth camera rotation) instead of "camera axes = base
+        # axes up to signs": the camera is turned ~5 deg (yaw) and ~1 deg (roll) to the base -- the formula
+        # sheared the map by 6-9 mm over a 45 cm scan (found 2026-11-26 by locating frames on their own map)
+        shift_camera_frame = np.asarray(cam_R, dtype=float) @ (np.asarray(pose_s[:3], float) - np.asarray(pose_t[:3], float)) / 1000.0
 
     init_transform = np.eye(4)
     init_transform[:3, 3] = shift_camera_frame
@@ -517,7 +523,7 @@ def _serpentine_pairs(rows: int, cols: int) -> list:
 
 
 def stitch_serpentine_grid(clouds: list, poses_mm: list, rows: int, cols: int,
-                            x_axis: int, x_sign: int, y_axis: int, dist_axis: int, dist_sign: int
+                            x_axis: int, x_sign: int, y_axis: int, dist_axis: int, dist_sign: int, cam_R=None
                             ) -> o3d.geometry.PointCloud:
     """Top-level entry point: given all captured clouds/poses from a
     serpentine grid scan (clouds[i]/poses_mm[i] in scan order, row-major --
@@ -551,7 +557,8 @@ def stitch_serpentine_grid(clouds: list, poses_mm: list, rows: int, cols: int,
 
     edges = []
     for source, target in _serpentine_pairs(rows, cols):
-        edges.append(register_pair(clouds, poses_mm, source, target, x_axis, x_sign, y_axis, dist_axis, dist_sign))
+        edges.append(register_pair(clouds, poses_mm, source, target, x_axis, x_sign, y_axis, dist_axis, dist_sign,
+                                   cam_R=cam_R))
         log.info("Edge %d <- %d done", target, source)
 
     abs_poses = build_and_optimize(clouds, edges)
@@ -599,7 +606,7 @@ def _register_pair_worker(args) -> tuple:
     process boundary.
     """
     (source, target, source_arrays, target_arrays, poses_mm_pair,
-     x_axis, x_sign, y_axis, dist_axis, dist_sign) = args
+     x_axis, x_sign, y_axis, dist_axis, dist_sign, cam_R) = args
 
     # register_pair() indexes into `clouds`/`poses_mm` by absolute index --
     # reconstruct minimal stand-ins so it can be called unchanged. Its
@@ -608,7 +615,7 @@ def _register_pair_worker(args) -> tuple:
     clouds = {source: _arrays_to_cloud(*source_arrays), target: _arrays_to_cloud(*target_arrays)}
     poses_mm = {source: poses_mm_pair[0], target: poses_mm_pair[1]}
 
-    edge = register_pair(clouds, poses_mm, source, target, x_axis, x_sign, y_axis, dist_axis, dist_sign)
+    edge = register_pair(clouds, poses_mm, source, target, x_axis, x_sign, y_axis, dist_axis, dist_sign, cam_R=cam_R)
     return (edge.source, edge.target, edge.transformation, edge.information, edge.is_loop_closure)
 
 
@@ -616,7 +623,7 @@ def stitch_serpentine_grid_parallel(clouds: list, poses_mm: list, rows: int, col
                                      x_axis: int, x_sign: int, y_axis: int, dist_axis: int, dist_sign: int,
                                      max_workers: Optional[int] = None,
                                      merge_clouds: Optional[list] = None,
-                                     return_poses: bool = False):
+                                     return_poses: bool = False, cam_R=None):
     """Same topology/result as stitch_serpentine_grid() -- identical
     odometry + mirrored loop-closure pairs (see _serpentine_pairs()), same
     pose graph build/optimize -- but registers independent pairs
@@ -661,7 +668,7 @@ def stitch_serpentine_grid_parallel(clouds: list, poses_mm: list, rows: int, col
 
     tasks = [
         (source, target, cloud_arrays[source], cloud_arrays[target], (poses_mm[source], poses_mm[target]),
-         x_axis, x_sign, y_axis, dist_axis, dist_sign)
+         x_axis, x_sign, y_axis, dist_axis, dist_sign, None if cam_R is None else np.asarray(cam_R, float))
         for source, target in pairs
     ]
 

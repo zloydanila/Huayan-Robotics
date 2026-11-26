@@ -661,6 +661,8 @@
         if (fx >= 0 && fx <= 1 && fy >= 0 && fy < 0.5) send("point_miss", { x: fx, y: fy * 2 });   // color = top half
       }
     }
+    var rl = e.target.closest("[data-reloc]");
+    if (rl) send("relocalize", { run: rl.getAttribute("data-reloc") });
     var pvm = e.target.closest("[data-pvmode]");
     if (pvm) { pvMode = pvm.getAttribute("data-pvmode"); loadPointView(true); }
     var pvs = e.target.closest("#rs-pv svg");
@@ -945,7 +947,11 @@
       '<span class="sp"></span><span class="rs-seg"><button data-pvmode="shape">вся форма</button>' +
       '<button data-pvmode="detail">мелкие неровности</button></span></div>' +
       '<div class="in" id="rs-pv" data-run="' + esc(run) + '"><div class="rs-muted" style="padding:20px">Загружаю карту…</div></div>' +
-      '<div class="in" id="rs-aim" style="padding-top:0"></div></div>';
+      '<div class="in" id="rs-aim" style="padding-top:0"></div>' +
+      '<div class="in" style="padding-top:0"><div class="rs-row" style="margin:0"><button class="rs-b" data-reloc="' + esc(run) +
+      '">Робот переставлен — привязаться к этому скану</button><span class="rs-muted">наведите камеру джогом на любую часть ' +
+      'этой стены (~26 см, лучше где трещины или ребро): рука снимет 2 кадра со сдвигом 13 см и найдёт себя на карте (~1 мин)' +
+      '</span></div></div></div>';
   }
   function loadPointView(force) {
     var box = $("rs-pv");
@@ -1035,6 +1041,7 @@
         tag(t.n_passes + " " + (t.n_passes === 1 ? "проход" : t.n_passes < 5 ? "прохода" : "проходов") + " · " + t.n_strokes + " мазков") +
         tag(t.lay_m + " м нанесения + " + t.travel_m + " м переездов") + tag("≈ " + fmtTime(t.time_s) + " при " + t.speed_mm_s + " мм/с") +
         tag(t.litres + " л") + tag("подача насоса до " + t.max_flow_l_min + " л/мин") +
+        (t.relocalized ? '<span class="rs-tag warn">робот переставлен: привязка от ' + esc(t.relocalized) + "</span>" : "") +
         (t.in_base === true ? '<span class="rs-tag ok">в координатах робота</span>' :
           '<span class="rs-tag info" title="' + esc(t.in_base || "") + '">только по карте (нет калибровки камеры на руке)</span>') +
         '<span style="flex:1"></span>' +
@@ -1368,7 +1375,7 @@
     $("rs-scan").textContent = cf && cf.kind === "scan" ? (cf.reach ? "Подтвердить: есть красные кадры" : "Подтвердить: рука уедет на " + cf.dist_cm + " см") : "Скан";
     var sc = s.scan;
     guard($("rs-progress")).innerHTML = sc && sc.kind !== "autocal" ?
-      "<b style=\"color:#fff\">" + (sc.kind === "dry" ? "Сухой прогон" : sc.kind === "trajdry" ? "Прогон траектории" : sc.kind === "pointat" ? "Наведение на точку" : "Скан") + ": " + sc.phase_ru + "</b>" +
+      "<b style=\"color:#fff\">" + (sc.kind === "dry" ? "Сухой прогон" : sc.kind === "trajdry" ? "Прогон траектории" : sc.kind === "pointat" ? "Наведение на точку" : sc.kind === "reloc" ? "Привязка после переезда" : "Скан") + ": " + sc.phase_ru + "</b>" +
       (sc.row ? " · ряд " + sc.row + " из " + sc.rows : "") + " · " + (sc.kind === "dry" ? "точка " : "кадр ") + sc.done + " из " +
       sc.total + " · " + fmtTime(sc.elapsed_s) + bar(sc.total ? 100 * sc.done / sc.total : 0) +
       '<div class="rs-muted">Не сворачивайте вкладку — без связи со страницей рука остановится.</div>' :

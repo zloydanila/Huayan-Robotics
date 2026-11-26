@@ -89,6 +89,9 @@ AUTOCAL_SPEED_MM_S = 10.0
 AUTOCAL_SAMPLES = 12
 AUTOCAL_SKIP_FRAMES = 6  # frames ignored after each move (settling) before measuring
 SCAN_PHASE_RU = {
+    "reloc_cap": "привязка: снимок стены",
+    "reloc_move": "привязка: сдвиг на 13 см",
+    "reloc_wait": "привязка: ищу себя на карте скана (~1 мин)",
     "trajdry": "прогон траектории",
     "ac_measure": "измерение", "ac_measure1": "измерение", "ac_move": "сдвиг на 15 мм", "ac_back": "возврат",
     "to_start": "едем в угол 1", "dry": "сухой прогон", "approach": "подъезд к стене",
@@ -441,6 +444,8 @@ class RawshanService:
             done, total = s.get("idx", 0), len(s.get("points", []))
         if s["phase"] == "trajdry":
             done, total = s.get("idx", 0), len(s.get("route", []))
+        if s["kind"] == "reloc":
+            done, total = s.get("step", 0) + (1 if s["phase"] == "reloc_wait" else 0), 3
         if s["kind"] == "autocal":
             done, total = s.get("axis_i", 0), 3
         return dict(kind=s["kind"], phase=phase, phase_ru=SCAN_PHASE_RU.get(phase, phase), done=done, total=total,
@@ -759,6 +764,7 @@ class RawshanService:
         he = os.path.join(_MODULES, "hand_eye", "hand_eye.json")
         if not os.path.isfile(he):
             raise RuntimeError("камера не откалибрована на руке (modules/hand_eye/hand_eye.json)")
+        import to_base as TB_
         d = os.path.join(RUNS_DIR, run)
         try:
             traj = PF.load_traj(d, float(layer), float(width), float(pass_mm))
@@ -768,8 +774,14 @@ class RawshanService:
             lo[da], hi[da] = lo[da] - 80.0, hi[da] + 80.0  # distance axis: the hold + a pilaster level -- no limit
             flt = (PF.ik_stroke_filter(self._ik(), self.arm.read_joint_pose(), self._joint_limits, step_mm=20.0)
                    if hasattr(self.arm, "inverse_kin") else None)
-            route = PF.camera_route(traj, PF.first_shot_pose(d), HE.load(he), clip_box=(lo, hi), stats=clip,
-                                    stroke_filter=flt)
+            M = TB_.base_moved(d)                       # the robot moved since the scan? (relocalized)
+            if not np.allclose(M, np.eye(4)):           # carry the box's corners -> an axis-aligned box again
+                import itertools
+                C = np.array([[x, y, z] for x, y, z in itertools.product(*zip(lo, hi))])
+                C = C @ M[:3, :3].T + M[:3, 3]
+                lo, hi = C.min(axis=0), C.max(axis=0)
+            route = PF.camera_route(traj, TB_.move_pose(M, PF.first_shot_pose(d)), HE.load(he), clip_box=(lo, hi),
+                                    stats=clip, stroke_filter=flt)
         except ValueError as e:
             raise RuntimeError(str(e))
         except ElfinError as e:     # a failed IK calculation is not a robot fault: the arm stands still
@@ -803,6 +815,89 @@ class RawshanService:
             return
         self._start_traj(run, route, clip.get("segments"))
 
+    RELOC_STEP_MM = 130.0      # the 2nd frame: this far along the camera's image-right (wider patch -> rotation)
+
+    def _cmd_relocalize(self, run: str = ""):
+        """The robot was moved: find the scan's map from the NEW place (relocalize.py). Two frames of the
+        scanned wall (here + 13 cm along the camera's right), joined by the robot poses, are searched on the
+        map in a worker process; the result ties the map to the current base (relocalized.json)."""
+        import re
+        self._require_ready()
+        if self._scan is not None:
+            raise RuntimeError("уже идёт скан или прогон")
+        if not re.fullmatch(r"\d{8}_\d{6}", str(run)) or not os.path.isfile(os.path.join(RUNS_DIR, run, "stitched.ply")):
+            raise RuntimeError("нет такого скана (или у него нет облака stitched.ply)")
+        if self._pool is None:
+            raise RuntimeError("нет фоновой обработки -- переподключитесь")
+        sys.path.insert(0, os.path.join(_MODULES, "hand_eye"))
+        import to_base as TB
+        from collect import pose_to_T
+        if TB.calibration() is None:
+            raise RuntimeError("камера не откалибрована на руке (hand_eye.json + color_depth.json)")
+        T_old = TB.base_from_cloud(os.path.join(RUNS_DIR, run), original=True)
+        pose0 = self.arm.read_tcp_pose().as_tuple()
+        X, CD = TB.calibration()
+        right = (pose_to_T(pose0)[:3, :3] @ X[:3, :3])[:, 0]           # the camera's image-right, base frame
+        pose1 = tuple(list(np.add(pose0[:3], right * self.RELOC_STEP_MM)) + list(pose0[3:6]))
+        if self._gap_mm is not None and self._gap_mm < 200.0:
+            raise RuntimeError("камера ближе 20 см к стене -- отъедьте на ~26 см")
+        self.heartbeat()
+        self.arm.stop()
+        self.controller.state = STATE_READY
+        self._scan = dict(kind="reloc", phase="reloc_cap", step=0, t0=time.monotonic(), sent=False, run=run,
+                          route=[(pose1, MOVE_TO_START_SPEED_MM_S, "сдвиг")], idx=0, raws=[], T_old=T_old,
+                          X=X, CD=CD, settle_until=time.monotonic() + 0.6)
+        self._msg(f"Привязка к скану {run}: снимок здесь, потом сдвиг на {self.RELOC_STEP_MM / 10:.0f} см вдоль кадра "
+                  "и второй снимок. Камера должна смотреть на уже снятую стену")
+
+    def _reloc_tick(self, s):
+        from collect import pose_to_T
+        if s["phase"] == "reloc_cap":
+            if time.monotonic() < s["settle_until"]:
+                return
+            self.arm.wait_until_ready()
+            ci = self.cam.intrinsics
+            intr = dict(width=ci.width, height=ci.height, fx=ci.fx, fy=ci.fy, cx=ci.cx, cy=ci.cy)
+            depth, color, ir = grab_frames(self.cam, CAPTURE_FRAMES, CAPTURE_FLUSH_S)
+            pose = self.arm.read_tcp_pose().as_tuple()
+            s["raws"].append((depth, color, ir, intr, (pose_to_T(pose) @ s["X"] @ s["CD"]).tolist()))
+            s["step"] += 1
+            if len(s["raws"]) == 1:
+                s["phase"] = "reloc_move"
+            else:
+                import relocalize as RL
+                s["future"] = self._pool.submit(RL.relocalize_job, os.path.join(RUNS_DIR, s["run"]), s["raws"],
+                                                s["T_old"].tolist())
+                s["raws"] = None
+                s["phase"] = "reloc_wait"
+            return
+        if s["phase"] == "reloc_move":
+            if self._move_step(s, s["route"][0][0], MOVE_TO_START_SPEED_MM_S):
+                s.update(phase="reloc_cap", settle_until=time.monotonic() + 0.6)
+            return
+        if s["phase"] == "reloc_wait":
+            fut = s["future"]
+            if not fut.done():
+                return
+            self._scan = None
+            try:
+                T, info = fut.result()
+            except Exception as e:
+                log.exception("relocalize failed")
+                self._msg(f"Привязка не удалась: {e}", "error")
+                return
+            if not info.get("ok"):
+                self._msg(f"Не нашёл себя на скане уверенно ({info.get('why', '')}): совпадение {info['score']}, "
+                          f"запас {info['margin']}. Наведите камеру на участок с деталями (трещины, ребро) и повторите",
+                          "warn")
+                return
+            import relocalize as RL
+            RL.save(os.path.join(RUNS_DIR, s["run"]), np.array(T), info)
+            self._msg(f"Нашёл себя на скане {s['run']}: робот сдвинут на {info['moved_mm'] / 10:.1f} см, повёрнут на "
+                      f"{info['moved_deg']:.1f}° (совпадение {info['score']}, {info['seconds']:.0f} с). Траектория, прогон и "
+                      "наведение теперь от нового места -- проверьте наведением 2-3 детали")
+            return
+
     def _cmd_point_at(self, run: str = "", u: float = 0.0, v: float = 0.0):
         """Accuracy check: the camera's optical axis to a point picked on the map (u, v, mm), 26 cm off
         the wall, the scan's orientation. The yellow cross should land on the detail picked -- the miss
@@ -828,7 +923,8 @@ class RawshanService:
             raise RuntimeError("в этой точке карты нет данных")
         P = TB.map_to_base(T, fr, float(u), float(v), h)
         try:
-            pose = PF.camera_pose_for_point(P, TB.normal_in_base(T, fr), PF.first_shot_pose(d), HE.load(he))
+            pose = PF.camera_pose_for_point(P, TB.normal_in_base(T, fr), TB.move_pose(TB.base_moved(d), PF.first_shot_pose(d)),
+                                            HE.load(he))
         except ValueError as e:
             raise RuntimeError(str(e))
         route = [(pose, MOVE_TO_START_SPEED_MM_S, "к точке")]
@@ -1190,6 +1286,9 @@ class RawshanService:
             if s["phase"] == "to_resume":
                 if self._move_step(s, s["target"], MOVE_TO_START_SPEED_MM_S):
                     s.update(phase="approach")
+                return
+            if s["kind"] == "reloc":
+                self._reloc_tick(s)
                 return
             if s["phase"] == "trajdry":
                 if s["idx"] >= len(s["route"]):

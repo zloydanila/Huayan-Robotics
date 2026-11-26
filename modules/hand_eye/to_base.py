@@ -37,9 +37,15 @@ def pose_to_T(p):
     return f(p)
 
 
-def base_from_cloud(run_dir, calib=None):
+def base_from_cloud(run_dir, calib=None, original: bool = False):
     """4x4 (mm): cloud frame of the scan (depth camera of shot 1, in MM) -> robot base. None without
-    calibration or without the first shot's pose."""
+    calibration or without the first shot's pose. If the robot was moved and the scan re-found from the
+    new place (relocalize.py -> relocalized.json), THAT is the answer, unless original=True (the base the
+    scan was made from)."""
+    if not original:
+        rl = relocalized(run_dir)
+        if rl is not None:
+            return rl[0]
     calib = calib or calibration()
     meta = os.path.join(run_dir, "shot_01", "meta.json")
     if calib is None or not os.path.isfile(meta):
@@ -103,3 +109,52 @@ def map_to_base(T_base_cloud, frame, u_mm, v_mm, h_mm):
 def normal_in_base(T_base_cloud, frame):
     """The wall normal (pointing out of the wall, towards where the camera was) in the base frame."""
     return T_base_cloud[:3, :3] @ frame[3]
+
+
+def stitch_rotation(flange_pose, calib=None):
+    """Rotation base -> depth camera (3x3) for a scan's frames (the tool orientation is the same for all
+    of them): what pose_graph_stitch needs to turn the robot's moves into camera-frame shifts exactly,
+    instead of the 'camera axes = base axes up to signs' formula. None without calibration."""
+    calib = calib or calibration()
+    if calib is None:
+        return None
+    T_flange_color, T_color_depth = calib
+    R = pose_to_T(flange_pose)[:3, :3] @ T_flange_color[:3, :3] @ T_color_depth[:3, :3]
+    return R.T
+
+
+
+# --- the robot moved since the scan (relocalize.py) ------------------------------------------------
+
+def relocalized(run_dir):
+    """(T_base_cloud mm in the CURRENT base, created) if the scan was re-found after a move, else None."""
+    fn = os.path.join(run_dir, "relocalized.json")
+    if not os.path.isfile(fn):
+        return None
+    with open(fn, encoding="utf-8") as f:
+        d = json.load(f)
+    return np.array(d["T_base_cloud_mm"], dtype=float), d.get("created")
+
+
+def base_moved(run_dir):
+    """4x4 (mm): the scan's original base -> the current base (identity if not relocalized / unknown)."""
+    rl = relocalized(run_dir)
+    T_old = base_from_cloud(run_dir, original=True)
+    if rl is None or T_old is None:
+        return np.eye(4)
+    return rl[0] @ np.linalg.inv(T_old)
+
+
+def R_to_rpy(R):
+    """Inverse of collect.rpy_to_R (R = Rz @ Ry @ Rx, fixed axes): (rx, ry, rz) deg."""
+    R = np.asarray(R, dtype=float)
+    ry = np.degrees(np.arcsin(np.clip(-R[2, 0], -1.0, 1.0)))
+    rx = np.degrees(np.arctan2(R[2, 1], R[2, 2]))
+    rz = np.degrees(np.arctan2(R[1, 0], R[0, 0]))
+    return [float(rx), float(ry), float(rz)]
+
+
+def move_pose(M, pose):
+    """A flange pose [x, y, z, rx, ry, rz] carried by the rigid move M (4x4, mm)."""
+    T = np.asarray(M, dtype=float) @ pose_to_T(pose)
+    return [float(v) for v in T[:3, 3]] + R_to_rpy(T[:3, :3])
