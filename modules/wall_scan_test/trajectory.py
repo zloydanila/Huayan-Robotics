@@ -299,11 +299,12 @@ def _add_base_coordinates(tr: dict, run_dir: str):
 
 
 def trajectory_for_run(run_dir: str, min_layer_mm: float, width_mm: float = DEFAULT_WIDTH_MM,
-                       pass_mm: float = DEFAULT_PASS_MM, speed_mm_s: float = DEFAULT_SPEED_MM_S) -> dict:
+                       pass_mm: float = DEFAULT_PASS_MM, speed_mm_s: float = DEFAULT_SPEED_MM_S,
+                       plumb: bool = False) -> dict:
     """Computes (cached) trajectory_<...>.json (full path, for the executor) + .png next to the
     scan; returns the summary with "png" / "json" = file names."""
     from fill_plan import compute_fill_plan, load_heightmap
-    name = f"trajectory_{min_layer_mm:g}mm_w{width_mm:g}_p{pass_mm:g}_s{speed_mm_s:g}"
+    name = f"trajectory_{min_layer_mm:g}mm_w{width_mm:g}_p{pass_mm:g}_s{speed_mm_s:g}" + ("_plumb" if plumb else "")
     js = os.path.join(run_dir, name + ".json")
     hm_npz = os.path.join(run_dir, "heightmap.npz")
     if os.path.exists(js) and (not os.path.exists(hm_npz) or os.path.getmtime(js) >= os.path.getmtime(hm_npz)):
@@ -314,7 +315,14 @@ def trajectory_for_run(run_dir: str, min_layer_mm: float, width_mm: float = DEFA
             out.update(png=name + ".png", json=name + ".json")
             return out
     h, extent, cell = load_heightmap(run_dir)
-    plan = compute_fill_plan(h, cell, min_layer_mm)
+    su = sv = 0.0
+    if plumb:
+        from fill_plan import plumb_slopes
+        sl = plumb_slopes(run_dir)
+        if sl is None:
+            raise ValueError("«по отвесу» нужна калибровка камеры на руке (и карта после 26.11)")
+        su, sv = sl
+    plan = compute_fill_plan(h, cell, min_layer_mm, slope_u=su, slope_v=sv)
     tr = plan_trajectory(plan["thickness_mm"], extent, cell, width_mm, pass_mm, speed_mm_s,
                          level_map=plan.get("level_map"),
                          level_surface_mm={L["n"]: L["target_offset_mm"] for L in plan.get("levels") or []})

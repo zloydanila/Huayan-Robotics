@@ -207,3 +207,25 @@ def move_pose(M, pose):
     """A flange pose [x, y, z, rx, ry, rz] carried by the rigid move M (4x4, mm)."""
     T = np.asarray(M, dtype=float) @ pose_to_T(pose)
     return [float(v) for v in T[:3, 3]] + R_to_rpy(T[:3, :3])
+
+
+def vertical_in_map(folder):
+    """The robot's +Z (up -- true vertical if the robot's base is level) in the map's axes: (along u, along v,
+    along the normal n towards the camera). None without calibration / an old map."""
+    T = base_from_cloud(folder)
+    npz = os.path.join(folder, "heightmap.npz")
+    fr = map_frame(npz) if os.path.isfile(npz) else None
+    if T is None or fr is None:
+        return None
+    z = T[:3, :3].T @ np.array([0.0, 0.0, 1.0])
+    return float(z @ fr[1]), float(z @ fr[2]), float(z @ fr[3])
+
+
+def wall_lean(folder):
+    """The wall's lean from vertical, mm per metre of height: + = the top leans AWAY from the robot (the same sign
+    as plumb.describe). From hand-eye: exact up to how level the robot's base stands. None if unknown."""
+    z = vertical_in_map(folder)
+    if z is None:
+        return None
+    zu, zv, zn = z
+    return 1000.0 * zn / max(1e-9, float(np.hypot(zu, zv)))

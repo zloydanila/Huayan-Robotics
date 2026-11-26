@@ -329,10 +329,10 @@ def route_check(route, ik, start_pose, start_joints, limits=None, joint_vmax=Non
     return dict(worst=worst, issues=issues, calls=calls)
 
 
-def load_traj(run_dir: str, layer: float, width: float, pass_mm: float) -> dict:
+def load_traj(run_dir: str, layer: float, width: float, pass_mm: float, plumb: bool = False) -> dict:
     """The run's trajectory JSON (computed / cached by trajectory.py)."""
     from trajectory import trajectory_for_run
-    s = trajectory_for_run(run_dir, layer, width, pass_mm)
+    s = trajectory_for_run(run_dir, layer, width, pass_mm, plumb=plumb)
     with open(os.path.join(run_dir, s["json"]), encoding="utf-8") as f:
         return json.load(f)
 

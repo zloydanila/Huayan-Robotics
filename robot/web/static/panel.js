@@ -37,6 +37,13 @@
   var fillLayer = 5, shownRun = null, fillKey = "";   // plaster plan: min layer (mm), scan picked in history
   var tab = "scan", newResult = false;                // page tab: "scan" | "results"
   try { fillLayer = +localStorage.getItem("rawshan.fill.layer") || 5; } catch (e) {}
+  var fillPlumb = 0;                                  // plan: 0 = parallel to the wall, 1 = plumb (vertical)
+  try { fillPlumb = localStorage.getItem("rawshan.fill.plumb") === "1" ? 1 : 0; } catch (e) {}
+  function plumbSeg() {
+    return '<span class="rs-seg" style="margin-left:8px" title="Готовая стена параллельно нынешней или строго вертикально ' +
+      '(по калибровке камеры на руке; верно, если робот стоит по уровню)"><button data-plumb="0"' + (fillPlumb ? "" : ' class="on"') +
+      '>параллельно</button><button data-plumb="1"' + (fillPlumb ? ' class="on"' : "") + ">по отвесу</button></span>";
+  }
   var trajWidth = 60, trajPass = 10;                  // application path: strip width, max mm per pass
   try { trajWidth = +localStorage.getItem("rawshan.traj.width") || 60; trajPass = +localStorage.getItem("rawshan.traj.pass") || 10; } catch (e) {}
   var autoArmUntil = 0;              // two-step confirm for auto-calibration
@@ -567,7 +574,7 @@
         encodeURIComponent(r.updated) + '"></div></div>' +
         '<div class="rs-box"><div class="h">План штукатурки<span class="sp"></span><span style="font-weight:400;opacity:.85">мин. слой</span><span class="rs-seg">' +
         [2, 5, 10].map(function (l) { return '<button data-wlayer="' + l + '"' + (l === fillLayer ? ' class="on"' : "") + ">" + l + (l === 10 ? " мм" : "") + "</button>"; }).join("") +
-        '</span></div><div class="in" id="rs-wfill"><div class="rs-muted" style="padding:20px">Считаю…</div></div></div></div>' +
+        '</span>' + plumbSeg() + '</div><div class="in" id="rs-wfill"><div class="rs-muted" style="padding:20px">Считаю…</div></div></div></div>' +
         trajBox("rs-wtraj", "wall=" + encodeURIComponent(w.id)) : "");
     var mv = $("rs-wmoved");
     if (mv) mv.addEventListener("change", function () { $("rs-wwhere").style.display = mv.checked ? "" : "none"; });
@@ -578,11 +585,11 @@
   function loadWallFill() {
     var w = curWallObj();
     if (!w || !w.result || !$("rs-wfill")) return;
-    var key = w.id + "/" + w.result.updated + "/" + fillLayer;
+    var key = w.id + "/" + w.result.updated + "/" + fillLayer + "/" + fillPlumb;
     if (key === wallFillKey) return;
     wallFillKey = key;
     page.querySelectorAll("[data-wlayer]").forEach(function (b) { b.classList.toggle("on", +b.getAttribute("data-wlayer") === fillLayer); });
-    api("GET", "/walls/" + w.id + "/fill?layer=" + fillLayer).then(function (f) {
+    api("GET", "/walls/" + w.id + "/fill?layer=" + fillLayer + "&plumb=" + fillPlumb).then(function (f) {
       if (wallFillKey !== key || !$("rs-wfill")) return;
       if (f.error) { $("rs-wfill").innerHTML = '<div class="rs-err" style="padding:20px">' + esc(f.error) + "</div>"; return; }
       setWKpi("rs-wk-layer", f.t_min_mm + " … " + f.t_max_mm + " мм", "в среднем " + f.t_mean_mm + " мм");
@@ -687,7 +694,14 @@
     if (td) {
       var q = {};
       td.getAttribute("data-trajdry").split("&").forEach(function (kv) { var a = kv.split("="); q[a[0]] = decodeURIComponent(a[1] || ""); });
-      send("traj_dry", { run: q.run || q.wall, layer: +q.layer, width: +q.width, pass_mm: +q.pass_mm });
+      send("traj_dry", { run: q.run || q.wall, layer: +q.layer, width: +q.width, pass_mm: +q.pass_mm, plumb: +(q.plumb || 0) });
+    }
+    var pb = e.target.closest("[data-plumb]");
+    if (pb) {
+      fillPlumb = +pb.getAttribute("data-plumb");
+      try { localStorage.setItem("rawshan.fill.plumb", String(fillPlumb)); } catch (x) {}
+      page.querySelectorAll("[data-plumb]").forEach(function (b) { b.classList.toggle("on", +b.getAttribute("data-plumb") === fillPlumb); });
+      loadFill(); loadWallFill(); loadTraj("rs-traj"); loadTraj("rs-wtraj");
     }
     var tw = e.target.closest("[data-tw]"), tp = e.target.closest("[data-tp]");
     if (tw || tp) {
@@ -940,7 +954,8 @@
         '<div class="in" id="rs-map" data-src="run=' + encodeURIComponent(r.run) + '" data-shape="' + r.heightmap + "?v=" +
         encodeURIComponent(r.run) + '"></div></div>' +
         '<div class="rs-box"><div class="h">План штукатурки<span class="sp"></span><span style="font-weight:400;opacity:.85">мин. слой</span>' +
-        '<span class="rs-seg"><button data-layer="2">2</button><button data-layer="5">5</button><button data-layer="10">10 мм</button></span></div>' +
+        '<span class="rs-seg"><button data-layer="2">2</button><button data-layer="5">5</button><button data-layer="10">10 мм</button></span>' +
+        plumbSeg() + '</div>' +
         '<div class="in" id="rs-fill-img"><div class="rs-muted" style="padding:20px">Считаю…</div></div></div>' +
         "</div>" +
         trajBox("rs-traj", "run=" + encodeURIComponent(r.run)) + pointBox(r.run) +
@@ -1039,7 +1054,7 @@
     if (!box) return;
     page.querySelectorAll("[data-tw]").forEach(function (b) { b.classList.toggle("on", +b.getAttribute("data-tw") === trajWidth); });
     page.querySelectorAll("[data-tp]").forEach(function (b) { b.classList.toggle("on", +b.getAttribute("data-tp") === trajPass); });
-    var key = box.getAttribute("data-src") + "&layer=" + fillLayer + "&width=" + trajWidth + "&pass_mm=" + trajPass;
+    var key = box.getAttribute("data-src") + "&layer=" + fillLayer + "&width=" + trajWidth + "&pass_mm=" + trajPass + "&plumb=" + fillPlumb;
     if (box.getAttribute("data-key") === key) return;
     box.setAttribute("data-key", key);
     box.innerHTML = '<div class="rs-muted" style="padding:20px">Считаю траекторию…</div>';
@@ -1149,11 +1164,11 @@
     var r = shownResult(state || {});
     page.querySelectorAll("[data-layer]").forEach(function (b) { b.classList.toggle("on", +b.getAttribute("data-layer") === fillLayer); });
     if (!r || !$("rs-fill-img")) return;
-    var key = r.run + "/" + fillLayer;
+    var key = r.run + "/" + fillLayer + "/" + fillPlumb;
     if (key === fillKey) return;
     fillKey = key;
     setKpi("rs-k-layer", "…"); setKpi("rs-k-mat", "…");
-    fetch(API + "/fill?run=" + encodeURIComponent(r.run) + "&layer=" + fillLayer, { cache: "no-store" })
+    fetch(API + "/fill?run=" + encodeURIComponent(r.run) + "&layer=" + fillLayer + "&plumb=" + fillPlumb, { cache: "no-store" })
       .then(function (x) { return x.json(); })
       .then(function (f) {
         if (fillKey !== key || !$("rs-fill-img")) return;

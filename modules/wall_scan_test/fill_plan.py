@@ -147,8 +147,11 @@ def _levels(h: np.ndarray, mask: np.ndarray, cell_mm: float):
 
 
 def compute_fill_plan(heightmap_mm: np.ndarray, cell_mm: float = 2.0, min_layer_mm: float = DEFAULT_MIN_LAYER_MM,
-                      max_layer_mm: float = MAX_LAYER_MM, kg_per_litre: float = KG_PER_LITRE) -> dict:
-    """Returns dict(thickness_mm=2D array (NaN = no data), plus summary numbers)."""
+                      max_layer_mm: float = MAX_LAYER_MM, kg_per_litre: float = KG_PER_LITRE,
+                      slope_u: float = 0.0, slope_v: float = 0.0) -> dict:
+    """Returns dict(thickness_mm=2D array (NaN = no data), plus summary numbers).
+    slope_u / slope_v: the finished surface's tilt against the map's plane (mm per mm along u / v) -- 0 =
+    parallel to the wall as it is; "plumb" = the slope that makes the finished surface vertical (fill_plan_for_run)."""
     import cv2
     mask, h = _clean(np.asarray(heightmap_mm, dtype=np.float64), cell_mm)
     if int(mask.sum()) < 100:
@@ -170,6 +173,8 @@ def compute_fill_plan(heightmap_mm: np.ndarray, cell_mm: float = 2.0, min_layer_
     if n < 100:
         raise ValueError("слишком мало данных на карте для расчёта")
     lab, meds, core = _levels(h, mask, cell_mm)
+    ii, jj = np.indices(h.shape)
+    g = (slope_v * (ii - (h.shape[0] - 1) / 2.0) + slope_u * (jj - (h.shape[1] - 1) / 2.0)) * cell_mm
     t = np.full(h.shape, np.nan)
     levels = []
     rel = []                                        # heights relative to their own level (relief numbers)
@@ -179,8 +184,10 @@ def compute_fill_plan(heightmap_mm: np.ndarray, cell_mm: float = 2.0, min_layer_
             continue
         body = core == i
         # the level's top from its flat BODY: the foot / top of the edge next to it must not raise the whole plane
-        lt = float(np.percentile(h[body if body.any() else cells], TOP_PERCENTILE)) + min_layer_mm
-        t[cells] = lt - h[cells]
+        # finished surface = lt + g (g: the target plane's own tilt, 0 unless "plumb"); lt from the body
+        hb = h - g
+        lt = float(np.percentile(hb[body if body.any() else cells], TOP_PERCENTILE)) + min_layer_mm
+        t[cells] = lt + g[cells] - h[cells]
         rel.append(h[cells] - float(np.median(h[cells])))
         levels.append(dict(n=i, offset_mm=round(m - meds[0], 1), area_m2=round(cells.sum() * cell_mm * cell_mm / 1e6, 3),
                            t_mean_mm=round(float(t[cells].mean()), 1),
@@ -303,11 +310,29 @@ def save_heightmap_npz(hm: dict, path: str, cell_mm: float):
                         extent_mm=np.asarray(hm["extent_mm"], dtype=np.float64), cell_mm=np.float64(cell_mm), **extra)
 
 
-def fill_plan_for_run(run_dir: str, min_layer_mm: float = DEFAULT_MIN_LAYER_MM) -> dict:
+def plumb_slopes(run_dir: str):
+    """(slope_u, slope_v) that make the finished surface VERTICAL (robot's +Z, hand-eye; true vertical if the
+    robot's base is level), keeping its direction along the wall; None without calibration."""
+    import sys
+    he = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hand_eye")
+    if he not in sys.path:
+        sys.path.insert(0, he)
+    import to_base
+    z = to_base.vertical_in_map(run_dir)
+    if z is None:
+        return None
+    zu, zv, zn = z
+    # a surface h = su*u + sv*v contains the vertical (zu, zv, zn) iff zn = su*zu + sv*zv; su = 0 keeps it
+    # parallel to the wall along the wall (only the lean is corrected)
+    return 0.0, zn / zv if abs(zv) > 1e-6 else 0.0
+
+
+def fill_plan_for_run(run_dir: str, min_layer_mm: float = DEFAULT_MIN_LAYER_MM, plumb: bool = False) -> dict:
     """Computes the plan, writes fill_<layer>mm.png + fill_<layer>mm.json next
-    to the scan (cached), returns the summary with "png" = the file name."""
+    to the scan (cached), returns the summary with "png" = the file name. plumb: the finished
+    surface vertical (needs the camera calibrated on the arm) instead of parallel to the wall."""
     import json
-    name = f"fill_{min_layer_mm:g}mm"
+    name = f"fill_{min_layer_mm:g}mm" + ("_plumb" if plumb else "")
     js = os.path.join(run_dir, name + ".json")
     if os.path.exists(js):
         with open(js, encoding="utf-8") as f:
@@ -315,10 +340,19 @@ def fill_plan_for_run(run_dir: str, min_layer_mm: float = DEFAULT_MIN_LAYER_MM) 
         if cached.get("v") == PLAN_VERSION:
             return cached
     h, extent, cell = load_heightmap(run_dir)
-    plan = compute_fill_plan(h, cell, min_layer_mm)
+    su = sv = 0.0
+    if plumb:
+        sl = plumb_slopes(run_dir)
+        if sl is None:
+            raise ValueError("«по отвесу» нужна калибровка камеры на руке (и карта после 26.11)")
+        su, sv = sl
+    plan = compute_fill_plan(h, cell, min_layer_mm, slope_u=su, slope_v=sv)
     save_fill_png(plan, extent, os.path.join(run_dir, name + ".png"))
     out = plan_summary(plan)
     out["png"] = name + ".png"
+    out["plumb"] = bool(plumb)
+    if plumb:
+        out["plumb_correction_mm_per_m"] = round(sv * 1000.0, 1)
     out["v"] = PLAN_VERSION
     with open(js, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2, ensure_ascii=False)

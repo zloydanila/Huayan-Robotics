@@ -763,7 +763,8 @@ class RawshanService:
     def _cmd_dry_run(self):
         self._start_scan("dry")
 
-    def _cmd_traj_dry(self, run: str = "", layer: float = 5.0, width: float = 60.0, pass_mm: float = 10.0):
+    def _cmd_traj_dry(self, run: str = "", layer: float = 5.0, width: float = 60.0, pass_mm: float = 10.0,
+                      plumb: float = 0.0):
         """Dry run of the application path (path_follow.py): the camera's cross rides along the strokes
         at the scan distance. Needs the camera calibrated on the arm and the robot NOT moved since the
         scan. Checked through the controller's IK first; a route expected to fault needs a 2nd press."""
@@ -772,7 +773,7 @@ class RawshanService:
         self._require_ready()
         if self._scan is not None:
             raise RuntimeError("уже идёт скан или прогон")
-        key = (str(run), float(layer), float(width), float(pass_mm))
+        key = (str(run), float(layer), float(width), float(pass_mm), bool(plumb))
         pend = getattr(self, "_traj_pending", None)
         cur = self.arm.read_tcp_pose().as_tuple()
         if (pend is not None and pend["key"] == key and time.monotonic() < pend["until"]
@@ -797,7 +798,7 @@ class RawshanService:
         import to_base as TB_
         is_wall = os.path.isfile(os.path.join(d, "wall.json"))
         try:
-            traj = PF.load_traj(d, float(layer), float(width), float(pass_mm))
+            traj = PF.load_traj(d, float(layer), float(width), float(pass_mm), plumb=bool(plumb))
             clip = {}
             box = None
             if not is_wall:     # a wall's patches come from several robot places: only the IK trim applies

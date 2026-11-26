@@ -54,7 +54,7 @@ ALLOWED_COMMANDS = {"connect", "disconnect", "stop", "cal_distance_start", "cal_
                     "ql_lock", "ql_unlock", "traj_dry", "point_at", "point_miss", "aim_apply", "aim_reset", "relocalize"}
 # Arguments a command may carry in its JSON body (anything else is dropped).
 COMMAND_ARGS = {"corner": {"n"}, "set_overlap": {"value"}, "jog": {"dir", "speed"}, "shift_area": {"dx", "dy"},
-                "traj_dry": {"run", "layer", "width", "pass_mm"}, "point_at": {"run", "u", "v"}, "point_miss": {"x", "y"}, "relocalize": {"run", "test"}}
+                "traj_dry": {"run", "layer", "width", "pass_mm", "plumb"}, "point_at": {"run", "u", "v"}, "point_miss": {"x", "y"}, "relocalize": {"run", "test"}}
 JOG_DIRECTIONS = {"x+", "x-", "y+", "y-", "z+", "z-", "toward", "away", "left", "right", "up", "down"}
 WALL_SCAN_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                              "modules", "wall_scan_test")
@@ -182,8 +182,25 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
                 break
         return JSONResponse(runs, headers={"Cache-Control": "no-store"})
 
+    def _lean_handeye(folder):
+        """The wall's lean from the camera calibrated on the arm (to_base.wall_lean), as the panel's plumb tile."""
+        try:
+            sys.path.insert(0, os.path.join(os.path.dirname(WALL_SCAN_DIR), "hand_eye"))
+            import to_base
+            v = to_base.wall_lean(folder)
+        except Exception:
+            log.exception("hand-eye lean failed")
+            return None
+        if v is None:
+            return None
+        from fill_plan import load_heightmap
+        _, (u0, u1, v0, v1), _ = load_heightmap(folder)
+        side = "от робота" if v > 0 else "на робота"
+        return dict(lean_mm_per_m=round(v, 1), lean_se_mm_per_m=0.5, span_up_mm=round(v1 - v0),
+                    text=f"верх завален {side} на {abs(v):.1f} мм/м (по калибровке руки; верно, если робот стоит по уровню)")
+
     @app.get("/rawshan/api/fill")
-    async def api_fill(run: str, layer: float = 5.0):
+    async def api_fill(run: str, layer: float = 5.0, plumb: int = 0):
         """Plaster fill plan for one scan (thickness map + volume), cached next to the scan."""
         if not RUN_NAME_RE.match(run) or not os.path.isdir(os.path.join(RUNS_DIR, run)):
             return JSONResponse({"error": "нет такого скана"}, status_code=404)
@@ -191,18 +208,22 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
             return JSONResponse({"error": "толщина слоя: 2, 5 или 10 мм"}, status_code=400)
         from fill_plan import fill_plan_for_run
         try:
-            out = await asyncio.to_thread(fill_plan_for_run, os.path.join(RUNS_DIR, run), layer)
+            out = await asyncio.to_thread(fill_plan_for_run, os.path.join(RUNS_DIR, run), layer, bool(plumb))
         except Exception as e:
             log.exception("fill plan failed")
             return JSONResponse({"error": str(e)}, status_code=500)
         out = dict(out, png_url=f"/rawshan/runs/{run}/{out['png']}")
-        try:  # wall lean from the robot poses (plumb.py); optional
-            from plumb import wall_lean_for_run, describe
-            lean = await asyncio.to_thread(wall_lean_for_run, os.path.join(RUNS_DIR, run))
-            if lean is not None:
-                out["plumb"] = dict(lean, text=describe(lean))
-        except Exception:
-            log.exception("plumb failed")
+        lean = _lean_handeye(os.path.join(RUNS_DIR, run))
+        if lean is not None:
+            out["plumb"] = lean
+        else:
+            try:  # wall lean from the robot poses (plumb.py); optional
+                from plumb import wall_lean_for_run, describe
+                lean = await asyncio.to_thread(wall_lean_for_run, os.path.join(RUNS_DIR, run))
+                if lean is not None:
+                    out["plumb"] = dict(lean, text=describe(lean))
+            except Exception:
+                log.exception("plumb failed")
         return JSONResponse(out, headers={"Cache-Control": "no-store"})
 
     # --- walls: several scans merged into one (modules/wall_scan_test/wall_project.py) ---
@@ -265,17 +286,21 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
         return JSONResponse(out)
 
     @app.get("/rawshan/api/walls/{wid}/fill")
-    async def api_wall_fill(wid: str, layer: float = 5.0):
+    async def api_wall_fill(wid: str, layer: float = 5.0, plumb: int = 0):
         import wall_project as WP
         from fill_plan import fill_plan_for_run
         if layer not in FILL_LAYERS_MM:
             return _wall_error(ValueError("толщина слоя: 2, 5 или 10 мм"))
         try:
             d = WP._wall_dir(wid)
-            out = await asyncio.to_thread(fill_plan_for_run, d, layer)
+            out = await asyncio.to_thread(fill_plan_for_run, d, layer, bool(plumb))
         except Exception as e:
             return _wall_error(e)
-        return JSONResponse(dict(out, png_url=f"/rawshan/walls/{wid}/{out['png']}"), headers={"Cache-Control": "no-store"})
+        out = dict(out, png_url=f"/rawshan/walls/{wid}/{out['png']}")
+        lean = _lean_handeye(d)
+        if lean is not None:
+            out["plumb"] = lean
+        return JSONResponse(out, headers={"Cache-Control": "no-store"})
 
     @app.get("/rawshan/api/mapview")
     async def api_mapview(run: str, mode: str = "shape"):
@@ -300,7 +325,8 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/rawshan/api/trajectory")
-    async def api_trajectory(run: str = "", wall: str = "", layer: float = 5.0, width: float = 60.0, pass_mm: float = 10.0):
+    async def api_trajectory(run: str = "", wall: str = "", layer: float = 5.0, width: float = 60.0, pass_mm: float = 10.0,
+                             plumb: int = 0):
         """Application path from the fill plan (trajectory.py) of a scan or a wall; cached next to it."""
         import trajectory as TR
         if layer not in FILL_LAYERS_MM:
@@ -320,7 +346,7 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
             d = os.path.join(RUNS_DIR, run)
             base = f"/rawshan/runs/{run}/"
         try:
-            out = await asyncio.to_thread(TR.trajectory_for_run, d, layer, width, pass_mm)
+            out = await asyncio.to_thread(TR.trajectory_for_run, d, layer, width, pass_mm, TR.DEFAULT_SPEED_MM_S, bool(plumb))
         except Exception as e:
             log.exception("trajectory failed")
             return JSONResponse({"error": str(e)}, status_code=500)
