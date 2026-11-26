@@ -36,14 +36,11 @@ Thumbs.db
 # Merged walls (wall_project.py outputs, regenerable from debug_runs)
 modules/wall_scan_test/tests/walls/
 
-# hand-eye: generated pictures and this camera's calibration
+# hand-eye: generated pictures and robot runs (the calibration itself -- color_intrinsics.json,
+# hand_eye.json, color_depth.json -- IS in git since 2026-11-26: every machine at this robot needs it)
 modules/hand_eye/*.png
-modules/hand_eye/color_intrinsics.json
-
-# hand-eye: robot runs and the result (calibration of this camera / mount)
 modules/hand_eye/runs/
-modules/hand_eye/hand_eye.json
-modules/hand_eye/color_depth.json
+modules/hand_eye/hand_eye_*.json
 
 # hand-eye: aim correction learnt from point checks (this camera / mount)
 modules/hand_eye/aim_correction.json

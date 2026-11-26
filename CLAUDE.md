@@ -132,5 +132,6 @@ SDK, вендорные XU-команды активации проектора,
   читается (точки проектора), поэтому калибруется **цветная** камера (её K и искажения —
   `modules/hand_eye/calib_color.py`); цветной кадр растянут 720 → 800 строк (fy/fx ≈ 1,11 — так и
   должно быть). `calibrateHandEye` в OpenCV 5.0 из `.venv` нет — свой Park–Martin в `solve.py`.
-  Файлы калибровки (`color_intrinsics.json`, `hand_eye.json`, `runs/`) пока вне git.
+  Файлы калибровки (`color_intrinsics.json`, `hand_eye.json`, `color_depth.json`) в git с 26.11 — они для
+  текущего крепления камеры на фланце; после перестановки камеры их надо снять заново (`runs/` вне git).
 
