@@ -68,7 +68,7 @@ def frame_cloud_from_shot(shot_dir: str) -> o3d.geometry.PointCloud:
 
 
 def locate(map_cloud_m: o3d.geometry.PointCloud, frame_m: o3d.geometry.PointCloud, init_frame_to_map_mm,
-           search_mm: float = None, rot_deg: float = 4.0):
+           search_mm: float = None, rot_deg: float = 4.0, cell_mm: float = 2.0, refine: bool = True):
     """Where the frame lies on the map: (T frame -> map cloud, mm 4x4; info). The search covers the
     whole map around the guess (search_mm default: the map's size)."""
     from patch_merge import register_patches
@@ -77,7 +77,7 @@ def locate(map_cloud_m: o3d.geometry.PointCloud, frame_m: o3d.geometry.PointClou
         ext = (P.max(axis=0) - P.min(axis=0)) * 1000.0
         search_mm = float(np.sort(ext)[-1]) + 200.0
     T, info = register_patches(map_cloud_m, frame_m, mm_to_m(init_frame_to_map_mm), search_mm=search_mm,
-                               rot_deg=rot_deg, rot_step_deg=1.0)
+                               rot_deg=rot_deg, rot_step_deg=1.0, cell_mm=cell_mm, refine=refine)
     margin = info["score"] - info["second"]
     info["margin"] = round(float(margin), 3)
     info["ok"] = bool(info["score"] >= MIN_SCORE and margin >= MIN_MARGIN and info["overlap_cm2"] >= MIN_OVERLAP_CM2)
@@ -96,7 +96,8 @@ def relocalize(run_dir: str, frame_m: o3d.geometry.PointCloud, T_newbase_frame_m
     A = o3d.io.read_point_cloud(os.path.join(run_dir, map_ply))
     init = np.linalg.inv(T_oldbase_cloud_mm) @ np.asarray(T_newbase_frame_mm)     # frame -> map if not moved
     t0 = time.monotonic()
-    T_map_frame, info = locate(A, frame_m, init)
+    # coarse "where am I" over the whole map: 4 mm cells, no 0.1-deg refinement (~4x faster) ...
+    T_map_frame, info = locate(A, frame_m, init, cell_mm=4.0, refine=False)
     if info["ok"]:
         # 2nd pass from the match found: a small window, fine rotation. The coarse pass starts from a guess
         # off by the whole move (metres, ~10 deg) -- its plane alignment and 1-deg rotation grid leave a few mm

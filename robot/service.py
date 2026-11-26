@@ -91,7 +91,7 @@ AUTOCAL_SKIP_FRAMES = 6  # frames ignored after each move (settling) before meas
 SCAN_PHASE_RU = {
     "reloc_cap": "привязка: снимок стены",
     "reloc_move": "привязка: сдвиг на 13 см",
-    "reloc_wait": "привязка: ищу себя на карте скана (~1 мин)",
+    "reloc_wait": "привязка: ищу себя на карте скана (~15 с)",
     "trajdry": "прогон траектории",
     "ac_measure": "измерение", "ac_measure1": "измерение", "ac_move": "сдвиг на 15 мм", "ac_back": "возврат",
     "to_start": "едем в угол 1", "dry": "сухой прогон", "approach": "подъезд к стене",
