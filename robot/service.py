@@ -1587,7 +1587,16 @@ class RawshanService:
         if prev is not None and prev["axis"] == axis and prev["sign"] == sign and prev["gap0"] is not None:
             gap = prev["gap0"]  # same held button: compare against the gap when it was first pressed
         self._jog = dict(axis=axis, sign=sign, towards=towards, gap0=gap, until=time.monotonic() + JOG_WATCHDOG_S + 0.1)
-        self.arm.set_speed_along_axis(axis, sign * v, runtime_s=JOG_WATCHDOG_S)
+        try:
+            self.arm.set_speed_along_axis(axis, sign * v, runtime_s=JOG_WATCHDOG_S)
+        except ElfinError as e:
+            # 20018 "RobotStopping": the arm is still braking from the previous release / stop (a few tenths
+            # of a second) -- not a fault. The panel repeats the jog every 100 ms, the next one goes through.
+            # (2026-11-26: every quick re-press of a jog button raised "Ошибка робота" and recorded a fault.)
+            if "code=20018" in str(e):
+                log.debug("jog skipped while the arm is stopping: %s", e)
+                return
+            raise
 
     def _jog_refused(self, text: str):
         self.arm.stop()
