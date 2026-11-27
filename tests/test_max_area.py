@@ -1,0 +1,156 @@
+"""Max area from one robot stand (scan_region.reach_map_job / largest_scan_rect), on a fake IK.
+
+Wall frame as on the robot: right = base -Y, up = base +Z, towards the wall = base +X.
+The fake IK gives J5 as a function of where the camera centre is on the wall.
+"""
+import math
+import os
+import sys
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "modules", "wall_scan_test"))
+
+import scan_region as SR  # noqa: E402
+
+START = (500.0, 0.0, 800.0, 180.0, 0.0, 90.0)
+RIGHT, UP = (1, -1), (2, 1)
+FRAME_W, FRAME_H = 348.0, 218.0                 # Ferret depth frame at 260 mm
+STEP_X, STEP_Y = FRAME_W * 0.35, FRAME_H * 0.35  # 65 % overlap
+
+
+def wall_xy(pose):
+    """(right, up) of a pose relative to START, mm."""
+    return -(pose[1] - START[1]), pose[2] - START[2]
+
+
+def fake_ik(j5_of=lambda x, y: 60.0, reach_mm=10000.0, flip=None):
+    """j5_of(right, up) in deg; poses farther than reach_mm from START -> unreachable;
+    flip(right, up) -> True where the wrist is on the other branch (J4/J6 + 170 deg)."""
+    def ik(pose, seed):
+        x, y = wall_xy(pose)
+        if math.hypot(x, y) > reach_mm:
+            return None
+        f = 170.0 if flip is not None and flip(x, y) else 0.0
+        return (x * 0.05, y * 0.05, (pose[0] - START[0]) * 0.05, f, j5_of(x, y), f)
+    return ik
+
+
+def run(ik, **kw):
+    kw.setdefault("depth_axis", 0)
+    return SR.run_job(SR.reach_map_job(ik, START, [0] * 6, None, RIGHT, UP, **kw))
+
+
+def rect(area, allow_warn=False):
+    return SR.largest_scan_rect(area, FRAME_W, FRAME_H, STEP_X, STEP_Y, allow_warn=allow_warn)
+
+
+def cell(area, x_mm, y_mm):
+    c = area["nx"] + int(round(x_mm / area["cell_mm"]))
+    r = area["ny"] + int(round(y_mm / area["cell_mm"]))
+    return area["status"][r][c]
+
+
+class ReachMap(unittest.TestCase):
+    def test_everything_reachable(self):
+        a = run(fake_ik())
+        self.assertTrue(all(s == "ok" for row in a["status"] for s in row))
+        self.assertEqual(len(a["status"]), 2 * a["ny"] + 1)
+        self.assertEqual(len(a["status"][0]), 2 * a["nx"] + 1)
+
+    def test_singularity_line_is_red_and_not_crossed(self):
+        # J5 falls to the right: 60 deg here, 20 at 200 mm, 10 at 250 mm, 0 at 300 mm
+        a = run(fake_ik(j5_of=lambda x, y: 60.0 - 0.2 * x))
+        self.assertEqual(cell(a, 0, 0), "ok")
+        self.assertEqual(cell(a, 200, 0), "ok")         # |J5| = 20: not below the warning threshold
+        self.assertEqual(cell(a, 250, 0), "warn")       # 10 <= |J5| < 20
+        self.assertEqual(cell(a, 300, 0), "bad")        # |J5| < 10
+        self.assertIsNone(cell(a, 400, 0))              # behind the red line: never probed
+        self.assertEqual(cell(a, -400, 0), "ok")
+
+    def test_out_of_reach(self):
+        a = run(fake_ik(reach_mm=300.0))
+        self.assertEqual(cell(a, 300, 0), "ok")
+        self.assertEqual(cell(a, 350, 0), "bad")
+        self.assertIn("недостижимо", a["why"][a["ny"]][a["nx"] + 7])
+
+    def test_wrist_flip_between_neighbours_is_red(self):
+        a = run(fake_ik(flip=lambda x, y: x < -175.0))
+        self.assertEqual(cell(a, -150, 0), "ok")
+        self.assertEqual(cell(a, -200, 0), "bad")
+        self.assertIn("J4", a["why"][a["ny"]][a["nx"] - 4])
+
+    def test_depth_check(self):
+        # 40 mm nearer to the wall is out of reach above 300 mm
+        def ik(pose, seed):
+            x, y = wall_xy(pose)
+            if pose[0] > START[0] + 1 and y > 300:
+                return None
+            return (0, 0, 0, 0, 60.0, 0)
+        a = run(ik)
+        self.assertEqual(cell(a, 0, 300), "ok")
+        self.assertEqual(cell(a, 0, 350), "bad")
+        self.assertIn("ближе к стене", a["why"][a["ny"] + 7][a["nx"]])
+
+    def test_current_pose_unreachable(self):
+        a = run(lambda pose, seed: None)
+        self.assertEqual(a["status"][a["ny"]][a["nx"]], "bad")
+        self.assertEqual(a["calls"], 1)
+        self.assertIsNone(rect(a))
+
+    def test_job_yields_progress(self):
+        gen = SR.reach_map_job(fake_ik(), START, [0] * 6, None, RIGHT, UP, half_w_mm=100, half_h_mm=100)
+        steps = []
+        try:
+            while True:
+                steps.append(next(gen))
+        except StopIteration as stop:
+            res = stop.value
+        self.assertEqual(len(steps), res["calls"])
+        self.assertEqual(steps[-1][0], 25)              # 5 x 5 cells, no depth axis
+
+
+class LargestRect(unittest.TestCase):
+    def test_limited_by_plan_rules(self):
+        r = rect(run(fake_ik()))
+        self.assertLessEqual(r["span_w_mm"], SR.MAX_REGION_MM)
+        self.assertLessEqual(r["span_h_mm"], SR.MAX_REGION_MM)
+        self.assertLessEqual(r["frames"], SR.MAX_FRAMES)
+        self.assertGreater(r["area_m2"], 0.5)
+
+    def test_stays_out_of_red_and_unknown(self):
+        a = run(fake_ik(j5_of=lambda x, y: 60.0 - 0.2 * x))
+        r = rect(a)
+        for row in range(r["r0"], r["r1"] + 1):
+            for col in range(r["c0"], r["c1"] + 1):
+                self.assertEqual(a["status"][row][col], "ok")
+        self.assertLessEqual(r["dx1_mm"], 200.0)        # yellow starts at 250 mm right
+
+    def test_warn_allowed_gives_more(self):
+        # a low strip (one row of frames), so the plan limits don't cap it before the yellow column
+        a = run(fake_ik(j5_of=lambda x, y: 60.0 - 0.2 * x), half_w_mm=300.0, half_h_mm=50.0)
+        self.assertGreater(rect(a, allow_warn=True)["area_m2"], rect(a)["area_m2"])
+
+    def test_small_reach_area_matches_geometry(self):
+        a = run(fake_ik(reach_mm=200.0))
+        r = rect(a)
+        # a rectangle inside a 200 mm circle on a 50 mm grid
+        self.assertLessEqual(math.hypot(max(abs(r["dx0_mm"]), abs(r["dx1_mm"])),
+                                        max(abs(r["dy0_mm"]), abs(r["dy1_mm"]))), 200.0 + 1e-6)
+
+    def test_rect_is_a_valid_plan(self):
+        r = rect(run(fake_ik(j5_of=lambda x, y: 60.0 - 0.1 * y)))
+        a_pose, b_pose = list(START), list(START)
+        a_pose[1] -= r["dx0_mm"]; a_pose[2] += r["dy0_mm"]
+        b_pose[1] -= r["dx1_mm"]; b_pose[2] += r["dy1_mm"]
+        plan = SR.plan_grid(tuple(a_pose), tuple(b_pose), 1, 2, STEP_X, STEP_Y)
+        self.assertEqual(plan.frames, r["frames"])
+
+    def test_tie_prefers_centred(self):
+        r = rect(run(fake_ik(), half_w_mm=1000.0, half_h_mm=1000.0))
+        self.assertLessEqual(abs((r["dx0_mm"] + r["dx1_mm"]) / 2), 50.0)
+        self.assertLessEqual(abs((r["dy0_mm"] + r["dy1_mm"]) / 2), 50.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

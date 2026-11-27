@@ -300,6 +300,9 @@
       '<div class="rs-muted" style="margin-bottom:8px">Джогом наведите жёлтый крестик на угол области и нажмите кнопку угла. Затем — на противоположный угол.</div>' +
       '<div class="rs-cbtn"><button class="rs-b" data-corner="1" id="rs-c1">Угол 1<small id="rs-c1s">не задан</small></button>' +
       '<button class="rs-b" data-corner="2" id="rs-c2">Угол 2<small id="rs-c2s">не задан</small></button></div>' +
+      '<div class="rs-row"><button class="rs-b small" data-cmd="area_map" id="rs-area-btn">Максимальная область отсюда</button>' +
+      '<span class="rs-muted">рука не двигается: перебор поз через контроллер</span></div>' +
+      '<div id="rs-area" style="margin:0 0 8px;font-size:13px"></div>' +
       '<div id="rs-rot" style="margin:4px 0 8px;font-size:13px;display:none"></div>' +
       '<div class="rs-row"><span class="rs-muted">Перекрытие</span><span class="rs-seg" id="rs-overlap">' +
       '<button data-ov="0.65">65%</button><button data-ov="0.5">50%</button></span>' +
@@ -654,6 +657,8 @@
   root.addEventListener("click", function (e) {
     var b = e.target.closest("[data-cmd]");
     if (b && !b.disabled) send(b.getAttribute("data-cmd"));
+    var ap = e.target.closest("[data-area-apply]");
+    if (ap && !ap.disabled) send("area_apply", { warn: +ap.getAttribute("data-area-apply") });
     var c = e.target.closest("[data-corner]");
     if (c && !c.disabled) send("corner", { n: +c.getAttribute("data-corner") });
     var sh = e.target.closest("[data-shift]");
@@ -875,6 +880,49 @@
     $("rs-ql-take").title = $("rs-ql-drop").title = busy ? "Сначала остановите руку" : "";
   }
   function ready_(s) { return s.status === "ready"; }
+  // "max area from this stand": the IK map around the current pose (service: area) and the biggest scan
+  // rectangle in it. Rows come top first, one letter per cell: g / y / r = ok / near a singularity / not
+  // reachable, "." = behind a red cell, never probed.
+  function renderArea(s, canRun) {
+    var a = s.area, btn = $("rs-area-btn"), html = "";
+    btn.disabled = !canRun || !!(a && a.running);
+    if (a && a.running) html = '<div class="rs-muted">Ищу максимальную область… ' + a.running.pct + "%</div>";
+    else if (a && a.rows) {
+      var px = 9, W = a.rows[0].length, H = a.rows.length, col = { g: C.green, y: C.orange, r: C.red, ".": "#3a3d44" };
+      html += '<svg width="' + (W * px + 2) + '" height="' + (H * px + 2) + '" style="vertical-align:top;margin-right:10px">';
+      a.rows.forEach(function (row, y) {
+        for (var x = 0; x < W; x++) {
+          html += '<rect x="' + (1 + x * px) + '" y="' + (1 + y * px) + '" width="' + (px - 1) + '" height="' + (px - 1) +
+            '" fill="' + col[row.charAt(x)] + '" opacity="' + (row.charAt(x) === "." ? 1 : 0.75) + '"/>';
+        }
+      });
+      var box = function (r, stroke, dash) {
+        return r ? '<rect x="' + (r.c0 * px + 0.5) + '" y="' + (r.top * px + 0.5) + '" width="' + ((r.c1 - r.c0 + 1) * px + 1) +
+          '" height="' + ((r.bottom - r.top + 1) * px + 1) + '" fill="none" stroke="' + stroke + '" stroke-width="2"' +
+          (dash ? ' stroke-dasharray="3 2"' : "") + "/>" : "";
+      };
+      var same = a.rect && a.rect_warn && a.rect.area_m2 >= a.rect_warn.area_m2;
+      if (!same) html += box(a.rect_warn, C.orange, true);
+      html += box(a.rect, "#fff", false);
+      var cx = 1 + a.cx * px + px / 2, cy = 1 + a.cy * px + px / 2;
+      html += '<path d="M' + (cx - 5) + " " + cy + "h10M" + cx + " " + (cy - 5) + 'v10" stroke="#ffd400" stroke-width="2"><title>Камера сейчас</title></path>';
+      html += "</svg>";
+      var txt = function (r) { return "≈ <b>" + String(r.area_m2).replace(".", ",") + " м²</b> (" + r.w_cm + "×" + r.h_cm + " см), " + r.frames + " кадров"; };
+      html += '<div style="display:inline-block;vertical-align:top;max-width:330px">';
+      if (a.stale) html += '<div style="color:' + C.orange + '">Рука сдвинулась после расчёта — пересчитайте.</div>';
+      if (a.rect) {
+        html += '<div>Максимум отсюда: ' + txt(a.rect) + '</div><div class="rs-row" style="margin:6px 0">' +
+          '<button class="rs-b small primary" data-area-apply="0"' + (a.stale || !canRun ? " disabled" : "") + '>Взять эту область</button></div>';
+      } else html += '<div style="color:' + C.red + '">Без жёлтых кадров отсюда ничего не снять.</div>';
+      if (a.rect_warn && !same) {
+        html += '<div class="rs-muted">С кадрами у сингулярности (жёлтыми): ' + txt(a.rect_warn) + '</div><div class="rs-row" style="margin:6px 0">' +
+          '<button class="rs-b small warn" data-area-apply="1"' + (a.stale || !canRun ? " disabled" : "") + '>Взять с жёлтыми</button></div>';
+      }
+      html += '<div class="rs-muted">Сетка ' + a.cell_mm / 10 + ' см по центру камеры; зелёный — свободно, жёлтый — близко к сингулярности, ' +
+        "красный — нельзя, серый — за красным. Размер — сколько снимет скан (с полями кадра). Перед сканом всё равно идёт подробная проверка.</div></div>";
+    }
+    guard($("rs-area")).innerHTML = html;
+  }
   function tag(node, cls, text) { node.className = "rs-tag " + cls; node.textContent = text; }
   function cm(mm) { return (mm / 10).toFixed(1) + " см"; }
   function fmtTime(s) { s = Math.max(0, Math.round(s)); return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2); }
@@ -1335,6 +1383,7 @@
       btn.className = "rs-b" + (c[n - 1] ? " success" : (!c[0] && n === 1) || (c[0] && !c[1] && n === 2) ? " primary" : "");
       $("rs-c" + n + "s").textContent = c[n - 1] ? "задан — нажать ещё раз, чтобы переписать" : "не задан";
     });
+    renderArea(s, ready && calOk && !busy);
     var rot = s.corner_rot_deg, rotEl = $("rs-rot");
     if (rot == null) {
       rotEl.style.display = "none";

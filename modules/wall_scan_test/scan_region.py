@@ -496,3 +496,161 @@ def live_probe_job(ik, pose, joints, limits, right_axis, up_axis,
             seed = list(sol)
         dirs[name] = (pt.status, pt.reason)
     return dict(j5=None if first is None else first[4], here=(here.status, here.reason), dirs=dirs)
+
+
+# --- reach map: the largest area this robot stand can scan ---------------------------------
+#
+# "Max area from one stand": from the current pose (camera at its working distance, facing
+# the wall), probe a grid of camera-centre positions along the wall through the controller's
+# IK -- same orientation, translation only, as a scan moves -- and judge every cell like
+# reach_job judges a frame (J5 / limits / space, plus REACH_DEPTH_MM nearer and farther).
+# The grid is grown outwards from the current cell (breadth first), each cell seeded with the
+# joints of the neighbour it was reached from, so the map follows the arm's CURRENT branch and
+# a wrist flip between two neighbours shows as red. Red cells are not grown past: what lies
+# behind a singularity is not reachable by a straight scan from here anyway.
+# Then largest_scan_rect() picks the biggest rectangle of green cells that is still a valid
+# grid plan (MAX_REGION_MM, MAX_FRAMES). The plan it gives is a first guess on a coarse grid;
+# the regular reach_job check (5 mm steps) still runs on it before any scan.
+
+AREA_CELL_MM = 50.0            # grid step along the wall
+AREA_HALF_W_MM = 500.0         # probed this far right and left of the current pose
+AREA_HALF_H_MM = 450.0         # ... and up and down
+
+
+def reach_map_job(ik, pose, joints, limits, right_axis, up_axis, cell_mm: float = AREA_CELL_MM,
+                  half_w_mm: float = AREA_HALF_W_MM, half_h_mm: float = AREA_HALF_H_MM,
+                  depth_axis: int = None, depth_sign: int = 1, space=None):
+    """Generator: one IK call per step, yields (done, total_estimate); returns dict(
+    nx, ny  -- cells right/left and up/down of the centre (grid is (2nx+1) x (2ny+1)),
+    cell_mm, status -- [row][col] 'ok'/'warn'/'bad'/None (None = not reached), row 0 = lowest,
+    col 0 = leftmost, the current pose at [ny][nx]; why -- same layout, reason text or '';
+    j5 -- same layout, deg or None; calls).
+    right_axis / up_axis = (base axis, sign) of the wall's "right" / "up" (wall calibration);
+    depth_axis / depth_sign as in reach_job."""
+    nx, ny = int(round(half_w_mm / cell_mm)), int(round(half_h_mm / cell_mm))
+    W, H = 2 * nx + 1, 2 * ny + 1
+    status = [[None] * W for _ in range(H)]
+    why = [[""] * W for _ in range(H)]
+    j5 = [[None] * W for _ in range(H)]
+    sols = {}
+    total = W * H * (3 if depth_axis is not None else 1)
+    done = 0
+
+    def cell_pose(c, r):
+        p = list(pose)
+        p[right_axis[0]] += right_axis[1] * (c - nx) * cell_mm
+        p[up_axis[0]] += up_axis[1] * (r - ny) * cell_mm
+        return tuple(p)
+
+    first = ik(tuple(pose), list(joints))
+    done += 1
+    yield done, total
+    pt = ReachPoint(0, 0, 0)
+    _judge_space(pose, space, pt)
+    if first is None:
+        pt.flag("bad", "контроллер не нашёл решения для текущей позы")
+    else:
+        _judge(first, limits, pt)
+    status[ny][nx], why[ny][nx] = pt.status, pt.reason
+    j5[ny][nx] = None if first is None else first[4]
+    if first is None:
+        return dict(nx=nx, ny=ny, cell_mm=cell_mm, status=status, why=why, j5=j5, calls=done)
+    sols[(nx, ny)] = list(first)
+    queue = [(nx, ny)]
+    qi = 0
+    while qi < len(queue):
+        c0, r0 = queue[qi]
+        qi += 1
+        if status[r0][c0] == "bad":
+            continue                                    # do not grow past a red cell
+        for dc, dr in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            c, r = c0 + dc, r0 + dr
+            if not (0 <= c < W and 0 <= r < H) or status[r][c] is not None:
+                continue
+            p = cell_pose(c, r)
+            seed = sols[(c0, r0)]
+            sol = ik(p, seed)
+            done += 1
+            yield done, total
+            pt = ReachPoint(0, 0, 0)
+            _judge_space(p, space, pt)
+            if sol is None:
+                pt.flag("bad", "недостижимо")
+            else:
+                turn = max(abs(x - y) for x, y in zip(sol, seed))
+                rate = turn * REACH_STEP_MM / cell_mm   # joint turn per 5 mm of wall, as in reach_job
+                jn = max(range(6), key=lambda n: abs(sol[n] - seed[n]))
+                if rate > JUMP_BAD_DEG:
+                    pt.flag("bad", f"резкий поворот J{jn + 1} -- рядом сингулярность")
+                elif rate > JUMP_WARN_DEG:
+                    pt.flag("warn", f"быстрый поворот J{jn + 1}")
+                _judge(sol, limits, pt)
+                j5[r][c] = sol[4]
+                sols[(c, r)] = list(sol)
+                if depth_axis is not None and pt.status != "bad":
+                    for d in (-REACH_DEPTH_MM, REACH_DEPTH_MM):
+                        q = list(p)
+                        q[depth_axis] += d * depth_sign
+                        ds = ik(tuple(q), sol)
+                        done += 1
+                        yield done, total
+                        where = f"{'ближе к стене' if d > 0 else 'дальше от стены'} на {abs(d):.0f} мм: "
+                        _judge_space(q, space, pt, where)
+                        if ds is None:
+                            pt.flag("bad", where + "недостижимо")
+                        else:
+                            _judge(ds, limits, pt, where)
+            status[r][c], why[r][c] = pt.status, pt.reason
+            queue.append((c, r))
+    return dict(nx=nx, ny=ny, cell_mm=cell_mm, status=status, why=why, j5=j5, calls=done)
+
+
+def largest_scan_rect(area: dict, frame_w_mm: float, frame_h_mm: float, max_step_x_mm: float,
+                      max_step_y_mm: float, allow_warn: bool = False):
+    """The biggest rectangle of reachable cells of reach_map_job()'s result that is still a
+    valid scan plan: centre span <= MAX_REGION_MM per axis, frames <= MAX_FRAMES (counted the
+    way plan_grid counts them). Biggest = largest scanned area, i.e. the centre span plus one
+    frame each way; ties -> the one whose centre is nearest the current pose.
+    Returns dict(c0, c1, r0, r1 (inclusive cell indices), span_w_mm, span_h_mm, area_m2, cols,
+    rows, frames, dx0_mm, dx1_mm, dy0_mm, dy1_mm (corners relative to the current pose along
+    the wall: right / up)) or None if no cell is usable."""
+    st, cell = area["status"], area["cell_mm"]
+    nx, ny = area["nx"], area["ny"]
+    H, W = len(st), len(st[0])
+    good = {"ok"} | ({"warn"} if allow_warn else set())
+    # prefix sums of "bad or unknown" cells: a rectangle is usable when it holds none
+    pre = [[0] * (W + 1) for _ in range(H + 1)]
+    for r in range(H):
+        for c in range(W):
+            pre[r + 1][c + 1] = pre[r][c + 1] + pre[r + 1][c] - pre[r][c] + (0 if st[r][c] in good else 1)
+
+    def blocked(r0, r1, c0, c1):
+        return pre[r1 + 1][c1 + 1] - pre[r0][c1 + 1] - pre[r1 + 1][c0] + pre[r0][c0]
+
+    best, best_key = None, None
+    for r0 in range(H):
+        for r1 in range(r0, H):
+            span_h = (r1 - r0) * cell
+            if span_h > MAX_REGION_MM + 1e-6:
+                break
+            rows = _count(span_h, max_step_y_mm)[0]
+            for c0 in range(W):
+                if blocked(r0, r1, c0, c0):
+                    continue
+                for c1 in range(c0, W):
+                    span_w = (c1 - c0) * cell
+                    if span_w > MAX_REGION_MM + 1e-6 or blocked(r0, r1, c0, c1):
+                        break
+                    cols = _count(span_w, max_step_x_mm)[0]
+                    if cols * rows > MAX_FRAMES:
+                        break
+                    area_mm2 = (span_w + frame_w_mm) * (span_h + frame_h_mm)
+                    off = ((c0 + c1) / 2 - nx) ** 2 + ((r0 + r1) / 2 - ny) ** 2
+                    key = (round(area_mm2), -off)
+                    if best_key is None or key > best_key:
+                        best_key = key
+                        best = dict(c0=c0, c1=c1, r0=r0, r1=r1, span_w_mm=span_w, span_h_mm=span_h,
+                                    area_m2=area_mm2 / 1e6, cols=cols, rows=rows, frames=cols * rows,
+                                    dx0_mm=(c0 - nx) * cell, dx1_mm=(c1 - nx) * cell,
+                                    dy0_mm=(r0 - ny) * cell, dy1_mm=(r1 - ny) * cell)
+    return best

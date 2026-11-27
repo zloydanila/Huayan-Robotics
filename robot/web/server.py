@@ -51,10 +51,11 @@ ALLOWED_COMMANDS = {"connect", "disconnect", "stop", "cal_distance_start", "cal_
                     "cal_confirm", "cal_cancel", "save_calibration", "load_calibration", "hold_start", "reset_fault",
                     "corner", "corners_clear", "set_overlap", "dry_run", "scan",
                     "jog", "jog_stop", "auto_calibrate", "shift_area", "scan_resume",
-                    "ql_lock", "ql_unlock", "traj_dry", "point_at", "point_miss", "aim_apply", "aim_reset", "relocalize"}
+                    "ql_lock", "ql_unlock", "traj_dry", "point_at", "point_miss", "aim_apply", "aim_reset", "relocalize",
+                    "area_map", "area_apply"}
 # Arguments a command may carry in its JSON body (anything else is dropped).
 COMMAND_ARGS = {"corner": {"n"}, "set_overlap": {"value"}, "jog": {"dir", "speed"}, "shift_area": {"dx", "dy"},
-                "traj_dry": {"run", "layer", "width", "pass_mm", "plumb"}, "point_at": {"run", "u", "v"}, "point_miss": {"x", "y"}, "relocalize": {"run", "test"}}
+                "traj_dry": {"run", "layer", "width", "pass_mm", "plumb"}, "point_at": {"run", "u", "v"}, "point_miss": {"x", "y"}, "relocalize": {"run", "test"}, "area_apply": {"warn"}}
 JOG_DIRECTIONS = {"x+", "x-", "y+", "y-", "z+", "z-", "toward", "away", "left", "right", "up", "down"}
 WALL_SCAN_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                              "modules", "wall_scan_test")

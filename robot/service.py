@@ -52,7 +52,7 @@ from standoff_calibrate_ui import (  # noqa: E402
 )
 from scan_region import (  # noqa: E402
     plan_grid, PlanError, rotation_diff_deg, MAX_ROTATION_DIFF_DEG, reach_job, shift_job, shift_candidates,
-    live_probe_job,
+    live_probe_job, reach_map_job, largest_scan_rect,
 )
 from wall_scan_checkpoint1 import (  # noqa: E402
     WallScanCheckpoint1, compute_overlap_step_mm, compute_overlap_step_y_mm, OVERLAP_FRACTION, X_SPEED_MM_S,
@@ -95,6 +95,7 @@ LONG_MOVE_MM = 150.0      # dry run / scan whose first leg is longer than this n
 CONFIRM_WINDOW_S = 10.0
 REACH_CALLS_PER_TICK = 8   # IK calls (~1.1 ms each on the controller) per control tick for the reachability check
 LIVE_PROBE_PERIOD_S = 0.0  # pause between live probes (camera view edges): none -- a probe takes ~4 ticks anyway
+AREA_STALE_MM = 5.0        # the "max area" map is valid only while the arm stays where it was computed
 LIVE_CALLS_PER_TICK = 6    # IK calls per tick for the live probe (~1.1 ms each): fresh edges ~8 times a second
 LIVE_BETTER_AFTER = 2      # an edge turns to a BETTER colour only after this many probes in a row agree (no flicker)
 LIVE_PROBE_MAX_AGE_S = 3.0 # older than this -> not shown
@@ -160,6 +161,8 @@ class RawshanService:
         self._reach_report = None         # scan_region.ReachReport for self._plan
         self._reach_shift = None          # suggested (dx, dy) area shift, "none" = no shift within the budget helps
         self._arm_tcp = None              # controller TCP + joint limits, read on connect (for inverse kinematics)
+        self._area = None                 # running "max area from here" map: dict(job, pose, done, total)
+        self._area_res = None             # its result: dict(map, rect, rect_warn, pose, t)
         self._live_job = None             # running live probe (scan_region.live_probe_job) + when it was last finished
         self._live = None                 # its result: dict(j5, here, dirs, t)
         self._live_t = 0.0
@@ -391,6 +394,7 @@ class RawshanService:
             traj_view=self._traj_view_info(),
             aim=self._aim_info_cached(),
             live_reach=self._live_info(),
+            area=self._area_info(pose),
             overlap=self._overlap,
             shift_mm=[round(self._shift[0]), round(self._shift[1])],
             on_battery=_on_battery(),
@@ -525,7 +529,10 @@ class RawshanService:
         if self._scan is not None:
             return
         if r is None:
-            self._live_tick()
+            if self._area is not None:
+                self._area_tick()
+            else:
+                self._live_tick()
             return
         if r["plan"] is not self._plan:
             self._reach = None
@@ -1907,6 +1914,115 @@ class RawshanService:
             self._msg(f"Не удалось подключиться: {e}", "error")
             self._disconnect(keep_status=True)
 
+    # --- max area from this robot stand (scan_region.reach_map_job) ---------------------
+
+    def _cmd_area_map(self):
+        """Probe the wall around the current pose through the controller's IK (the arm does not
+        move) and find the largest area a scan from this stand can cover."""
+        self._require_ready()
+        if not self._fully_calibrated():
+            raise RuntimeError("сначала откалибруйте дистанцию и оси стены (или загрузите сохранённую калибровку)")
+        if self._arm_moving():
+            raise RuntimeError("рука в движении -- сначала остановите её")
+        cal, wx, wy = self.controller.calibration, self.wall_cal.x, self.wall_cal.y
+        pose = self.arm.read_tcp_pose().as_tuple()
+        job = reach_map_job(self._ik(), pose, self.arm.read_joint_pose(), self._joint_limits,
+                            (wx.axis, wx.sign), (wy.axis, wy.sign), depth_axis=cal.axis,
+                            depth_sign=-cal.sign, space=self._space)   # cal.sign +1: + along the axis = farther
+        self._area, self._area_res = dict(job=job, pose=pose, done=0, total=0), None
+        self._msg("Ищу максимальную область с этого места (рука не двигается)...")
+
+    def _area_tick(self):
+        a = self._area
+        if self._arm_moving():
+            self._area = None
+            self._msg("Поиск максимальной области прерван: рука поехала", "warn")
+            return
+        try:
+            for _ in range(REACH_CALLS_PER_TICK):
+                a["done"], a["total"] = next(a["job"])
+        except StopIteration as stop:
+            self._area = None
+            self._area_finished(a["pose"], stop.value)
+        except ElfinError as e:   # a failed calculation is not a robot fault: the arm is not moving for it
+            self._area = None
+            self._msg(f"Поиск максимальной области прерван: {e}", "warn")
+
+    def _area_frame(self):
+        """(frame w, h on the wall, max step x, y), mm -- as _replan() plans the grid."""
+        intr, d = self.cam.intrinsics, self.controller.target_mm
+        return (d * intr.width / intr.fx, d * intr.height / intr.fy,
+                compute_overlap_step_mm(intr, d, self._overlap), compute_overlap_step_y_mm(intr, d, self._overlap))
+
+    def _area_finished(self, pose, amap):
+        fw, fh, sx, sy = self._area_frame()
+        rect = largest_scan_rect(amap, fw, fh, sx, sy)
+        rect_w = largest_scan_rect(amap, fw, fh, sx, sy, allow_warn=True)
+        self._area_res = dict(map=amap, rect=rect, rect_warn=rect_w, pose=pose, t=time.time())
+        if rect is None and rect_w is None:
+            self._msg("С этого места нет ни одной достижимой позы -- переставьте руку или робота", "error")
+            return
+        r = rect or rect_w
+        self._msg(f"Максимальная область отсюда: ~{r['area_m2']:.2f} м² "
+                  f"({(r['span_w_mm'] + fw) / 10:.0f} × {(r['span_h_mm'] + fh) / 10:.0f} см, {r['frames']} кадров)"
+                  + ("" if rect else " -- только с жёлтыми кадрами (близко к сингулярности)")
+                  + f". IK-вызовов: {amap['calls']}")
+
+    def _area_stale(self, pose) -> bool:
+        res = self._area_res
+        if res is None or pose is None:
+            return False
+        p0 = res["pose"]
+        return math.dist(p0[:3], pose[:3]) > AREA_STALE_MM or rotation_diff_deg(p0, pose) > 1.0
+
+    def _cmd_area_apply(self, warn: float = 0):
+        """Corners of the scan = the rectangle found by area_map (warn=1: the one with yellow cells)."""
+        self._require_ready()
+        if self._scan is not None:
+            raise RuntimeError("идёт скан")
+        res = self._area_res
+        if res is None:
+            raise RuntimeError("сначала «Найти максимальную область»")
+        if self._area_stale(self.arm.read_tcp_pose().as_tuple()):
+            raise RuntimeError("рука сдвинулась после расчёта -- пересчитайте область")
+        r = res["rect_warn"] if warn else res["rect"]
+        if r is None:
+            raise RuntimeError("такой области нет")
+        wx, wy = self.wall_cal.x, self.wall_cal.y
+        corners = []
+        for dx, dy in ((r["dx0_mm"], r["dy0_mm"]), (r["dx1_mm"], r["dy1_mm"])):
+            p = list(res["pose"])
+            p[wx.axis] += wx.sign * dx
+            p[wy.axis] += wy.sign * dy
+            corners.append(tuple(p))
+        self._corners = corners
+        self._shift = [0.0, 0.0]
+        self._confirm = None
+        self._replan()
+        self._msg(f"Углы скана = максимальная область ({r['frames']} кадров) -- идёт подробная проверка досягаемости")
+
+    def _area_info(self, pose):
+        a, res = self._area, self._area_res
+        if a is not None:
+            return dict(running=dict(pct=round(100 * a["done"] / a["total"]) if a["total"] else 0))
+        if res is None:
+            return None
+        m = res["map"]
+        letter = {"ok": "g", "warn": "y", "bad": "r", None: "."}
+        rows = ["".join(letter[s] for s in row) for row in reversed(m["status"])]   # top row first
+        fw, fh, _, _ = self._area_frame() if self.cam is not None else (0, 0, 0, 0)
+
+        def rect(r):
+            if r is None:
+                return None
+            H = len(m["status"])
+            return dict(c0=r["c0"], c1=r["c1"], top=H - 1 - r["r1"], bottom=H - 1 - r["r0"],
+                        area_m2=round(r["area_m2"], 2), w_cm=round((r["span_w_mm"] + fw) / 10),
+                        h_cm=round((r["span_h_mm"] + fh) / 10), frames=r["frames"], cols=r["cols"], rows=r["rows"])
+        return dict(running=None, rows=rows, cell_mm=m["cell_mm"], cx=m["nx"], cy=len(m["status"]) - 1 - m["ny"],
+                    rect=rect(res["rect"]), rect_warn=rect(res["rect_warn"]), stale=self._area_stale(pose),
+                    calls=m["calls"])
+
     # --- QuickLink tool changer ------------------------------------------------------
 
     def _arm_moving(self) -> bool:
@@ -1975,6 +2091,7 @@ class RawshanService:
             pass
         self.arm, self.cam = None, None
         self._ql, self._ql_state = None, None
+        self._area, self._area_res = None, None
         if self.controller.state in MOTION_STATES:
             self.controller.state = STATE_READY
         if not keep_status:
