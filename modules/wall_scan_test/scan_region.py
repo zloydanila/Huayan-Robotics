@@ -286,6 +286,27 @@ def _judge(joints, limits, point: ReachPoint, where: str = ""):
                 point.flag("warn", f"{where}J{n + 1} в {margin:.0f}° от предела")
 
 
+def judge_turn(rate: float, j: int, point: ReachPoint, where: str = ""):
+    """A joint turning fast per 5 mm of path (rate, deg) = the path passes near a singularity.
+    J4-J6 (the wrist): yellow above JUMP_WARN_DEG, red above JUMP_BAD_DEG, as always.
+    J1-J3 (base, shoulder, elbow): red already above JUMP_WARN_DEG. Measured on the robot
+    2026-11-27 (E10-L, max-area scan): the step up to the last row was only yellow -- "fast turn
+    of J3" -- and the controller stopped there with 49503: the arm was almost straight (elbow
+    singularity at the edge of the reach), where a linear move is refused long before the IK
+    stops giving a solution."""
+    n = j + 1
+    if j <= 2:
+        if rate > JUMP_WARN_DEG:
+            what = ("запястье над осью основания (сингулярность плеча)" if j == 0 else
+                    "рука почти выпрямлена -- край досягаемости (сингулярность локтя)")
+            point.flag("bad", f"{where}быстрый поворот J{n}: {what}, контроллер встанет с 49503")
+        return
+    if rate > JUMP_BAD_DEG:
+        point.flag("bad", f"{where}резкий поворот J{n} -- рядом сингулярность запястья")
+    elif rate > JUMP_WARN_DEG:
+        point.flag("warn", f"{where}быстрый поворот J{n} -- запястье близко к сингулярности")
+
+
 def _judge_space(pose, space, point: ReachPoint, where: str = ""):
     """Controller safety space: the Cartesian range (ReadMaxRange XYZ) and safe planes.
     space = dict(xyz_min=(3), xyz_max=(3), planes=[dict(name, p=(3), n=(3))]) -- a plane's
@@ -373,10 +394,7 @@ def reach_job(plan: GridPlan, ik, start_pose, start_joints, limits=None,
             turn = max(abs(x - y) for x, y in zip(sol, seed))
             jump = max(0.0, turn - rot_step[pi]) * REACH_STEP_MM / max(extra, 1.0)
             j = max(range(6), key=lambda n: abs(sol[n] - seed[n]))
-            if jump > JUMP_BAD_DEG:
-                pt.flag("bad", f"{where}резкий поворот J{j + 1} -- рядом сингулярность")
-            elif jump > JUMP_WARN_DEG:
-                pt.flag("warn", f"{where}быстрый поворот J{j + 1} -- запястье близко к сингулярности")
+            judge_turn(jump, j, pt, where)
             if joint_vmax is not None and extra > 0:
                 v = speeds[0] if pi == 0 else speeds[1]
                 fr = [max(0.0, abs(sol[n] - seed[n]) - rot_step[pi]) / extra * v / max(joint_vmax[n], 1e-6)
@@ -488,10 +506,7 @@ def live_probe_job(ik, pose, joints, limits, right_axis, up_axis,
                 break
             rate = max(abs(x - y) for x, y in zip(sol, seed)) * REACH_STEP_MM / step_mm
             j = max(range(6), key=lambda n: abs(sol[n] - seed[n]))
-            if rate > JUMP_BAD_DEG:
-                pt.flag("bad", f"через {step_mm * k / 10:.0f} см резкий поворот J{j + 1} -- сингулярность")
-            elif rate > JUMP_WARN_DEG:
-                pt.flag("warn", f"через {step_mm * k / 10:.0f} см быстрый поворот J{j + 1}")
+            judge_turn(rate, j, pt, f"через {step_mm * k / 10:.0f} см: ")
             _judge(sol, limits, pt, f"через {step_mm * k / 10:.0f} см: ")
             seed = list(sol)
         dirs[name] = (pt.status, pt.reason)
@@ -588,10 +603,7 @@ def reach_map_job(ik, pose, joints, limits, right_axis, up_axis, cell_mm: float 
                 turn = max(abs(x - y) for x, y in zip(sol, seed))
                 rate = turn * REACH_STEP_MM / cell_mm   # joint turn per 5 mm of wall, as in reach_job
                 jn = max(range(6), key=lambda n: abs(sol[n] - seed[n]))
-                if rate > JUMP_BAD_DEG:
-                    pt.flag("bad", f"резкий поворот J{jn + 1} -- рядом сингулярность")
-                elif rate > JUMP_WARN_DEG:
-                    pt.flag("warn", f"быстрый поворот J{jn + 1}")
+                judge_turn(rate, jn, pt)
                 _judge(sol, limits, pt)
                 j5[r][c] = sol[4]
                 sols[(c, r)] = list(sol)
@@ -610,6 +622,22 @@ def reach_map_job(ik, pose, joints, limits, right_axis, up_axis, cell_mm: float 
                             _judge(ds, limits, pt, where)
             status[r][c], why[r][c] = pt.status, pt.reason
             queue.append((c, r))
+    # a margin of one cell from red / never-reached cells: the coarse grid can't see what lies
+    # between two cells, and a scan frame right next to the edge of the reach is where the arm
+    # stretches (robot 2026-11-27: 49503 on the row next to "unreachable")
+    edge = [[False] * W for _ in range(H)]
+    for r in range(H):
+        for c in range(W):
+            if status[r][c] in ("ok", "warn"):
+                for dc, dr in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    cc, rr = c + dc, r + dr
+                    if 0 <= cc < W and 0 <= rr < H and status[rr][cc] in ("bad", None):
+                        edge[r][c] = True
+    for r in range(H):
+        for c in range(W):
+            if edge[r][c] and status[r][c] == "ok":
+                status[r][c] = "warn"
+                why[r][c] = "рядом с недостижимым / красным (запас 1 клетка)"
     return dict(nx=nx, ny=ny, cell_mm=cell_mm, status=status, why=why, j5=j5, calls=done, corner=corner)
 
 

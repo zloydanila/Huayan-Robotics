@@ -70,13 +70,16 @@ class ReachMap(unittest.TestCase):
 
     def test_out_of_reach(self):
         a = run(fake_ik(reach_mm=300.0))
-        self.assertEqual(cell(a, 300, 0), "ok")
+        self.assertEqual(cell(a, 250, 0), "ok")
+        self.assertEqual(cell(a, 300, 0), "warn")       # next to unreachable: one-cell margin
+        self.assertIn("запас", a["why"][a["ny"]][a["nx"] + 6])
         self.assertEqual(cell(a, 350, 0), "bad")
         self.assertIn("недостижимо", a["why"][a["ny"]][a["nx"] + 7])
 
     def test_wrist_flip_between_neighbours_is_red(self):
         a = run(fake_ik(flip=lambda x, y: x < -175.0))
-        self.assertEqual(cell(a, -150, 0), "ok")
+        self.assertEqual(cell(a, -100, 0), "ok")
+        self.assertEqual(cell(a, -150, 0), "warn")      # margin
         self.assertEqual(cell(a, -200, 0), "bad")
         self.assertIn("J4", a["why"][a["ny"]][a["nx"] - 4])
 
@@ -88,7 +91,8 @@ class ReachMap(unittest.TestCase):
                 return None
             return (0, 0, 0, 0, 60.0, 0)
         a = run(ik)
-        self.assertEqual(cell(a, 0, 300), "ok")
+        self.assertEqual(cell(a, 0, 250), "ok")
+        self.assertEqual(cell(a, 0, 300), "warn")       # margin
         self.assertEqual(cell(a, 0, 350), "bad")
         self.assertIn("ближе к стене", a["why"][a["ny"] + 7][a["nx"]])
 
@@ -108,6 +112,35 @@ class ReachMap(unittest.TestCase):
             res = stop.value
         self.assertEqual(len(steps), res["calls"])
         self.assertEqual(steps[-1][0], 25)              # 5 x 5 cells, no depth axis
+
+
+class ElbowSingularity(unittest.TestCase):
+    """Robot 2026-11-27: moving up to the last row, "fast turn of J3" was only yellow and the
+    controller stopped with 49503 -- for J1-J3 a fast turn is red."""
+
+    def ik_turning(self, joint):
+        def ik(pose, seed):
+            x, y = wall_xy(pose)
+            j = [0.0, 0.0, 0.0, 0.0, 60.0, 0.0]
+            j[joint] += 0.6 * max(0.0, y - 200.0)       # 3 deg per 5 mm above 200 mm: between WARN and BAD
+            return tuple(j)
+        return ik
+
+    def test_fast_elbow_turn_is_red(self):
+        a = run(self.ik_turning(2), corner=True)
+        self.assertEqual(cell(a, 0, 250), "bad")
+        self.assertIn("локтя", a["why"][5][0])
+
+    def test_same_turn_of_the_wrist_is_only_yellow(self):
+        a = run(self.ik_turning(3), corner=True)
+        self.assertEqual(cell(a, 0, 250), "warn")
+        self.assertIn("запястье", a["why"][5][0])
+
+    def test_reach_job_flags_the_elbow_red(self):
+        plan = SR.plan_grid(START, (START[0], START[1] - 100, START[2] + 300) + START[3:], 1, 2, 100.0, 100.0)
+        rep = SR.run_job(SR.reach_job(plan, self.ik_turning(2), START, [0] * 6))
+        self.assertEqual(rep.worst, "bad")
+        self.assertTrue(any("49503" in p.reason for p in rep.points))
 
 
 class LargestRect(unittest.TestCase):
@@ -186,8 +219,8 @@ class CornerMode(unittest.TestCase):
             x, y = wall_xy(pose)
             return None if y > 300 else (0, 0, 0, 0, 60.0, 0)
         r = rect(self.corner(ik))
-        self.assertEqual(r["dy1_mm"], 300.0)
-        self.assertIn("недостижимо", r["limit_up"])
+        self.assertEqual(r["dy1_mm"], 250.0)            # 300 is the margin cell next to unreachable
+        self.assertIn("недостижим", r["limit_up"])
 
 
 if __name__ == "__main__":

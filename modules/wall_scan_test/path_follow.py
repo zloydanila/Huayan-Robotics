@@ -334,10 +334,7 @@ def route_check(route, ik, start_pose, start_joints, limits=None, joint_vmax=Non
             turn = [abs(sol[j] - seed[j]) for j in range(6)]
             j = max(range(6), key=lambda q: turn[q])
             rate = turn[j] * SR.REACH_STEP_MM / max(step, 1e-6)
-            if rate > SR.JUMP_BAD_DEG:
-                pt.flag("bad", f"резкий поворот J{j + 1} -- рядом сингулярность")
-            elif rate > SR.JUMP_WARN_DEG:
-                pt.flag("warn", f"быстрый поворот J{j + 1}")
+            SR.judge_turn(rate, j, pt)
             if joint_vmax is not None and step > 0:
                 fr = max(turn[q] / step * v / max(joint_vmax[q], 1e-6) for q in range(6))
                 if fr > SR.SPEED_BAD_FRAC:
