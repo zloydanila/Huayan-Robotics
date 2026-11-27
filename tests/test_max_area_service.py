@@ -68,6 +68,38 @@ class MaxAreaService(unittest.TestCase):
         self.assertLess(c2[1], c1[1] - 50)                                # right = base -Y
         self.assertLess(c2[2], c1[2] - 50)                                # down = base -Z
 
+    def test_move_budget_after_the_map(self):
+        self.arm.ik_j5 = None
+        self.compute()
+        ok = fakes.wait_for(lambda: (self.area() or {}).get("budget") is not None, 30, self.svc)
+        self.assertTrue(ok, fakes.last_messages(self.svc))
+        b = self.area()["budget"]
+        self.assertEqual(b["end_words"], "правый верхний")                # up-right scan ends top-right
+        self.assertEqual((b["h"]["word"], b["v"]["word"]), ("вправо", "вверх"))
+        self.assertGreater(b["h"]["cm"], 0)
+        self.assertTrue(any("Скан закончится" in m for m in fakes.last_messages(self.svc, 4)))
+        self.assertEqual(self.area()["rect"]["rows"] % 2, 1)
+
+    def test_goto_scan_end_brings_the_camera_to_the_last_shot(self):
+        import json
+        import os
+        run = "20261127_170000"
+        d = os.path.join(fakes.S.RUNS_DIR, run)
+        p0 = list(self.arm.read_tcp_pose().as_tuple())
+        poses = [p0[:], [p0[0], p0[1] - 100.0, p0[2], *p0[3:]], [p0[0], p0[1] - 100.0, p0[2] + 80.0, *p0[3:]]]
+        for i, p in enumerate(poses, 1):
+            os.makedirs(os.path.join(d, f"shot_{i:02d}"), exist_ok=True)
+            with open(os.path.join(d, f"shot_{i:02d}", "meta.json"), "w", encoding="utf-8") as f:
+                json.dump(dict(pose=p), f)
+        self.arm.ik_j5 = None
+        self.svc.heartbeat()
+        self.svc.command("goto_scan_end", run=run)
+        arrived = fakes.wait_for(lambda: self.svc.snapshot().get("scan") is None and
+                                 abs(self.arm.p[2] - poses[-1][2]) < 1.0 and abs(self.arm.p[1] - poses[-1][1]) < 1.0,
+                                 20, self.svc)
+        self.assertTrue(arrived, fakes.last_messages(self.svc))
+        self.assertTrue(any("концу скана" in m for m in fakes.last_messages(self.svc, 6)))
+
     def test_moved_arm_makes_map_stale(self):
         self.compute()
         self.arm.p[2] += 20.0                    # someone jogged the arm after the map

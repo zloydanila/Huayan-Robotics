@@ -691,6 +691,8 @@
     }
     var rl = e.target.closest("[data-reloc]");
     if (rl) send("relocalize", { run: rl.getAttribute("data-reloc") });
+    var se = e.target.closest("[data-scanend]");
+    if (se) send("goto_scan_end", { run: se.getAttribute("data-scanend") });
     var rlt = e.target.closest("[data-reloctest]");
     if (rlt) send("relocalize", { run: rlt.getAttribute("data-reloctest"), test: 1 });
     var pvm = e.target.closest("[data-pvmode]");
@@ -934,6 +936,14 @@
         html += '<div class="rs-muted">С кадрами у сингулярности (жёлтыми): ' + txt(a.rect_warn) + '</div><div class="rs-row" style="margin:6px 0">' +
           '<button class="rs-b small warn" data-area-apply="1"' + (a.stale || !canRun ? " disabled" : "") + '>Взять с жёлтыми</button></div>';
       }
+      var b = a.budget;
+      if (b) {
+        var bp = function (x) { return x.cm > 0 ? x.word + " — <b>не дальше " + x.cm + " см</b>" : x.word + " — некуда (" + esc(x.why) + ")"; };
+        html += '<div style="margin:6px 0;padding:6px 8px;border:1px solid rgba(255,255,255,.15);border-radius:4px">Скан закончится в ' +
+          esc(b.end_words) + " углу. Продолжить дальше: переставьте робота " + bp(b.h) + "; " + bp(b.v) +
+          '.<div class="rs-muted">После переезда: «Автокалибровка» → «Результаты» → этот скан → «Привязаться» (камера ~15 см внутрь скана от угла) → ' +
+          "«К концу скана» → здесь «Максимальная область» в новую сторону.</div></div>";
+      } else if (a.budget_running) html += '<div class="rs-muted">Считаю, насколько можно будет переставить робота…</div>';
       html += '<div class="rs-muted">Крестик — камера сейчас, это ' + esc(a.corner_words || "") + ' угол области, скан начнётся отсюда. Сетка ' + a.cell_mm / 10 + ' см по центру камеры; ' +
         "зелёный — свободно, жёлтый — близко к сингулярности, красный — нельзя, серый — за красным. Размер — сколько снимет скан " +
         "(с полями кадра). Трубы и выступы рука здесь не знает: перед сканом — сухой прогон, во время скана выступ больше 6 см " +
@@ -1043,7 +1053,10 @@
       '" title="Робот стоит на месте, а расчёт делает вид, что его сдвинули на 40 см и повернули на 5°: проверка, что привязка ' +
       'находит именно это. Ничего не сохраняется">Проверить (виртуальный переезд)</button><span class="rs-muted">наведите камеру джогом на любую часть ' +
       'этой стены (~26 см, лучше где трещины или ребро): рука снимет 3 кадра (здесь, 13 см вправо и влево), вернётся и найдёт себя на карте (~30 с)' +
-      '</span></div></div></div>';
+      '</span></div>' +
+      '<div class="rs-row" style="margin:8px 0 0"><button class="rs-b primary" data-scanend="' + esc(run) + '">К концу скана</button>' +
+      '<span class="rs-muted">камера едет туда, где скан закончился (последний кадр), с учётом привязки после переезда — оттуда ' +
+      '«Максимальная область» в нужную сторону (шаг 2 на «Сканировании»)</span></div></div></div>';
   }
   function loadPointView(force) {
     var box = $("rs-pv");

@@ -53,7 +53,7 @@ from standoff_calibrate_ui import (  # noqa: E402
 from scan_guard import ScanGuard  # noqa: E402
 from scan_region import (  # noqa: E402
     plan_grid, PlanError, rotation_diff_deg, MAX_ROTATION_DIFF_DEG, reach_job, shift_job, shift_candidates,
-    live_probe_job, reach_map_job, largest_scan_rect,
+    live_probe_job, reach_map_job, largest_scan_rect, move_budget_job, RELOC_INSIDE_MM,
 )
 from wall_scan_checkpoint1 import (  # noqa: E402
     WallScanCheckpoint1, compute_overlap_step_mm, compute_overlap_step_y_mm, OVERLAP_FRACTION, X_SPEED_MM_S,
@@ -1050,6 +1050,70 @@ class RawshanService:
         self._msg(f"Навожу камеру на точку карты ({float(u):.0f}, {float(v):.0f}) мм -- робот в "
                   f"({P[0]:.0f}, {P[1]:.0f}, {P[2]:.0f}) мм")
 
+    @staticmethod
+    def _scan_end_pose(d):
+        """The flange pose of a scan's LAST shot (shot_NN/meta.json), in the scan's original base."""
+        shots = sorted(n for n in os.listdir(d) if n.startswith("shot_") and
+                       os.path.isfile(os.path.join(d, n, "meta.json")))
+        if not shots:
+            return None
+        with open(os.path.join(d, shots[-1], "meta.json"), encoding="utf-8") as f:
+            return json.load(f)["pose"], len(shots)
+
+    def _cmd_goto_scan_end(self, run: str = ""):
+        """After the robot was moved and re-found on this scan (relocalize): bring the camera back to where
+        the scan ENDED (its last shot, carried into the current base) -- the corner the next area starts
+        from. Without a re-find (robot not moved) the scan's own pose is used. Same checks as "point at":
+        only inside the space the arm swept during the scan, route through the controller's IK."""
+        import path_follow as PF
+        self._require_ready()
+        if self._scan is not None:
+            raise RuntimeError("уже идёт скан или прогон")
+        d = _map_dir(run)
+        if d is None or os.path.isfile(os.path.join(d, "wall.json")):
+            raise RuntimeError("нет такого скана (для стены -- выберите её последний скан)")
+        sys.path.insert(0, os.path.join(_MODULES, "hand_eye"))
+        import to_base as TB
+        end = self._scan_end_pose(d)
+        if end is None:
+            raise RuntimeError("у скана нет снимков с позами руки")
+        pose0, n = end
+        moved = TB.relocalized(d) is not None
+        pose = tuple(TB.move_pose(TB.base_moved(d), pose0)) if moved else tuple(pose0)
+        cal = self.controller.calibration
+        if cal is not None and not PF._inside(np.array(pose[:3]), PF.visited_boxes(d, cal.axis, cal.sign)):
+            raise RuntimeError("конец скана вне зоны, где рука была при скане -- так быть не должно, проверьте привязку")
+        route = [(pose, MOVE_TO_START_SPEED_MM_S, "к концу скана")]
+        red = False
+        if hasattr(self.arm, "inverse_kin"):
+            try:
+                job = PF.route_check(route, self._ik(), self.arm.read_tcp_pose().as_tuple(), self.arm.read_joint_pose(),
+                                     self._joint_limits, self._joint_vmax, self._space,
+                                     start_speed=MOVE_TO_START_SPEED_MM_S, step_mm=10.0)
+                while True:
+                    next(job)
+            except StopIteration as stop:
+                rep_ = stop.value
+                for st_, text in rep_["issues"][:3]:
+                    self._msg(("Красное: " if st_ == "bad" else "Жёлтое: ") + text, "warn")
+                red = rep_["worst"] == "bad"
+            except ElfinError as e:
+                raise RuntimeError(f"проверка не удалась: {e}")
+        if red:
+            raise RuntimeError("с этого места рука не дотягивается до конца скана -- робот переставлен слишком далеко "
+                               "(см. подсказку «не дальше N см» перед сканом)")
+        if not self._long_move_ok("pointat", pose, "к концу скана", reach_red=red):
+            return
+        self.heartbeat()
+        self.arm.stop()
+        self.controller.state = STATE_READY
+        self._point_target = None
+        self._scan = dict(kind="pointat", phase="trajdry", route=route, idx=0, sent=False, t0=time.monotonic(),
+                          first_speed=MOVE_TO_START_SPEED_MM_S)
+        self._msg(f"Еду к концу скана {run} (снимок {n})" + (" -- с поправкой на переезд робота" if moved else
+                  " -- робот не переставлен (привязки нет)") +
+                  ". Там -- «Максимальная область» в нужную сторону")
+
     # --- aim check: the miss of "point the camera at", measured by a click on the picture --------------
 
     def _aim_checks(self):
@@ -1965,10 +2029,15 @@ class RawshanService:
             return
         try:
             for _ in range(REACH_CALLS_PER_TICK):
-                a["done"], a["total"] = next(a["job"])
+                step = next(a["job"])
+                if step is not None:
+                    a["done"], a["total"] = step
         except StopIteration as stop:
             self._area = None
-            self._area_finished(a["pose"], stop.value, a.get("dir", (1, 1)))
+            if a.get("kind") == "budget":
+                self._budget_finished(stop.value)
+            else:
+                self._area_finished(a["pose"], stop.value, a.get("dir", (1, 1)))
         except ElfinError as e:   # a failed calculation is not a robot fault: the arm is not moving for it
             self._area = None
             self._msg(f"Поиск максимальной области прерван: {e}", "warn")
@@ -1987,6 +2056,7 @@ class RawshanService:
         if rect is None and rect_w is None:
             self._msg("С этого места нет ни одной достижимой позы -- переставьте руку или робота", "error")
             return
+        self._start_budget(rect or rect_w)
         r = rect or rect_w
         hw = "вправо" if d[0] > 0 else "влево"
         vw = "вверх" if d[1] > 0 else "вниз"
@@ -1996,6 +2066,51 @@ class RawshanService:
                   + (f". {hw.capitalize()} упирается: {r['limit_h']}" if r.get("limit_h") else "")
                   + (f". {vw.capitalize()} упирается: {r['limit_v']}" if r.get("limit_v") else "")
                   + f". IK-вызовов: {amap['calls']}")
+
+    def _area_end_pose(self, rect):
+        """Where a scan of this rectangle ends: the corner opposite the camera (odd number of rows)."""
+        res, (sx, sy) = self._area_res, self._area_res.get("dir", (1, 1))
+        wx, wy = self.wall_cal.x, self.wall_cal.y
+        far = (rect["dx1_mm"] if sx > 0 else rect["dx0_mm"], rect["dy1_mm"] if sy > 0 else rect["dy0_mm"])
+        p = list(res["pose"])
+        p[wx.axis] += wx.sign * far[0]
+        p[wy.axis] += wy.sign * far[1]
+        m = res["map"]
+        cell = (rect["r1"] if sy > 0 else rect["r0"], rect["c1"] if sx > 0 else rect["c0"])
+        seed = (m.get("sols") or [[None]])[cell[0]][cell[1]] if m.get("sols") else None
+        return tuple(p), seed
+
+    def _start_budget(self, rect):
+        """How far the robot may be moved on after this scan (scan_region.move_budget_job): sideways in the
+        scan's direction and up / down in it, from the corner where the scan will end."""
+        end, seed = self._area_end_pose(rect)
+        if seed is None:
+            return
+        sx, sy = self._area_res.get("dir", (1, 1))
+        wx, wy = self.wall_cal.x, self.wall_cal.y
+        ik, lim, space = self._ik(), self._joint_limits, self._space
+
+        def both():
+            h = yield from move_budget_job(ik, end, seed, lim, wx.axis, wx.sign * sx, space=space)
+            v = yield from move_budget_job(ik, end, seed, lim, wy.axis, wy.sign * sy, space=space)
+            return dict(h=h, v=v)
+        self._area = dict(job=both(), kind="budget", pose=self._area_res["pose"], done=0, total=0)
+
+    def _budget_finished(self, b):
+        res = self._area_res
+        if res is None:
+            return
+        res["budget"] = b
+        sx, sy = res.get("dir", (1, 1))
+        end_words = self.AREA_DIR_WORDS[(-sx, -sy)][1]
+        hw, vw = ("вправо" if sx > 0 else "влево"), ("вверх" if sy > 0 else "вниз")
+
+        def part(w, x):
+            return (f"{w} -- не дальше {x['budget_mm'] / 10:.0f} см" if x["budget_mm"] > 0 else
+                    f"{w} -- некуда (рука дальше {x['reach_mm'] / 10:.0f} см назад не тянется: {x['why']})")
+        self._msg(f"Скан закончится в {end_words} углу. Чтобы продолжить, переставьте робота "
+                  f"{part(hw, b['h'])}; {part(vw, b['v'])}. После переезда: «Автокалибровка», привязка к этому скану "
+                  f"(камера ~{RELOC_INSIDE_MM / 10:.0f} см внутрь скана от угла), затем «К концу скана» в «Результатах»")
 
     def _area_stale(self, pose) -> bool:
         res = self._area_res
@@ -2033,9 +2148,20 @@ class RawshanService:
         self._replan()
         self._msg(f"Углы скана = максимальная область ({r['frames']} кадров) -- идёт подробная проверка досягаемости")
 
+    def _budget_info(self, res):
+        b = res.get("budget")
+        if b is None:
+            return None
+        sx, sy = res.get("dir", (1, 1))
+        return dict(end_words=self.AREA_DIR_WORDS[(-sx, -sy)][1],
+                    h=dict(word="вправо" if sx > 0 else "влево", cm=round(b["h"]["budget_mm"] / 10),
+                           reach_cm=round(b["h"]["reach_mm"] / 10), why=b["h"]["why"]),
+                    v=dict(word="вверх" if sy > 0 else "вниз", cm=round(b["v"]["budget_mm"] / 10),
+                           reach_cm=round(b["v"]["reach_mm"] / 10), why=b["v"]["why"]))
+
     def _area_info(self, pose):
         a, res = self._area, self._area_res
-        if a is not None:
+        if a is not None and a.get("kind") != "budget":
             return dict(running=dict(pct=round(100 * a["done"] / a["total"]) if a["total"] else 0))
         if res is None:
             return None
@@ -2056,6 +2182,7 @@ class RawshanService:
         return dict(running=None, rows=rows, cell_mm=m["cell_mm"], cx=m["nx"], cy=len(m["status"]) - 1 - m["ny"],
                     sx=d[0], sy=d[1], dir_words=self.AREA_DIR_WORDS[d][0], corner_words=self.AREA_DIR_WORDS[d][1],
                     rect=rect(res["rect"]), rect_warn=rect(res["rect_warn"]), stale=self._area_stale(pose),
+                    budget=self._budget_info(res), budget_running=a is not None,
                     calls=m["calls"])
 
     # --- QuickLink tool changer ------------------------------------------------------

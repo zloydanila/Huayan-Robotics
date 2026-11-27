@@ -149,9 +149,15 @@ class AllFourCorners(unittest.TestCase):
         # J5 falls going down: 60 deg here, 20 at 200 mm below (still green), 10 at 250 mm (yellow)
         ik = fake_ik(j5_of=lambda x, y: 60.0 + 0.2 * y)
         r = rect(self.probe(1, -1, ik)[0])
-        self.assertEqual(r["dy0_mm"], -200.0)
+        self.assertGreaterEqual(r["dy0_mm"], -200.0)           # never into the yellow at 250 below
         self.assertEqual(r["dy1_mm"], 0.0)
-        self.assertIn("J5", r["limit_v"])
+        self.assertEqual(r["rows"] % 2, 1)
+
+    def test_odd_rows_so_the_scan_ends_in_the_opposite_corner(self):
+        for sx, sy in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+            for reach in (250.0, 400.0, 2000.0):
+                r = rect(self.probe(sx, sy, fake_ik(reach_mm=reach))[0])
+                self.assertEqual(r["rows"] % 2, 1, (sx, sy, reach, r["rows"]))
 
     def test_up_left_after_moving_up(self):
         ik = fake_ik(reach_mm=400.0)
@@ -160,6 +166,36 @@ class AllFourCorners(unittest.TestCase):
         self.assertEqual((r["dx1_mm"], r["dy0_mm"]), (0.0, 0.0))   # camera = bottom-right corner
         self.assertLess(r["dx0_mm"], 0)
         self.assertGreater(r["dy1_mm"], 0)
+
+
+class MoveBudget(unittest.TestCase):
+    """How far the robot may be moved to go on from where the scan ended."""
+
+    def test_budget_from_the_reach_back_along_the_wall(self):
+        # arm reaches 600 mm left of the end point, then nothing; moving right
+        end = list(START)
+
+        def ik(pose, seed):
+            x, _ = wall_xy(pose)
+            return None if x < -600.0 else (x * 0.05, 0, 0, 0, 60.0, 0)
+        res = SR.run_job(SR.move_budget_job(ik, end, ik(end, None), None, RIGHT[0], RIGHT[1]))
+        self.assertEqual(res["reach_mm"], 600.0)
+        self.assertEqual(res["budget_mm"], 600.0 - SR.RELOC_INSIDE_MM - SR.MOVE_PROBE_STEP_MM)
+        self.assertIn("недостижимо", res["why"])
+
+    def test_elbow_limit_counts(self):
+        def ik(pose, seed):
+            x, _ = wall_xy(pose)
+            j = [0.0, 0.0, 0.0, 0.0, 60.0, 0.0]
+            j[2] = 0.6 * max(0.0, -x - 300.0)               # elbow turns fast beyond 300 mm back
+            return tuple(j)
+        res = SR.run_job(SR.move_budget_job(ik, list(START), ik(START, None), None, RIGHT[0], RIGHT[1]))
+        self.assertEqual(res["reach_mm"], 300.0)
+        self.assertIn("локтя", res["why"])
+
+    def test_no_room_means_zero(self):
+        res = SR.run_job(SR.move_budget_job(lambda p, s: None, list(START), [0] * 6, None, RIGHT[0], RIGHT[1]))
+        self.assertEqual((res["reach_mm"], res["budget_mm"]), (0.0, 0.0))
 
 
 class ElbowSingularity(unittest.TestCase):

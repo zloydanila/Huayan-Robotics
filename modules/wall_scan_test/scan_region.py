@@ -575,6 +575,7 @@ def reach_map_job(ik, pose, joints, limits, right_axis, up_axis, cell_mm: float 
     done += 1
     yield done, total
     pt = ReachPoint(0, 0, 0)
+    sol_grid = [[None] * W for _ in range(H)]
     _judge_space(pose, space, pt)
     if first is None:
         pt.flag("bad", "контроллер не нашёл решения для текущей позы")
@@ -583,8 +584,10 @@ def reach_map_job(ik, pose, joints, limits, right_axis, up_axis, cell_mm: float 
     status[ny][nx], why[ny][nx] = pt.status, pt.reason
     j5[ny][nx] = None if first is None else first[4]
     if first is None:
-        return dict(nx=nx, ny=ny, cell_mm=cell_mm, status=status, why=why, j5=j5, calls=done)
+        return dict(nx=nx, ny=ny, cell_mm=cell_mm, status=status, why=why, j5=j5, calls=done, corner=corner,
+                    sols=sol_grid)
     sols[(nx, ny)] = list(first)
+    sol_grid[ny][nx] = list(first)
     queue = [(nx, ny)]
     qi = 0
     while qi < len(queue):
@@ -613,6 +616,7 @@ def reach_map_job(ik, pose, joints, limits, right_axis, up_axis, cell_mm: float 
                 _judge(sol, limits, pt)
                 j5[r][c] = sol[4]
                 sols[(c, r)] = list(sol)
+                sol_grid[r][c] = list(sol)
                 if depth_axis is not None and pt.status != "bad":
                     for d in (-REACH_DEPTH_MM, REACH_DEPTH_MM):
                         q = list(p)
@@ -644,7 +648,8 @@ def reach_map_job(ik, pose, joints, limits, right_axis, up_axis, cell_mm: float 
             if edge[r][c] and status[r][c] == "ok":
                 status[r][c] = "warn"
                 why[r][c] = "рядом с недостижимым / красным (запас 1 клетка)"
-    return dict(nx=nx, ny=ny, cell_mm=cell_mm, status=status, why=why, j5=j5, calls=done, corner=corner)
+    return dict(nx=nx, ny=ny, cell_mm=cell_mm, status=status, why=why, j5=j5, calls=done, corner=corner,
+                sols=sol_grid)
 
 
 def largest_scan_rect(area: dict, frame_w_mm: float, frame_h_mm: float, max_step_x_mm: float,
@@ -694,6 +699,8 @@ def largest_scan_rect(area: dict, frame_w_mm: float, frame_h_mm: float, max_step
             if span_h > MAX_REGION_MM + 1e-6:
                 break
             rows = _count(span_h, max_step_y_mm)[0]
+            if corner and rows % 2 == 0:
+                continue            # odd rows only: the serpentine then ends in the OPPOSITE corner
             for c0 in c0s:
                 if blocked(r0, r1, c0, c0):
                     continue
@@ -719,6 +726,53 @@ def largest_scan_rect(area: dict, frame_w_mm: float, frame_h_mm: float, max_step
         best["limit_v"] = _limit_reason(area, best, "v", sy, max_step_x_mm, max_step_y_mm)
         best["limit_right"], best["limit_up"] = best["limit_h"], best["limit_v"]   # older name
     return best
+
+
+# --- how far the robot may be moved to go on from where the scan ended ------------------------
+#
+# A corner scan ends in the opposite corner E. To go on, the robot (its table) is moved along the
+# wall, re-found on the scan (relocalize.py: the camera must see the scanned wall 13 cm to both
+# sides) and the camera is brought back to E. Moving the robot by d along the wall is, for the arm,
+# the same as the wall point moving by -d: so from E we walk BACK along the wall (towards the
+# scanned area) through the IK and see how far the arm still reaches. Assumes the robot is moved
+# parallel to the wall at the same distance (a table slid sideways / a lift raised).
+
+MOVE_PROBE_STEP_MM = 50.0
+MOVE_PROBE_MAX_MM = 1500.0
+RELOC_INSIDE_MM = 150.0        # the re-find point: this far inside the scan from E (13 cm frames + margin)
+
+
+def move_budget_job(ik, end_pose, seed, limits, axis, sign, space=None,
+                    step_mm: float = MOVE_PROBE_STEP_MM, max_mm: float = MOVE_PROBE_MAX_MM):
+    """Generator (one IK call per step, yields None): from the scan's end pose E walk BACK, i.e.
+    towards -sign along the base axis `axis`, until the arm stops reaching it (red / yellow, judged
+    like everything else). Returns dict(reach_mm -- how far back it is still green,
+    budget_mm -- how far the robot may be moved towards +sign so that E and the re-find point
+    RELOC_INSIDE_MM inside the scan stay reachable with one step of margin, why -- what stops it)."""
+    pt_seed = list(seed)
+    reach, why = 0.0, "край проверки"
+    k = 0
+    while (k + 1) * step_mm <= max_mm + 1e-6:
+        k += 1
+        p = list(end_pose)
+        p[axis] -= sign * k * step_mm
+        sol = ik(tuple(p), pt_seed)
+        yield
+        pt = ReachPoint(0, 0, 0)
+        _judge_space(p, space, pt)
+        if sol is None:
+            pt.flag("bad", "недостижимо")
+        else:
+            rate = max(abs(x - y) for x, y in zip(sol, pt_seed)) * REACH_STEP_MM / step_mm
+            judge_turn(rate, max(range(6), key=lambda n: abs(sol[n] - pt_seed[n])), pt)
+            _judge(sol, limits, pt)
+        if pt.status != "ok":
+            why = pt.reason or pt.status
+            break
+        reach = k * step_mm
+        pt_seed = list(sol)
+    budget = max(0.0, reach - RELOC_INSIDE_MM - step_mm)
+    return dict(reach_mm=reach, budget_mm=budget, why=why)
 
 
 def _limit_reason(area, rect, side, sign, max_step_x_mm, max_step_y_mm):
