@@ -300,8 +300,8 @@
       '<div class="rs-muted" style="margin-bottom:8px">Джогом наведите жёлтый крестик на угол области и нажмите кнопку угла. Затем — на противоположный угол.</div>' +
       '<div class="rs-cbtn"><button class="rs-b" data-corner="1" id="rs-c1">Угол 1<small id="rs-c1s">не задан</small></button>' +
       '<button class="rs-b" data-corner="2" id="rs-c2">Угол 2<small id="rs-c2s">не задан</small></button></div>' +
-      '<div class="rs-row"><button class="rs-b small" data-cmd="area_map" id="rs-area-btn">Максимальная область отсюда</button>' +
-      '<span class="rs-muted">рука не двигается: перебор поз через контроллер</span></div>' +
+      '<div class="rs-row"><button class="rs-b small" data-cmd="area_map" id="rs-area-btn">Максимальная область вверх-вправо</button>' +
+      '<span class="rs-muted">камеру — в левый нижний угол нужной области; рука не двигается</span></div>' +
       '<div id="rs-area" style="margin:0 0 8px;font-size:13px"></div>' +
       '<div id="rs-rot" style="margin:4px 0 8px;font-size:13px;display:none"></div>' +
       '<div class="rs-row"><span class="rs-muted">Перекрытие</span><span class="rs-seg" id="rs-overlap">' +
@@ -889,7 +889,7 @@
     if (a && a.running) html = '<div class="rs-muted">Ищу максимальную область… ' + a.running.pct + "%</div>";
     else if (a && a.rows) {
       var px = 9, W = a.rows[0].length, H = a.rows.length, col = { g: C.green, y: C.orange, r: C.red, ".": "#3a3d44" };
-      html += '<svg width="' + (W * px + 2) + '" height="' + (H * px + 2) + '" style="vertical-align:top;margin-right:10px">';
+      html += '<svg width="' + (W * px + 14) + '" height="' + (H * px + 14) + '" style="vertical-align:top;margin-right:10px"><g transform="translate(6,6)">';
       a.rows.forEach(function (row, y) {
         for (var x = 0; x < W; x++) {
           html += '<rect x="' + (1 + x * px) + '" y="' + (1 + y * px) + '" width="' + (px - 1) + '" height="' + (px - 1) +
@@ -906,20 +906,25 @@
       html += box(a.rect, "#fff", false);
       var cx = 1 + a.cx * px + px / 2, cy = 1 + a.cy * px + px / 2;
       html += '<path d="M' + (cx - 5) + " " + cy + "h10M" + cx + " " + (cy - 5) + 'v10" stroke="#ffd400" stroke-width="2"><title>Камера сейчас</title></path>';
-      html += "</svg>";
+      html += "</g></svg>";
       var txt = function (r) { return "≈ <b>" + String(r.area_m2).replace(".", ",") + " м²</b> (" + r.w_cm + "×" + r.h_cm + " см), " + r.frames + " кадров"; };
       html += '<div style="display:inline-block;vertical-align:top;max-width:330px">';
       if (a.stale) html += '<div style="color:' + C.orange + '">Рука сдвинулась после расчёта — пересчитайте.</div>';
       if (a.rect) {
-        html += '<div>Максимум отсюда: ' + txt(a.rect) + '</div><div class="rs-row" style="margin:6px 0">' +
+        var lim = [a.rect.limit_right ? "вправо: " + esc(a.rect.limit_right) : "", a.rect.limit_up ? "вверх: " + esc(a.rect.limit_up) : ""]
+          .filter(Boolean).join("; ");
+        html += '<div>Максимум вверх-вправо: ' + txt(a.rect) + "</div>" + (lim ? '<div class="rs-muted">Упирается ' + lim + "</div>" : "") +
+          '<div class="rs-row" style="margin:6px 0">' +
           '<button class="rs-b small primary" data-area-apply="0"' + (a.stale || !canRun ? " disabled" : "") + '>Взять эту область</button></div>';
       } else html += '<div style="color:' + C.red + '">Без жёлтых кадров отсюда ничего не снять.</div>';
       if (a.rect_warn && !same) {
         html += '<div class="rs-muted">С кадрами у сингулярности (жёлтыми): ' + txt(a.rect_warn) + '</div><div class="rs-row" style="margin:6px 0">' +
           '<button class="rs-b small warn" data-area-apply="1"' + (a.stale || !canRun ? " disabled" : "") + '>Взять с жёлтыми</button></div>';
       }
-      html += '<div class="rs-muted">Сетка ' + a.cell_mm / 10 + ' см по центру камеры; зелёный — свободно, жёлтый — близко к сингулярности, ' +
-        "красный — нельзя, серый — за красным. Размер — сколько снимет скан (с полями кадра). Перед сканом всё равно идёт подробная проверка.</div></div>";
+      html += '<div class="rs-muted">Крестик — камера сейчас, это левый нижний угол. Сетка ' + a.cell_mm / 10 + ' см по центру камеры; ' +
+        "зелёный — свободно, жёлтый — близко к сингулярности, красный — нельзя, серый — за красным. Размер — сколько снимет скан " +
+        "(с полями кадра). Трубы и выступы рука здесь не знает: перед сканом — сухой прогон, во время скана выступ больше 6 см " +
+        "впереди камеры остановит его.</div></div>";
     }
     guard($("rs-area")).innerHTML = html;
   }

@@ -1,0 +1,54 @@
+"""Look-ahead guard in the service: a pipe appearing at the edge of the depth picture during a
+dry run stops it before the arm gets there; a clean wall does not. Fake hardware (~15 s)."""
+import time
+import unittest
+
+import fakes
+from test_scan_flow import press
+
+
+class GuardInService(unittest.TestCase):
+    def setUp(self):
+        self.svc, self.arm = fakes.make_service(calibrated=True)
+        self.pipe = False
+        read = self.svc.cam.read
+
+        def read_with_pipe(timeout_ms=200):
+            f = read(timeout_ms)
+            if f is not None and self.pipe:
+                f.depth_mm[:, 1100:] = f.depth_mm[400, 640] - 90.0     # 9 cm pipe at the right edge
+            return f
+        self.svc.cam.read = read_with_pipe
+        x = self.arm.p[0]
+        self.arm.p[:3] = [x, 0.0, 0.0]
+        self.svc.command("corner", n=1)
+        time.sleep(0.3)
+        self.arm.p[:3] = [x, -150.0, 80.0]
+        self.svc.command("corner", n=2)
+        self.assertTrue(fakes.wait_for(lambda: self.svc.snapshot().get("plan") is not None, 5, self.svc))
+        self.arm.p[:3] = [x, 0.0, 0.0]
+
+    def tearDown(self):
+        self.svc.shutdown()
+
+    def test_pipe_ahead_stops_the_dry_run(self):
+        press(self.svc, "dry_run")
+        self.assertTrue(fakes.wait_for(lambda: self.svc.snapshot().get("scan") is not None, 5, self.svc))
+        time.sleep(1.0)                          # baseline on the clean wall first
+        self.pipe = True
+        stopped = fakes.wait_for(lambda: self.svc.snapshot().get("scan") is None, 5, self.svc)
+        self.assertTrue(stopped, fakes.last_messages(self.svc))
+        msg = " ".join(fakes.last_messages(self.svc, 4))
+        self.assertIn("выступ", msg)
+        self.assertIn("справа", msg)
+        self.assertIn("левый нижний угол", msg)
+
+    def test_clean_wall_dry_run_finishes(self):
+        press(self.svc, "dry_run")
+        done = fakes.wait_for(lambda: self.svc.snapshot().get("scan") is None, 60, self.svc)
+        self.assertTrue(done)
+        self.assertFalse(any("выступ" in m or "пропала глубина" in m for m in fakes.last_messages(self.svc, 8)))
+
+
+if __name__ == "__main__":
+    unittest.main()

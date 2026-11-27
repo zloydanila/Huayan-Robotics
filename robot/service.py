@@ -50,6 +50,7 @@ from wall_axis_calibration import WallAxisCalibrator, AxisCalibration  # noqa: E
 from standoff_calibrate_ui import (  # noqa: E402
     save_calibration, colorize_depth, CALIBRATION_FILE, _INSTRUCTIONS, _WALL_CAL_INSTRUCTIONS,
 )
+from scan_guard import ScanGuard  # noqa: E402
 from scan_region import (  # noqa: E402
     plan_grid, PlanError, rotation_diff_deg, MAX_ROTATION_DIFF_DEG, reach_job, shift_job, shift_candidates,
     live_probe_job, reach_map_job, largest_scan_rect,
@@ -287,8 +288,13 @@ class RawshanService:
 
         if self._scan is not None:
             # A scan owns the arm: no free distance hold / calibration sampling meanwhile.
+            ahead = self._scan_guard_tick(frame, dist_mm)
             if prot is not None and prot.is_protruding:
                 self._abort_scan(protrusion_text)
+            elif ahead is not None:
+                self._abort_scan(ahead["text"] + ". Сдвиньте левый нижний угол области или уменьшите её"
+                                 + (" -- снятое сохранено, «Продолжить скан» после проверки" if self._scan["kind"] == "scan"
+                                    else ""))
             elif time.monotonic() - self._last_heartbeat > HEARTBEAT_TIMEOUT_S:
                 self._abort_scan("браузер не отвечает")
             elif self._scan["kind"] == "autocal":
@@ -1374,6 +1380,17 @@ class RawshanService:
                 c._future = self._pool.submit(_process_job, raw["depth_avg"], raw["color_bgr"], raw["ir_avg"], intr,
                                               raw.get("depth_trunc_m", 4.0))
 
+    def _scan_guard_tick(self, frame, dist_mm):
+        """Look-ahead obstacle guard (scan_guard.py) for the moves along the wall: the scan and its
+        dry run, not the calibration / relocalization / trajectory moves (their own checks)."""
+        s = self._scan
+        if s is None or s["kind"] not in ("scan", "dry"):
+            return None
+        g = s.get("guard")
+        if g is None:
+            g = s["guard"] = ScanGuard(self.controller.target_mm)
+        return g.update(frame.depth_mm, dist_mm)
+
     def _abort_scan(self, reason: str):
         self._park_scan()
         try:
@@ -1917,8 +1934,10 @@ class RawshanService:
     # --- max area from this robot stand (scan_region.reach_map_job) ---------------------
 
     def _cmd_area_map(self):
-        """Probe the wall around the current pose through the controller's IK (the arm does not
-        move) and find the largest area a scan from this stand can cover."""
+        """The camera is at the BOTTOM-LEFT corner of the wanted area: probe the wall right of and
+        above it through the controller's IK (the arm does not move) and find the largest area a scan
+        from this stand can cover going only right and up -- never left or down, where the operator,
+        who put the camera here, has already looked."""
         self._require_ready()
         if not self._fully_calibrated():
             raise RuntimeError("сначала откалибруйте дистанцию и оси стены (или загрузите сохранённую калибровку)")
@@ -1928,9 +1947,9 @@ class RawshanService:
         pose = self.arm.read_tcp_pose().as_tuple()
         job = reach_map_job(self._ik(), pose, self.arm.read_joint_pose(), self._joint_limits,
                             (wx.axis, wx.sign), (wy.axis, wy.sign), depth_axis=cal.axis,
-                            depth_sign=-cal.sign, space=self._space)   # cal.sign +1: + along the axis = farther
+                            depth_sign=-cal.sign, space=self._space, corner=True)   # cal.sign +1: + = farther
         self._area, self._area_res = dict(job=job, pose=pose, done=0, total=0), None
-        self._msg("Ищу максимальную область с этого места (рука не двигается)...")
+        self._msg("Ищу максимальную область вверх и вправо от этой точки (рука не двигается)...")
 
     def _area_tick(self):
         a = self._area
@@ -1966,6 +1985,8 @@ class RawshanService:
         self._msg(f"Максимальная область отсюда: ~{r['area_m2']:.2f} м² "
                   f"({(r['span_w_mm'] + fw) / 10:.0f} × {(r['span_h_mm'] + fh) / 10:.0f} см, {r['frames']} кадров)"
                   + ("" if rect else " -- только с жёлтыми кадрами (близко к сингулярности)")
+                  + (f". Вправо упирается: {r['limit_right']}" if r.get("limit_right") else "")
+                  + (f". Вверх упирается: {r['limit_up']}" if r.get("limit_up") else "")
                   + f". IK-вызовов: {amap['calls']}")
 
     def _area_stale(self, pose) -> bool:
@@ -2018,7 +2039,8 @@ class RawshanService:
             H = len(m["status"])
             return dict(c0=r["c0"], c1=r["c1"], top=H - 1 - r["r1"], bottom=H - 1 - r["r0"],
                         area_m2=round(r["area_m2"], 2), w_cm=round((r["span_w_mm"] + fw) / 10),
-                        h_cm=round((r["span_h_mm"] + fh) / 10), frames=r["frames"], cols=r["cols"], rows=r["rows"])
+                        h_cm=round((r["span_h_mm"] + fh) / 10), frames=r["frames"], cols=r["cols"], rows=r["rows"],
+                        limit_right=r.get("limit_right", ""), limit_up=r.get("limit_up", ""))
         return dict(running=None, rows=rows, cell_mm=m["cell_mm"], cx=m["nx"], cy=len(m["status"]) - 1 - m["ny"],
                     rect=rect(res["rect"]), rect_warn=rect(res["rect_warn"]), stale=self._area_stale(pose),
                     calls=m["calls"])

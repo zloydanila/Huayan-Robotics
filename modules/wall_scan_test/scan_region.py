@@ -519,16 +519,24 @@ AREA_HALF_H_MM = 450.0         # ... and up and down
 
 def reach_map_job(ik, pose, joints, limits, right_axis, up_axis, cell_mm: float = AREA_CELL_MM,
                   half_w_mm: float = AREA_HALF_W_MM, half_h_mm: float = AREA_HALF_H_MM,
-                  depth_axis: int = None, depth_sign: int = 1, space=None):
+                  depth_axis: int = None, depth_sign: int = 1, space=None, corner: bool = False):
     """Generator: one IK call per step, yields (done, total_estimate); returns dict(
     nx, ny  -- cells right/left and up/down of the centre (grid is (2nx+1) x (2ny+1)),
     cell_mm, status -- [row][col] 'ok'/'warn'/'bad'/None (None = not reached), row 0 = lowest,
     col 0 = leftmost, the current pose at [ny][nx]; why -- same layout, reason text or '';
     j5 -- same layout, deg or None; calls).
     right_axis / up_axis = (base axis, sign) of the wall's "right" / "up" (wall calibration);
-    depth_axis / depth_sign as in reach_job."""
-    nx, ny = int(round(half_w_mm / cell_mm)), int(round(half_h_mm / cell_mm))
-    W, H = 2 * nx + 1, 2 * ny + 1
+    depth_axis / depth_sign as in reach_job.
+    corner=True: the current pose is the BOTTOM-LEFT corner of the wanted area -- only the cells
+    right of and above it (up to MAX_REGION_MM) are probed; the arm will never go left or down
+    of it, so the operator, who put the camera there, has already seen those two sides.
+    Then nx = ny = 0 and the grid runs (MAX_REGION_MM / cell + 1) cells right and up."""
+    if corner:
+        nx = ny = 0
+        W = H = int(round(MAX_REGION_MM / cell_mm)) + 1
+    else:
+        nx, ny = int(round(half_w_mm / cell_mm)), int(round(half_h_mm / cell_mm))
+        W, H = 2 * nx + 1, 2 * ny + 1
     status = [[None] * W for _ in range(H)]
     why = [[""] * W for _ in range(H)]
     j5 = [[None] * W for _ in range(H)]
@@ -602,7 +610,7 @@ def reach_map_job(ik, pose, joints, limits, right_axis, up_axis, cell_mm: float 
                             _judge(ds, limits, pt, where)
             status[r][c], why[r][c] = pt.status, pt.reason
             queue.append((c, r))
-    return dict(nx=nx, ny=ny, cell_mm=cell_mm, status=status, why=why, j5=j5, calls=done)
+    return dict(nx=nx, ny=ny, cell_mm=cell_mm, status=status, why=why, j5=j5, calls=done, corner=corner)
 
 
 def largest_scan_rect(area: dict, frame_w_mm: float, frame_h_mm: float, max_step_x_mm: float,
@@ -613,7 +621,10 @@ def largest_scan_rect(area: dict, frame_w_mm: float, frame_h_mm: float, max_step
     frame each way; ties -> the one whose centre is nearest the current pose.
     Returns dict(c0, c1, r0, r1 (inclusive cell indices), span_w_mm, span_h_mm, area_m2, cols,
     rows, frames, dx0_mm, dx1_mm, dy0_mm, dy1_mm (corners relative to the current pose along
-    the wall: right / up)) or None if no cell is usable."""
+    the wall: right / up), limit_right, limit_up (why it stops there, text)) or None if no
+    cell is usable. A corner map (reach_map_job(corner=True)): the rectangle starts at the
+    current cell (its bottom-left corner)."""
+    anchored = bool(area.get("corner"))
     st, cell = area["status"], area["cell_mm"]
     nx, ny = area["nx"], area["ny"]
     H, W = len(st), len(st[0])
@@ -628,13 +639,13 @@ def largest_scan_rect(area: dict, frame_w_mm: float, frame_h_mm: float, max_step
         return pre[r1 + 1][c1 + 1] - pre[r0][c1 + 1] - pre[r1 + 1][c0] + pre[r0][c0]
 
     best, best_key = None, None
-    for r0 in range(H):
+    for r0 in (range(area["ny"], area["ny"] + 1) if anchored else range(H)):
         for r1 in range(r0, H):
             span_h = (r1 - r0) * cell
             if span_h > MAX_REGION_MM + 1e-6:
                 break
             rows = _count(span_h, max_step_y_mm)[0]
-            for c0 in range(W):
+            for c0 in (range(nx, nx + 1) if anchored else range(W)):
                 if blocked(r0, r1, c0, c0):
                     continue
                 for c1 in range(c0, W):
@@ -653,4 +664,38 @@ def largest_scan_rect(area: dict, frame_w_mm: float, frame_h_mm: float, max_step
                                     area_m2=area_mm2 / 1e6, cols=cols, rows=rows, frames=cols * rows,
                                     dx0_mm=(c0 - nx) * cell, dx1_mm=(c1 - nx) * cell,
                                     dy0_mm=(r0 - ny) * cell, dy1_mm=(r1 - ny) * cell)
+    if best is not None:
+        best["limit_right"] = _limit_reason(area, best, "right", max_step_x_mm, max_step_y_mm)
+        best["limit_up"] = _limit_reason(area, best, "up", max_step_x_mm, max_step_y_mm)
     return best
+
+
+def _limit_reason(area, rect, side, max_step_x_mm, max_step_y_mm):
+    """Why the rectangle can't grow one more cell to the right / up: the first non-green cell
+    on that edge (its reason), the end of the probed grid, or the plan's own limits."""
+    st, why, cell = area["status"], area["why"], area["cell_mm"]
+    H, W = len(st), len(st[0])
+    if side == "right":
+        c = rect["c1"] + 1
+        if c >= W:
+            return "край проверенной зоны"
+        cells = [(r, c) for r in range(rect["r0"], rect["r1"] + 1)]
+        span_w, span_h = (rect["c1"] + 1 - rect["c0"]) * cell, (rect["r1"] - rect["r0"]) * cell
+    else:
+        r = rect["r1"] + 1
+        if r >= H:
+            return "край проверенной зоны"
+        cells = [(r, c) for c in range(rect["c0"], rect["c1"] + 1)]
+        span_w, span_h = (rect["c1"] - rect["c0"]) * cell, (rect["r1"] + 1 - rect["r0"]) * cell
+    for r, c in cells:
+        if st[r][c] == "bad":
+            return why[r][c] or "недостижимо"
+        if st[r][c] is None:
+            return "за сингулярностью / недостижимо"
+        if st[r][c] == "warn":
+            return "близко к сингулярности (жёлтое): " + (why[r][c] or "")
+    if max(span_w, span_h) > MAX_REGION_MM + 1e-6:
+        return f"больше {MAX_REGION_MM / 10:.0f} см за один скан"
+    if _count(span_w, max_step_x_mm)[0] * _count(span_h, max_step_y_mm)[0] > MAX_FRAMES:
+        return f"больше {MAX_FRAMES} кадров за один скан"
+    return ""

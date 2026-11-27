@@ -152,5 +152,43 @@ class LargestRect(unittest.TestCase):
         self.assertLessEqual(abs((r["dy0_mm"] + r["dy1_mm"]) / 2), 50.0)
 
 
+class CornerMode(unittest.TestCase):
+    """The camera is put at the BOTTOM-LEFT corner of the wanted area: only right and up."""
+
+    def corner(self, ik):
+        return run(ik, corner=True)
+
+    def test_only_right_and_up_are_probed(self):
+        seen = []
+
+        def ik(pose, seed):
+            seen.append(wall_xy(pose))
+            return (0, 0, 0, 0, 60.0, 0)
+        a = self.corner(ik)
+        self.assertEqual((a["nx"], a["ny"]), (0, 0))
+        self.assertTrue(all(x >= -1e-6 and y >= -1e-6 for x, y in seen))
+        self.assertEqual(len(a["status"]), int(SR.MAX_REGION_MM / SR.AREA_CELL_MM) + 1)
+
+    def test_rect_starts_at_the_corner(self):
+        r = rect(self.corner(fake_ik()))
+        self.assertEqual((r["c0"], r["r0"], r["dx0_mm"], r["dy0_mm"]), (0, 0, 0.0, 0.0))
+        self.assertGreater(r["dx1_mm"], 0)
+        self.assertGreater(r["dy1_mm"], 0)
+        self.assertIn("кадров", r["limit_right"] + r["limit_up"])     # free arm: the plan rules stop it
+
+    def test_singularity_to_the_right_is_the_limit(self):
+        r = rect(self.corner(fake_ik(j5_of=lambda x, y: 60.0 - 0.2 * x)))
+        self.assertLessEqual(r["dx1_mm"], 200.0)
+        self.assertIn("J5", r["limit_right"])
+
+    def test_out_of_reach_above(self):
+        def ik(pose, seed):
+            x, y = wall_xy(pose)
+            return None if y > 300 else (0, 0, 0, 0, 60.0, 0)
+        r = rect(self.corner(ik))
+        self.assertEqual(r["dy1_mm"], 300.0)
+        self.assertIn("недостижимо", r["limit_up"])
+
+
 if __name__ == "__main__":
     unittest.main()
