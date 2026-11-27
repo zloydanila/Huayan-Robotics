@@ -292,7 +292,7 @@ class RawshanService:
             if prot is not None and prot.is_protruding:
                 self._abort_scan(protrusion_text)
             elif ahead is not None:
-                self._abort_scan(ahead["text"] + ". Сдвиньте левый нижний угол области или уменьшите её"
+                self._abort_scan(ahead["text"] + ". Сдвиньте начальный угол области или уменьшите её"
                                  + (" -- снятое сохранено, «Продолжить скан» после проверки" if self._scan["kind"] == "scan"
                                     else ""))
             elif time.monotonic() - self._last_heartbeat > HEARTBEAT_TIMEOUT_S:
@@ -1933,23 +1933,29 @@ class RawshanService:
 
     # --- max area from this robot stand (scan_region.reach_map_job) ---------------------
 
-    def _cmd_area_map(self):
-        """The camera is at the BOTTOM-LEFT corner of the wanted area: probe the wall right of and
-        above it through the controller's IK (the arm does not move) and find the largest area a scan
-        from this stand can cover going only right and up -- never left or down, where the operator,
-        who put the camera here, has already looked."""
+    AREA_DIR_WORDS = {(1, 1): ("вверх-вправо", "левый нижний"), (1, -1): ("вниз-вправо", "левый верхний"),
+                      (-1, 1): ("вверх-влево", "правый нижний"), (-1, -1): ("вниз-влево", "правый верхний")}
+
+    def _cmd_area_map(self, sx: float = 1, sy: float = 1):
+        """The camera is at a CORNER of the wanted area; the scan will go from it only towards sx
+        (+1 right / -1 left) and sy (+1 up / -1 down). Probe the wall that way through the
+        controller's IK (the arm does not move) and find the largest area a scan from this stand can
+        cover. E.g. after the robot was moved right and pointed back at the top-right corner of the
+        previous scan: down-right; after it was moved up: up-left."""
         self._require_ready()
         if not self._fully_calibrated():
             raise RuntimeError("сначала откалибруйте дистанцию и оси стены (или загрузите сохранённую калибровку)")
         if self._arm_moving():
             raise RuntimeError("рука в движении -- сначала остановите её")
         cal, wx, wy = self.controller.calibration, self.wall_cal.x, self.wall_cal.y
+        d = (1 if float(sx) >= 0 else -1, 1 if float(sy) >= 0 else -1)
         pose = self.arm.read_tcp_pose().as_tuple()
         job = reach_map_job(self._ik(), pose, self.arm.read_joint_pose(), self._joint_limits,
                             (wx.axis, wx.sign), (wy.axis, wy.sign), depth_axis=cal.axis,
-                            depth_sign=-cal.sign, space=self._space, corner=True)   # cal.sign +1: + = farther
-        self._area, self._area_res = dict(job=job, pose=pose, done=0, total=0), None
-        self._msg("Ищу максимальную область вверх и вправо от этой точки (рука не двигается)...")
+                            depth_sign=-cal.sign, space=self._space, corner=d)   # cal.sign +1: + = farther
+        self._area, self._area_res = dict(job=job, pose=pose, done=0, total=0, dir=d), None
+        w, c = self.AREA_DIR_WORDS[d]
+        self._msg(f"Ищу максимальную область {w} от этой точки -- камера = {c} угол области (рука не двигается)...")
 
     def _area_tick(self):
         a = self._area
@@ -1962,7 +1968,7 @@ class RawshanService:
                 a["done"], a["total"] = next(a["job"])
         except StopIteration as stop:
             self._area = None
-            self._area_finished(a["pose"], stop.value)
+            self._area_finished(a["pose"], stop.value, a.get("dir", (1, 1)))
         except ElfinError as e:   # a failed calculation is not a robot fault: the arm is not moving for it
             self._area = None
             self._msg(f"Поиск максимальной области прерван: {e}", "warn")
@@ -1973,20 +1979,22 @@ class RawshanService:
         return (d * intr.width / intr.fx, d * intr.height / intr.fy,
                 compute_overlap_step_mm(intr, d, self._overlap), compute_overlap_step_y_mm(intr, d, self._overlap))
 
-    def _area_finished(self, pose, amap):
+    def _area_finished(self, pose, amap, d=(1, 1)):
         fw, fh, sx, sy = self._area_frame()
         rect = largest_scan_rect(amap, fw, fh, sx, sy)
         rect_w = largest_scan_rect(amap, fw, fh, sx, sy, allow_warn=True)
-        self._area_res = dict(map=amap, rect=rect, rect_warn=rect_w, pose=pose, t=time.time())
+        self._area_res = dict(map=amap, rect=rect, rect_warn=rect_w, pose=pose, t=time.time(), dir=d)
         if rect is None and rect_w is None:
             self._msg("С этого места нет ни одной достижимой позы -- переставьте руку или робота", "error")
             return
         r = rect or rect_w
-        self._msg(f"Максимальная область отсюда: ~{r['area_m2']:.2f} м² "
+        hw = "вправо" if d[0] > 0 else "влево"
+        vw = "вверх" if d[1] > 0 else "вниз"
+        self._msg(f"Максимальная область {self.AREA_DIR_WORDS[d][0]}: ~{r['area_m2']:.2f} м² "
                   f"({(r['span_w_mm'] + fw) / 10:.0f} × {(r['span_h_mm'] + fh) / 10:.0f} см, {r['frames']} кадров)"
                   + ("" if rect else " -- только с жёлтыми кадрами (близко к сингулярности)")
-                  + (f". Вправо упирается: {r['limit_right']}" if r.get("limit_right") else "")
-                  + (f". Вверх упирается: {r['limit_up']}" if r.get("limit_up") else "")
+                  + (f". {hw.capitalize()} упирается: {r['limit_h']}" if r.get("limit_h") else "")
+                  + (f". {vw.capitalize()} упирается: {r['limit_v']}" if r.get("limit_v") else "")
                   + f". IK-вызовов: {amap['calls']}")
 
     def _area_stale(self, pose) -> bool:
@@ -2010,8 +2018,11 @@ class RawshanService:
         if r is None:
             raise RuntimeError("такой области нет")
         wx, wy = self.wall_cal.x, self.wall_cal.y
+        d = res.get("dir", (1, 1))
+        # corner 1 = where the camera is (the scan starts there), corner 2 = the far one
+        far = (r["dx1_mm"] if d[0] > 0 else r["dx0_mm"], r["dy1_mm"] if d[1] > 0 else r["dy0_mm"])
         corners = []
-        for dx, dy in ((r["dx0_mm"], r["dy0_mm"]), (r["dx1_mm"], r["dy1_mm"])):
+        for dx, dy in ((0.0, 0.0), far):
             p = list(res["pose"])
             p[wx.axis] += wx.sign * dx
             p[wy.axis] += wy.sign * dy
@@ -2040,8 +2051,10 @@ class RawshanService:
             return dict(c0=r["c0"], c1=r["c1"], top=H - 1 - r["r1"], bottom=H - 1 - r["r0"],
                         area_m2=round(r["area_m2"], 2), w_cm=round((r["span_w_mm"] + fw) / 10),
                         h_cm=round((r["span_h_mm"] + fh) / 10), frames=r["frames"], cols=r["cols"], rows=r["rows"],
-                        limit_right=r.get("limit_right", ""), limit_up=r.get("limit_up", ""))
+                        limit_h=r.get("limit_h", ""), limit_v=r.get("limit_v", ""))
+        d = res.get("dir", (1, 1))
         return dict(running=None, rows=rows, cell_mm=m["cell_mm"], cx=m["nx"], cy=len(m["status"]) - 1 - m["ny"],
+                    sx=d[0], sy=d[1], dir_words=self.AREA_DIR_WORDS[d][0], corner_words=self.AREA_DIR_WORDS[d][1],
                     rect=rect(res["rect"]), rect_warn=rect(res["rect_warn"]), stale=self._area_stale(pose),
                     calls=m["calls"])
 

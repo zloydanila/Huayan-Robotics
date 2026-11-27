@@ -114,6 +114,54 @@ class ReachMap(unittest.TestCase):
         self.assertEqual(steps[-1][0], 25)              # 5 x 5 cells, no depth axis
 
 
+class AllFourCorners(unittest.TestCase):
+    """The camera at any corner of the wanted area: down-right after moving the robot right
+    (start at the top-left corner), up-left after moving it up (start at the bottom-right)..."""
+
+    def probe(self, sx, sy, ik=None):
+        seen = []
+        base = ik or (lambda pose, seed: (0, 0, 0, 0, 60.0, 0))
+
+        def spy(pose, seed):
+            seen.append(wall_xy(pose))
+            return base(pose, seed)
+        a = run(spy, corner=(sx, sy))
+        return a, seen
+
+    def test_only_the_chosen_quadrant_is_probed(self):
+        for sx, sy in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+            a, seen = self.probe(sx, sy)
+            self.assertTrue(all(x * sx >= -1e-6 and y * sy >= -1e-6 for x, y in seen), (sx, sy))
+            st = a["status"]
+            self.assertIsNotNone(st[a["ny"]][a["nx"]])
+            self.assertEqual(a["corner"], (sx, sy))
+
+    def test_rect_has_the_camera_at_its_corner(self):
+        for sx, sy in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+            r = rect(self.probe(sx, sy)[0])
+            xs, ys = (r["dx0_mm"], r["dx1_mm"]), (r["dy0_mm"], r["dy1_mm"])
+            self.assertIn(0.0, xs)
+            self.assertIn(0.0, ys)
+            self.assertGreater(max(xs, key=abs) * sx, 0, (sx, sy))
+            self.assertGreater(max(ys, key=abs) * sy, 0, (sx, sy))
+
+    def test_down_right_stops_at_a_singularity_below(self):
+        # J5 falls going down: 60 deg here, 20 at 200 mm below (still green), 10 at 250 mm (yellow)
+        ik = fake_ik(j5_of=lambda x, y: 60.0 + 0.2 * y)
+        r = rect(self.probe(1, -1, ik)[0])
+        self.assertEqual(r["dy0_mm"], -200.0)
+        self.assertEqual(r["dy1_mm"], 0.0)
+        self.assertIn("J5", r["limit_v"])
+
+    def test_up_left_after_moving_up(self):
+        ik = fake_ik(reach_mm=400.0)
+        a, seen = self.probe(-1, 1, ik)
+        r = rect(a)
+        self.assertEqual((r["dx1_mm"], r["dy0_mm"]), (0.0, 0.0))   # camera = bottom-right corner
+        self.assertLess(r["dx0_mm"], 0)
+        self.assertGreater(r["dy1_mm"], 0)
+
+
 class ElbowSingularity(unittest.TestCase):
     """Robot 2026-11-27: moving up to the last row, "fast turn of J3" was only yellow and the
     controller stopped with 49503 -- for J1-J3 a fast turn is red."""
@@ -220,7 +268,7 @@ class CornerMode(unittest.TestCase):
             return None if y > 300 else (0, 0, 0, 0, 60.0, 0)
         r = rect(self.corner(ik))
         self.assertEqual(r["dy1_mm"], 250.0)            # 300 is the margin cell next to unreachable
-        self.assertIn("недостижим", r["limit_up"])
+        self.assertIn("края досягаемости", r["limit_up"])
 
 
 if __name__ == "__main__":

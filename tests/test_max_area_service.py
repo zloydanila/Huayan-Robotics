@@ -49,6 +49,25 @@ class MaxAreaService(unittest.TestCase):
         # right edge of the area stays left of the yellow cells (J5 < 20 from 200 mm right: y < -200)
         self.assertGreaterEqual(min(c[1] for c in corners), -200.0 - 1e-6)
 
+    def test_down_right_from_the_top_left_corner(self):
+        # after moving the robot right and pointing at the top-right corner of the previous scan
+        self.arm.ik_j5 = None
+        p0 = self.arm.read_tcp_pose().as_tuple()
+        self.svc.command("area_map", sx=1, sy=-1)
+        self.assertTrue(fakes.wait_for(lambda: (self.area() or {}).get("rows") is not None, 60, self.svc),
+                        fakes.last_messages(self.svc))
+        a = self.area()
+        self.assertEqual((a["sx"], a["sy"]), (1, -1))
+        self.assertEqual((a["cx"], a["cy"]), (0, 0))                      # top-left cell of the map
+        self.assertIn("вниз-вправо", " ".join(fakes.last_messages(self.svc, 3)))
+        self.svc.command("area_apply")
+        self.assertTrue(fakes.wait_for(lambda: self.svc.snapshot().get("plan") is not None, 10, self.svc))
+        c1, c2 = self.svc.snapshot()["corners"]
+        self.assertAlmostEqual(c1[1], p0[1], delta=1.0)                   # corner 1 = where the camera is
+        self.assertAlmostEqual(c1[2], p0[2], delta=1.0)
+        self.assertLess(c2[1], c1[1] - 50)                                # right = base -Y
+        self.assertLess(c2[2], c1[2] - 50)                                # down = base -Z
+
     def test_moved_arm_makes_map_stale(self):
         self.compute()
         self.arm.p[2] += 20.0                    # someone jogged the arm after the map

@@ -55,7 +55,7 @@ ALLOWED_COMMANDS = {"connect", "disconnect", "stop", "cal_distance_start", "cal_
                     "area_map", "area_apply"}
 # Arguments a command may carry in its JSON body (anything else is dropped).
 COMMAND_ARGS = {"corner": {"n"}, "set_overlap": {"value"}, "jog": {"dir", "speed"}, "shift_area": {"dx", "dy"},
-                "traj_dry": {"run", "layer", "width", "pass_mm", "plumb"}, "point_at": {"run", "u", "v"}, "point_miss": {"x", "y"}, "relocalize": {"run", "test"}, "area_apply": {"warn"}}
+                "traj_dry": {"run", "layer", "width", "pass_mm", "plumb"}, "point_at": {"run", "u", "v"}, "point_miss": {"x", "y"}, "relocalize": {"run", "test"}, "area_apply": {"warn"}, "area_map": {"sx", "sy"}}
 JOG_DIRECTIONS = {"x+", "x-", "y+", "y-", "z+", "z-", "toward", "away", "left", "right", "up", "down"}
 WALL_SCAN_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                              "modules", "wall_scan_test")

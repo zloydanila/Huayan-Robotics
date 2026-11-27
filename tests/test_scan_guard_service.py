@@ -41,7 +41,7 @@ class GuardInService(unittest.TestCase):
         msg = " ".join(fakes.last_messages(self.svc, 4))
         self.assertIn("выступ", msg)
         self.assertIn("справа", msg)
-        self.assertIn("левый нижний угол", msg)
+        self.assertIn("начальный угол", msg)
 
     def test_clean_wall_dry_run_finishes(self):
         press(self.svc, "dry_run")
