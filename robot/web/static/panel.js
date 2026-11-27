@@ -320,6 +320,7 @@
     step(3, "rs-s3", "Скан",
       '<div class="rs-row"><button class="rs-b" data-cmd="dry_run" id="rs-dry">Сухой прогон</button>' +
       '<button class="rs-b primary wide" data-cmd="scan" id="rs-scan">Скан</button></div>' +
+      '<div class="rs-row" id="rs-guard-row" style="display:none"></div>' +
       '<div class="rs-row" id="rs-resume-row" style="display:none"><button class="rs-b warn wide" data-cmd="scan_resume" id="rs-resume">Продолжить скан</button></div>' +
       '<div id="rs-progress" class="rs-muted">Сухой прогон проезжает точки медленно, без съёмки — для проверки маршрута.</div>' +
       '<div id="rs-last"></div>') +
@@ -1473,6 +1474,17 @@
     $("rs-dry").className = "rs-b" + (cf && cf.kind === "dry" ? " warn" : "");
     $("rs-dry").textContent = cf && cf.kind === "dry" ? (cf.reach ? "Подтвердить: есть красные кадры" : "Подтвердить: рука уедет на " + cf.dist_cm + " см") : "Сухой прогон";
     $("rs-scan").className = "rs-b wide " + (cf && cf.kind === "scan" ? "warn" : "primary");
+    // look-ahead guard: the operator may accept a stop on a "protrusion" as part of the wall (a step at an angle)
+    var gd = s.guard || {}, gr = $("rs-guard-row"), ghtml = "";
+    if (gd.offer_cm && !busy) {
+      ghtml = '<button class="rs-b small warn" data-cmd="guard_accept">Это часть стены (ступенька) — не останавливаться на выступах до ' +
+        gd.offer_cm + ' см</button><span class="rs-muted">только если это не труба и не предмет: рука пройдёт над ним в ~' +
+        Math.max(0, 26 - gd.offer_cm) + " см</span>";
+    } else if (gd.raised) {
+      ghtml = '<span class="rs-tag warn">порог выступа для этой области: ' + gd.cm + ' см</span><span class="rs-muted">новые углы — снова 6 см</span>';
+    }
+    gr.style.display = ghtml ? "" : "none";
+    guard(gr).innerHTML = ghtml;
     var rsm = s.resumable;
     $("rs-resume-row").style.display = rsm && !busy ? "" : "none";
     $("rs-resume").disabled = !ready || busy;

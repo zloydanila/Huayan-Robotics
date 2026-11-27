@@ -50,7 +50,7 @@ from wall_axis_calibration import WallAxisCalibrator, AxisCalibration  # noqa: E
 from standoff_calibrate_ui import (  # noqa: E402
     save_calibration, colorize_depth, CALIBRATION_FILE, _INSTRUCTIONS, _WALL_CAL_INSTRUCTIONS,
 )
-from scan_guard import ScanGuard  # noqa: E402
+from scan_guard import ScanGuard, GUARD_PROTRUDE_MM  # noqa: E402
 from scan_region import (  # noqa: E402
     plan_grid, PlanError, rotation_diff_deg, MAX_ROTATION_DIFF_DEG, reach_job, shift_job, shift_candidates,
     live_probe_job, reach_map_job, largest_scan_rect, move_budget_job, RELOC_INSIDE_MM,
@@ -96,6 +96,9 @@ LONG_MOVE_MM = 150.0      # dry run / scan whose first leg is longer than this n
 CONFIRM_WINDOW_S = 10.0
 REACH_CALLS_PER_TICK = 8   # IK calls (~1.1 ms each on the controller) per control tick for the reachability check
 LIVE_PROBE_PERIOD_S = 0.0  # pause between live probes (camera view edges): none -- a probe takes ~4 ticks anyway
+GUARD_ACCEPT_MAX_MM = 100.0  # "it's part of the wall": the look-ahead threshold is never raised above this
+                             # (the camera would come nearer than ~16 cm, where the depth stops measuring)
+GUARD_ACCEPT_MARGIN_MM = 20.0
 AREA_STALE_MM = 5.0        # the "max area" map is valid only while the arm stays where it was computed
 LIVE_CALLS_PER_TICK = 6    # IK calls per tick for the live probe (~1.1 ms each): fresh edges ~8 times a second
 LIVE_BETTER_AFTER = 2      # an edge turns to a BETTER colour only after this many probes in a row agree (no flicker)
@@ -292,9 +295,13 @@ class RawshanService:
             if prot is not None and prot.is_protruding:
                 self._abort_scan(protrusion_text)
             elif ahead is not None:
+                kind = self._scan["kind"]
+                can_accept = ahead["kind"] == "near" and ahead["mm"] + 5.0 <= GUARD_ACCEPT_MAX_MM + 1e-6
+                self._guard_offer = dict(mm=round(ahead["mm"]), kind=kind) if can_accept else None
                 self._abort_scan(ahead["text"] + ". Сдвиньте начальный угол области или уменьшите её"
-                                 + (" -- снятое сохранено, «Продолжить скан» после проверки" if self._scan["kind"] == "scan"
-                                    else ""))
+                                 + (" -- снятое сохранено, «Продолжить скан» после проверки" if kind == "scan" else "")
+                                 + (". Если это часть стены (ступенька, пилястра) -- «Это часть стены» и повторите"
+                                    if can_accept else ""))
             elif time.monotonic() - self._last_heartbeat > HEARTBEAT_TIMEOUT_S:
                 self._abort_scan("браузер не отвечает")
             elif self._scan["kind"] == "autocal":
@@ -401,6 +408,9 @@ class RawshanService:
             aim=self._aim_info_cached(),
             live_reach=self._live_info(),
             area=self._area_info(pose),
+            guard=dict(cm=round(self._guard_mm() / 10, 1), raised=bool(getattr(self, "_guard_accepted_mm", None)),
+                       offer_cm=(None if getattr(self, "_guard_offer", None) is None else
+                                 round(min(GUARD_ACCEPT_MAX_MM, self._guard_offer["mm"] + GUARD_ACCEPT_MARGIN_MM) / 10))),
             overlap=self._overlap,
             shift_mm=[round(self._shift[0]), round(self._shift[1])],
             on_battery=_on_battery(),
@@ -495,6 +505,7 @@ class RawshanService:
 
     def _replan(self):
         self._plan, self._plan_error = None, ""
+        self._guard_accepted_mm, self._guard_offer = None, None     # a new area: back to the default threshold
         self._reach, self._reach_report, self._reach_shift = None, None, None
         if self._corners[0] is None or self._corners[1] is None or not self._fully_calibrated() or self.cam is None:
             return
@@ -1452,8 +1463,24 @@ class RawshanService:
             return None
         g = s.get("guard")
         if g is None:
-            g = s["guard"] = ScanGuard(self.controller.target_mm)
+            g = s["guard"] = ScanGuard(self.controller.target_mm, protrude_mm=self._guard_mm())
         return g.update(frame.depth_mm, dist_mm)
+
+    def _guard_mm(self) -> float:
+        return getattr(self, "_guard_accepted_mm", None) or GUARD_PROTRUDE_MM
+
+    def _cmd_guard_accept(self):
+        """The operator says the "protrusion" that stopped the scan is part of the wall (a step at an angle,
+        a pilaster), not a pipe: for THIS area the look-ahead threshold goes up to it + 2 cm (never above
+        10 cm). Bigger things and lost depth still stop. Back to 6 cm with new corners / a new area."""
+        off = getattr(self, "_guard_offer", None)
+        if off is None:
+            raise RuntimeError("нечего принимать -- остановки по выступу не было")
+        self._guard_accepted_mm = min(GUARD_ACCEPT_MAX_MM, off["mm"] + GUARD_ACCEPT_MARGIN_MM)
+        self._guard_offer = None
+        self._msg(f"Принято: выступ до {self._guard_accepted_mm / 10:.0f} см -- часть стены, для этой области скан на нём "
+                  "не встанет (больше -- встанет). Повторите " + ("«Продолжить скан»" if off["kind"] == "scan" else
+                                                                   "«Сухой прогон»"))
 
     def _abort_scan(self, reason: str):
         self._park_scan()
