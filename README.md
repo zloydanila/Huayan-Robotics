@@ -61,7 +61,7 @@ git clone git@github.com:zloydanila/Huayan-Robotics.git rawshan
 cd rawshan
 git lfs pull                                   # Open3D.dll хранится в Git LFS
 
-.\.venv\Scripts\python.exe robot\web\server.py # сервер панели
+.\.venv\Scripts\python.exe apps\web\server.py # сервер панели
 ```
 
 Или просто двойной клик по **`Rawshan.cmd`** (на рабочем ноутбуке — ярлык «Rawshan» на рабочем столе):
@@ -81,12 +81,12 @@ git lfs pull                                   # Open3D.dll хранится в 
 
 ```mermaid
 flowchart LR
-    B["Браузер<br/>пульт Huayan + страница Rawshan"] -- "/ui, /rawshan/api" --> S["robot/web/server.py<br/>FastAPI + прокси пульта"]
-    S --> R["robot/service.py<br/>поток ~30 Гц: камера + рука"]
-    R --> C["modules/ferret<br/>камера Ferret"]
-    R --> E["modules/elfin<br/>рука Elfin E12"]
-    R --> W["modules/wall_scan_test<br/>план → скан → сшивка → карта"]
-    R --> SS["modules/standoff_safety<br/>дистанция, препятствия"]
+    B["Браузер<br/>пульт Huayan + страница Rawshan"] -- "/ui, /rawshan/api" --> S["apps/web/server.py<br/>FastAPI + прокси пульта"]
+    S --> R["rawshan/station/service.py<br/>поток ~30 Гц: камера + рука"]
+    R --> C["rawshan/hw/camera<br/>камера Ferret"]
+    R --> E["rawshan/hw/arm<br/>рука Elfin E12"]
+    R --> W["rawshan/scan<br/>план → скан → сшивка → карта"]
+    R --> SS["rawshan/motion<br/>дистанция, препятствия"]
     S -. "TCP 7001 / 9999 / 9977" .-> K["Контроллер Elfin<br/>192.168.157.2"]
     E --> K
 ```
@@ -101,35 +101,51 @@ flowchart LR
 
 ## Структура
 
+Один Python-пакет `rawshan/`, разложенный по слоям. Слой импортирует только слои выше по списку,
+процессы друг друга не импортируют — это проверяет `tests/test_layers.py`. Робот делает несколько
+работ на одной руке и камере (сейчас штукатурка, потом покраска деталей машин), поэтому всё общее
+лежит отдельно от процессов. Процесс выбирается на сайте переключателем в синей полосе панели.
+
 ```
-├── robot/                  общее ПО робота: сервис и веб-панель
-│   ├── service.py          владелец камеры и руки, команды из браузера, безопасность
-│   └── web/                server.py (FastAPI) + static/panel.js (страница Rawshan)
-├── modules/
-│   ├── ferret/             камера: захват, обработка, тесты точности
-│   ├── elfin/              рука: подключение, позы, SpeedL/MoveL, стоп
-│   ├── standoff_safety/    дистанция до стены, препятствия, регулятор удержания
-│   └── wall_scan_test/     скан стены: план, съёмка, сшивка, карты, план штукатурки
-│       └── tests/          запуск без веба, офлайн-пересшивка, сравнение сканов, калибровка камеры
+├── rawshan/                пакет: импорт вида  from rawshan.scan.relocalize import relocalize
+│   ├── core/               пути к файлам (paths.py), плоскость, перенос данных со старой раскладки
+│   ├── hw/                 железо, о задаче ничего не знает
+│   │   ├── camera/         Ferret: драйвер, обработка кадра, поправки цвета и волны глубины
+│   │   ├── arm/            Elfin: подключение, позы, SpeedL/MoveL, стоп, Modbus по RS485 руки
+│   │   └── tool/           смена инструмента: QuickLink, станция взятия/возврата
+│   ├── calib/              калибровки: цветная камера, hand-eye, цвет↔глубина, оси стены
+│   ├── scan/               скан с руки: сетка, съёмка, сшивка, карта высот, привязка после переезда
+│   ├── motion/             безопасность и движение: дистанция, препятствия, проверка маршрута, «где рука уже была»
+│   ├── processes/          base.py (что такое процесс для станции), registry.py (список процессов)
+│   │   ├── plaster/        штукатурка: план слоя, траектория и её прогон, отвес, отчёт, стены из участков
+│   │   ├── milling/        фрезеровка — заготовка
+│   │   └── paint/          покраска деталей машин — заготовка
+│   └── station/            сервис робота: владеет камерой и рукой, общее для всех процессов + активный процесс
+├── apps/web/               веб-панель: server.py (FastAPI) + routes/ (API процессов) + static/ (страница поверх пульта)
+├── experiments/            испытательные проги (точность камеры, скан без веба, офлайн-пересшивка, пробы руки)
+├── tests/                  автотесты без робота
+├── calib/                  калибровки этого робота (камера и hand-eye — в git, наученное на месте — нет)
+├── data/                   то, что сделал робот: сканы (runs/), стены (walls/), сессии hand-eye — не в git
+├── docs/                   заметки по QuickLink и hand-eye, картинки
 ├── vendor/                 SDK: Orbbec (патч под Ferret), Elfin CPS
 ├── research/               обзоры рынка, подходы к регистрации, статьи
 ├── PROJECT_LOG.md          журнал решений и замеров — почему сделано так
 └── CLAUDE.md               контекст проекта для разработки
 ```
 
-Подробности — в README модулей: [robot](robot/README.md) · [ferret](modules/ferret/README.md) ·
-[elfin](modules/elfin/README.md) · [standoff_safety](modules/standoff_safety/README.md) ·
-[wall_scan_test](modules/wall_scan_test/README.md).
+Подробности: [веб-панель](apps/web/README.md) · [камера](rawshan/hw/camera/README.md) ·
+[рука](rawshan/hw/arm/README.md) · [дистанция и безопасность](rawshan/motion/README.md) ·
+[скан стены](rawshan/scan/README.md).
 
 ## Полезные инструменты
 
 ```powershell
 # пересшить сохранённый скан без робота
-.\.venv\Scripts\python.exe modules\wall_scan_test\tests\offline_restitch_grid.py modules\wall_scan_test\tests\debug_runs\<скан>
+.\.venv\Scripts\python.exe experiments\wall_scan\offline_restitch_grid.py data\runs\<скан>
 # сравнить два скана одной области (повторяемость)
-.\.venv\Scripts\python.exe modules\wall_scan_test\tests\compare_scans.py debug_runs\<A> debug_runs\<B>
+.\.venv\Scripts\python.exe experiments\wall_scan\compare_scans.py <A> <B>
 # перекалибровать волну глубины камеры по готовым сканам (новая камера / другая дистанция)
-.\.venv\Scripts\python.exe modules\wall_scan_test\tests\calibrate_depth_pattern.py
+.\.venv\Scripts\python.exe experiments\wall_scan\calibrate_depth_pattern.py
 ```
 
 ## Дорожная карта

@@ -1,0 +1,354 @@
+"""Rawshan web server -- stage 0: the Huayan web pendant served through us,
+with one injected <script> for the Rawshan panel.
+
+What it does:
+  /ui/            -> the pendant's index.html, fetched LIVE from the
+                     controller (http://<controller>/dist/), with
+                     <script src="/rawshan/panel.js"> added before </body>.
+  /ui/<anything>  -> passed through to http://<controller>/dist/<anything>
+                     (the pendant's own JS/CSS/images, always the current
+                     version from the controller -- nothing is copied).
+  /rawshan/...    -> our own files (the panel), from apps/web/static/.
+  anything else   -> passed through to http://<controller>/<same path>
+                     (the pendant's axios baseURL is "/").
+  TCP ports 7001, 9999, 9977 -> forwarded byte-for-byte to the same ports
+                     on the controller. The pendant talks to its backend at
+                     http://${location.hostname}:7001 / :9999 / :9977 --
+                     i.e. at whatever host served the page, which is now us.
+
+Nothing on the controller is changed; its own /dist keeps working as before.
+
+Run (from the repo root):
+    .\\.venv\\Scripts\\python.exe apps\\web\\server.py
+then open http://localhost:8000/ui/ in a browser.
+"""
+import argparse
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import re
+import sys
+import time
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from rawshan.core import paths as _paths  # noqa: E402
+from rawshan.processes import registry as _processes  # noqa: E402  (light: no camera / arm SDK)
+
+CONTROLLER_HOST = "192.168.157.2"
+FORWARD_PORTS = (7001, 9999, 9977)
+HTTP_PORT = 8000
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+INJECT_TAG = '<script src="/rawshan/static/panel.js" defer></script>'
+
+# Commands the panel may send to the robot service (anything else -> 404): the station's own ...
+STATION_COMMANDS = {"connect", "disconnect", "stop", "cal_distance_start", "cal_x_start", "cal_y_start",
+                    "cal_confirm", "cal_cancel", "save_calibration", "load_calibration", "hold_start", "reset_fault",
+                    "corner", "corners_clear", "set_overlap", "dry_run", "scan",
+                    "jog", "jog_stop", "auto_calibrate", "shift_area", "scan_resume",
+                    "ql_lock", "ql_unlock", "point_at", "point_miss", "aim_apply", "aim_reset", "relocalize",
+                    "area_map", "area_apply", "goto_scan_end", "guard_accept",
+                    "tool_teach", "tool_pick", "tool_place", "select_process"}
+# ... and every process's (rawshan/processes/registry.py: Process.commands)
+ALLOWED_COMMANDS = STATION_COMMANDS | set(_processes.commands())
+# Arguments a command may carry in its JSON body (anything else is dropped).
+COMMAND_ARGS = {"corner": {"n"}, "set_overlap": {"value"}, "jog": {"dir", "speed"}, "shift_area": {"dx", "dy"},
+                "point_at": {"run", "u", "v"}, "point_miss": {"x", "y"}, "relocalize": {"run", "test"}, "area_apply": {"warn"}, "area_map": {"sx", "sy"}, "goto_scan_end": {"run"},
+                "tool_teach": {"slot", "which"}, "tool_pick": {"slot"}, "tool_place": {"slot"},
+                "select_process": {"process"},
+                **_processes.commands()}
+JOG_DIRECTIONS = {"x+", "x-", "y+", "y-", "z+", "z-", "toward", "away", "left", "right", "up", "down"}
+RUNS_DIR = _paths.RUNS_DIR
+WALLS_DIR = _paths.WALLS_DIR
+RUN_NAME_RE = _paths.RUN_NAME_RE
+
+# Hop-by-hop headers (RFC 7230) and ones httpx/uvicorn recompute -- never copied through.
+_SKIP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
+                 "transfer-encoding", "upgrade", "content-length", "content-encoding", "host"}
+
+log = logging.getLogger("rawshan.web")
+
+
+# --- TCP port forwarding (pendant backend ports) ------------------------------
+
+async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+    except (ConnectionError, asyncio.CancelledError):
+        pass
+    finally:
+        with contextlib.suppress(Exception):
+            writer.close()
+
+
+def _make_forwarder(port: int, host: str):
+    async def handle(client_reader, client_writer):
+        peer = client_writer.get_extra_info("peername")
+        try:
+            up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=5.0)
+        except Exception as e:
+            log.warning("port %d: cannot reach controller (%s) for %s", port, e, peer)
+            client_writer.close()
+            return
+        await asyncio.gather(_pipe(client_reader, up_writer), _pipe(up_reader, client_writer))
+    return handle
+
+
+async def start_forwarders(host: str, ports) -> list:
+    servers = []
+    for port in ports:
+        try:
+            srv = await asyncio.start_server(_make_forwarder(port, host), "0.0.0.0", port)
+        except OSError as e:
+            log.error("port %d is busy on this computer (%s) -- the pendant will not work through /ui", port, e)
+            continue
+        servers.append(srv)
+        log.info("forwarding :%d -> %s:%d", port, host, port)
+    return servers
+
+
+# --- HTTP app -----------------------------------------------------------------
+
+def create_app(controller: str, with_robot: bool = True) -> FastAPI:
+    upstream = f"http://{controller}"
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.client = httpx.AsyncClient(base_url=upstream, timeout=20.0, follow_redirects=False)
+        app.state.forwarders = await start_forwarders(controller, FORWARD_PORTS)
+        app.state.service = None
+        if with_robot:
+            from rawshan.station.service import RawshanService  # heavy imports (camera SDK, Open3D) only when needed
+            app.state.service = RawshanService(host=controller)
+            app.state.service.start()
+        yield
+        if app.state.service is not None:
+            app.state.service.shutdown()
+        for srv in app.state.forwarders:
+            srv.close()
+        await app.state.client.aclose()
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.mount("/rawshan/static", StaticFiles(directory=STATIC_DIR), name="rawshan-static")
+    os.makedirs(RUNS_DIR, exist_ok=True)
+    app.mount("/rawshan/runs", StaticFiles(directory=RUNS_DIR), name="rawshan-runs")  # scan results (heightmap.png, ...)
+    os.makedirs(WALLS_DIR, exist_ok=True)
+    app.mount("/rawshan/walls", StaticFiles(directory=WALLS_DIR), name="rawshan-walls")  # merged walls
+
+    # --- Rawshan API (must be registered before the catch-all pass-through) ---
+
+    def _service(request: Request):
+        return request.app.state.service
+
+    async def _json(request: Request) -> dict:
+        try:
+            body = await request.json()
+        except Exception:
+            return {}
+        return body if isinstance(body, dict) else {}
+
+    @app.get("/rawshan/api/state")
+    async def api_state(request: Request):
+        svc = _service(request)
+        if svc is None:
+            return JSONResponse({"status": "no-robot", "instruction": "Сервер запущен без робота"})
+        return JSONResponse(svc.snapshot(), headers={"Cache-Control": "no-store"})
+
+    @app.get("/rawshan/api/runs")
+    async def api_runs():
+        """Recent web scans (folders with result.json), newest first."""
+        runs = []
+        try:
+            names = sorted((d for d in os.listdir(RUNS_DIR) if os.path.isdir(os.path.join(RUNS_DIR, d))), reverse=True)
+        except OSError:
+            names = []
+        for name in names:
+            path = os.path.join(RUNS_DIR, name, "result.json")
+            if not os.path.exists(path):
+                continue
+            try:
+                with open(path, encoding="utf-8") as f:
+                    runs.append(json.load(f))
+            except Exception:
+                continue
+            if len(runs) >= 30:
+                break
+        return JSONResponse(runs, headers={"Cache-Control": "no-store"})
+
+    # the processes' own pages of the API (results of plastering: fill plan, walls, trajectory, report ...)
+    from apps.web.routes import plaster as _plaster_routes
+    _plaster_routes.register(app, _json)
+
+    @app.get("/rawshan/api/mapview")
+    async def api_mapview(run: str, mode: str = "shape"):
+        """The map without axes (pixel = cell) to click a point on -- scan/map_view.save_map_view()."""
+        if not RUN_NAME_RE.match(run):
+            return JSONResponse({"error": "нет такого скана"}, status_code=404)
+        if os.path.isdir(os.path.join(RUNS_DIR, run)):
+            d, base = os.path.join(RUNS_DIR, run), f"/rawshan/runs/{run}/"
+        elif os.path.isdir(os.path.join(WALLS_DIR, run)):
+            d, base = os.path.join(WALLS_DIR, run), f"/rawshan/walls/{run}/"
+        else:
+            return JSONResponse({"error": "нет такого скана"}, status_code=404)
+        if mode not in ("shape", "detail"):
+            return JSONResponse({"error": "mode: shape | detail"}, status_code=400)
+        from rawshan.scan.map_view import save_map_view
+        try:
+            out = await asyncio.to_thread(save_map_view, d, mode)
+        except Exception as e:
+            log.exception("map view failed")
+            return JSONResponse({"error": str(e)}, status_code=500)
+        return JSONResponse(dict(out, png_url=f"{base}{out['png']}?v={int(time.time())}"),
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/rawshan/api/relief")
+    async def api_relief(run: str = "", wall: str = ""):
+        """Small-detail map (big shape removed) of a scan or a wall; cached as relief.png."""
+        from rawshan.scan.relief import save_relief_png
+        if run:
+            if not RUN_NAME_RE.match(run) or not os.path.isdir(os.path.join(RUNS_DIR, run)):
+                return JSONResponse({"error": "нет такого скана"}, status_code=404)
+            folder, base = os.path.join(RUNS_DIR, run), f"/rawshan/runs/{run}/"
+        elif wall:
+            folder, base = os.path.join(WALLS_DIR, wall), f"/rawshan/walls/{wall}/"
+            if not RUN_NAME_RE.match(wall) or not os.path.isdir(folder):
+                return JSONResponse({"error": "нет такой стены"}, status_code=400)
+        else:
+            return JSONResponse({"error": "укажите run или wall"}, status_code=400)
+        png = os.path.join(folder, "relief.png")
+        hm = os.path.join(folder, "heightmap.npz")
+        try:
+            if not os.path.isfile(png) or (os.path.isfile(hm) and os.path.getmtime(hm) > os.path.getmtime(png)):
+                info = await asyncio.to_thread(save_relief_png, folder)
+            else:
+                info = {"png": "relief.png"}
+        except Exception as e:
+            log.exception("relief failed")
+            return JSONResponse({"error": str(e)}, status_code=400)
+        return JSONResponse(dict(info, png_url=base + "relief.png", v=int(os.path.getmtime(png))),
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/rawshan/api/heartbeat")
+    async def api_heartbeat(request: Request):
+        svc = _service(request)
+        if svc is not None:
+            svc.heartbeat()
+        return {"ok": True}
+
+    @app.post("/rawshan/api/cmd/{name}")
+    async def api_cmd(name: str, request: Request):
+        svc = _service(request)
+        if name not in ALLOWED_COMMANDS:
+            return JSONResponse({"ok": False, "error": f"unknown command {name}"}, status_code=404)
+        if svc is None:
+            return JSONResponse({"ok": False, "error": "no robot service"}, status_code=503)
+        args = {}
+        if name in COMMAND_ARGS:
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+            if isinstance(body, dict):
+                for k, v in body.items():
+                    if k not in COMMAND_ARGS[name]:
+                        continue
+                    if k == "dir":
+                        if v in JOG_DIRECTIONS:
+                            args[k] = v
+                    elif k == "run":            # a scan folder name, nothing else (no paths)
+                        if isinstance(v, str) and RUN_NAME_RE.match(v):
+                            args[k] = v
+                    elif k == "process":        # a process id from the registry, nothing else
+                        if v in _processes.names():
+                            args[k] = v
+                    elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                        args[k] = v
+        svc.heartbeat()
+        svc.command(name, **args)
+        return {"ok": True}
+
+    @app.get("/rawshan/api/stream.mjpg")
+    async def api_stream(request: Request):
+        svc = _service(request)
+
+        async def frames():
+            boundary = b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+            last = None
+            while not await request.is_disconnected():
+                jpg = svc.preview_jpeg() if svc is not None else None
+                if jpg is not None and jpg is not last:
+                    last = jpg
+                    yield boundary + jpg + b"\r\n"
+                await asyncio.sleep(0.08)
+
+        return StreamingResponse(frames(), media_type="multipart/x-mixed-replace; boundary=frame",
+                                 headers={"Cache-Control": "no-store"})
+
+    async def proxy(request: Request, upstream_path: str) -> Response:
+        client: httpx.AsyncClient = request.app.state.client
+        headers = {k: v for k, v in request.headers.items() if k.lower() not in _SKIP_HEADERS}
+        try:
+            r = await client.request(request.method, upstream_path, params=request.query_params,
+                                     headers=headers, content=await request.body())
+        except httpx.HTTPError as e:
+            return Response(f"Rawshan: controller {controller} not reachable ({e.__class__.__name__})",
+                            status_code=502, media_type="text/plain; charset=utf-8")
+        out_headers = {k: v for k, v in r.headers.items() if k.lower() not in _SKIP_HEADERS}
+        return Response(content=r.content, status_code=r.status_code, headers=out_headers)
+
+    @app.get("/ui")
+    async def ui_redirect():
+        return RedirectResponse("/ui/")
+
+    @app.get("/ui/")
+    @app.get("/ui/index.html")
+    async def ui_index(request: Request):
+        try:
+            r = await request.app.state.client.get("/dist/")
+        except httpx.HTTPError as e:
+            return HTMLResponse(f"<h3>Rawshan: контроллер {controller} недоступен ({e.__class__.__name__})</h3>",
+                                status_code=502)
+        html = r.text
+        if INJECT_TAG not in html:
+            html = html.replace("</body>", INJECT_TAG + "\n</body>", 1) if "</body>" in html else html + INJECT_TAG
+        return HTMLResponse(html, status_code=r.status_code, headers={"Cache-Control": "no-store"})
+
+    @app.api_route("/ui/{path:path}", methods=["GET", "HEAD"])
+    async def ui_assets(path: str, request: Request):
+        return await proxy(request, f"/dist/{path}")
+
+    @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
+    async def passthrough(path: str, request: Request):
+        return await proxy(request, f"/{path}")
+
+    return app
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Rawshan web: Huayan pendant + Rawshan panel")
+    ap.add_argument("--controller", default=CONTROLLER_HOST)
+    ap.add_argument("--port", type=int, default=HTTP_PORT)
+    ap.add_argument("--no-robot", action="store_true", help="только пульт через /ui, без сервиса робота и камеры")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+                        datefmt="%H:%M:%S")
+    from rawshan.core.migrate import migrate_old_layout
+    migrate_old_layout()        # this computer's scans/calibrations from modules/... -> data/, calib/ (once)
+    print(f"Rawshan web: open http://localhost:{args.port}/ui/  (controller {args.controller})")
+    uvicorn.run(create_app(args.controller, with_robot=not args.no_robot), host="0.0.0.0", port=args.port,
+                log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

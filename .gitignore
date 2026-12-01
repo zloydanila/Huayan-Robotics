@@ -14,11 +14,21 @@ scans/
 *.ply
 *.pcd
 
-# Checkpoint 1 debug dumps (per-run raw depth/cloud/meta captures) and the
-# saved distance/X/Y calibration -- both are per-installation/per-run
-# outputs tied to a specific physical robot+wall setup, not source
-modules/wall_scan_test/tests/debug_runs/
-modules/wall_scan_test/tests/saved_calibration.json
+# What the robot produced (scans, walls, hand-eye sessions, logs): data/ -- see rawshan/core/paths.py
+data/
+
+# Calibration learnt on THIS robot place (calib/): standoff + wall axes, aim correction from point
+# checks, taught tool slots, dated hand-eye backups. The camera / hand-eye calibration itself
+# (color_intrinsics.json, hand_eye.json, color_depth.json, camera_color.json, depth_pattern.npz)
+# IS in git: every machine at this robot needs it.
+calib/saved_calibration.json
+calib/aim_correction.json
+calib/point_checks.json
+calib/tool_slots.json
+calib/hand_eye_*.json
+
+# Old layout (before 2026-12-02) -- rawshan.core.migrate moves it to data/ and calib/
+modules/
 
 # Runtime logs / Open3D viewer screenshot exports
 Log/
@@ -32,19 +42,3 @@ Thumbs.db
 # Editors
 .vscode/
 .idea/
-
-# Merged walls (wall_project.py outputs, regenerable from debug_runs)
-modules/wall_scan_test/tests/walls/
-
-# hand-eye: generated pictures and robot runs (the calibration itself -- color_intrinsics.json,
-# hand_eye.json, color_depth.json -- IS in git since 2026-11-26: every machine at this robot needs it)
-modules/hand_eye/*.png
-modules/hand_eye/runs/
-modules/hand_eye/hand_eye_*.json
-
-# hand-eye: aim correction learnt from point checks (this camera / mount)
-modules/hand_eye/aim_correction.json
-modules/hand_eye/point_checks.json
-
-# taught tool slots of this robot place (QuickLink pick-up / return)
-modules/elfin/tool_slots.json

@@ -1,13 +1,12 @@
-"""Tool pick-up / return at a taught spot (modules/elfin/tool_station.py): teaching, checks, steps."""
+"""Tool pick-up / return at a taught spot (rawshan/hw/tool/tool_station.py): teaching, checks, steps."""
 import os
 import sys
 import tempfile
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(REPO, "modules", "elfin"))
 
-import tool_station as TS  # noqa: E402
+from rawshan.hw.tool import tool_station as TS  # noqa: E402
 
 DOCK = (500.0, -200.0, 150.0, 180.0, 0.0, 90.0)
 APPROACH = (500.0, -200.0, 230.0, 180.0, 0.0, 90.0)     # 8 cm straight above

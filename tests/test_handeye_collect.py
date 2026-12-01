@@ -1,4 +1,4 @@
-"""Hand-eye calibration, step 3: robot pose handling in modules/hand_eye/collect.py.
+"""Hand-eye calibration, step 3: robot pose handling in rawshan/calib/collect.py.
 
 No robot, no camera: Elfin's RX/RY/RZ convention, quaternions, the check against the
 controller's own RPY2Quaternion (fake controller), forward kinematics call, solving a run.
@@ -10,10 +10,9 @@ import unittest
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(REPO, "modules", "hand_eye"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import collect as CL  # noqa: E402
+from rawshan.calib import collect as CL  # noqa: E402
 from test_handeye_solve import make_data, X_TRUE  # noqa: E402
 
 

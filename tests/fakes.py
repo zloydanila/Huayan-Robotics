@@ -13,10 +13,9 @@ import time
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(REPO, "robot"))
 
-import service as S  # noqa: E402  (also puts the module folders on sys.path)
-from ferret_camera import Intrinsics  # noqa: E402
+from rawshan.station import service as S  # noqa: E402
+from rawshan.hw.camera.ferret_camera import Intrinsics  # noqa: E402
 import tempfile  # noqa: E402
 
 # NEVER let a test touch the operator's real calibration: auto-calibration saves to

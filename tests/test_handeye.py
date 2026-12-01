@@ -1,4 +1,4 @@
-"""Hand-eye calibration, step 1: the ChArUco board (modules/hand_eye/board.py) without a camera.
+"""Hand-eye calibration, step 1: the ChArUco board (rawshan/calib/board.py) without a camera.
 
 Synthetic images: the board is rendered as a pinhole camera with a known K would see it
 at a known pose; detect() must give that pose back.
@@ -11,10 +11,9 @@ import cv2
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(REPO, "modules", "hand_eye"))
 
-import board  # noqa: E402
-import calib_color  # noqa: E402
+from rawshan.calib import board  # noqa: E402
+from rawshan.calib import calib_color  # noqa: E402
 
 W, H = 1280, 800                                   # same size as the Ferret IR / depth image
 K = np.array([[900.0, 0, W / 2], [0, 900.0, H / 2], [0, 0, 1]])

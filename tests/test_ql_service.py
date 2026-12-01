@@ -6,8 +6,8 @@ import unittest
 
 import fakes
 from fakes import S
-from elfin_arm import ElfinError
-from quicklink import QuickLinkStatus
+from rawshan.hw.arm.elfin_arm import ElfinError
+from rawshan.hw.tool.quicklink import QuickLinkStatus
 
 
 class FakeQL:

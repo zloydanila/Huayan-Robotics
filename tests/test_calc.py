@@ -8,13 +8,11 @@ import unittest
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(REPO, "modules", "wall_scan_test"))
-sys.path.insert(0, os.path.join(REPO, "modules", "ferret", "tests", "single_shot"))
 
-import fill_plan as FP  # noqa: E402
-import camera_axes as CA  # noqa: E402
-import scan_region as SR  # noqa: E402
-import surface3d as S3  # noqa: E402
+from rawshan.processes.plaster import fill_plan as FP  # noqa: E402
+from rawshan.scan import camera_axes as CA  # noqa: E402
+from rawshan.scan import scan_region as SR  # noqa: E402
+from rawshan.processes.plaster import surface3d as S3  # noqa: E402
 
 
 class FillPlan(unittest.TestCase):
@@ -56,7 +54,7 @@ class RealBulgeStaysWall(unittest.TestCase):
 
 class Trajectory(unittest.TestCase):
     def setUp(self):
-        import trajectory as TR
+        from rawshan.processes.plaster import trajectory as TR
         self.TR = TR
         h = np.zeros((150, 200))
         h[40:110, 60:140] = -25.0                      # a 25 mm dip -> 30 mm layer there
@@ -78,7 +76,7 @@ class Trajectory(unittest.TestCase):
 
 class ReportNumbers(unittest.TestCase):
     def test_map_title_and_tiles_use_the_same_numbers(self):
-        from report import wall_stats
+        from rawshan.processes.plaster.report import wall_stats
         rng = np.random.default_rng(2)
         h = rng.normal(0, 1.5, (150, 200))
         h[:, :12] = -80.0
@@ -125,7 +123,7 @@ def _patch(relief, grey, x0, x1, y0, y1, origin_mm):
 class PatchJoin(unittest.TestCase):
     def test_finds_neighbour_from_a_wrong_start(self):
         import open3d as o3d
-        from patch_merge import register_patches
+        from rawshan.scan.patch_merge import register_patches
         relief, grey = _synthetic_wall()
         A = _patch(relief, grey, 0, 320, 0, 220, (160, 110))
         B = _patch(relief, grey, 220, 540, 0, 220, (380, 110))      # 100 mm overlap, camera 220 mm to the right
@@ -193,7 +191,7 @@ class HeightmapOrientation(unittest.TestCase):
         return pc
 
     def test_bump_is_positive_and_on_the_right_for_both_normal_signs(self):
-        import wall_heightmap as WH
+        from rawshan.scan import wall_heightmap as WH
         real_fit = WH.fit_reference_plane
         for flip in (1, -1):
             def fit(pcd, *a, flip=flip, **kw):
@@ -214,7 +212,7 @@ class ReferencePlane(unittest.TestCase):
         """Two parallel levels, the step edge diagonal: the reference must be parallel to the levels
         (scan 2026-11-26 04:28), not a diagonal through both."""
         import open3d as o3d
-        import wall_heightmap as WH
+        from rawshan.scan import wall_heightmap as WH
         rng = np.random.default_rng(1)
         x, y = rng.uniform(-0.3, 0.3, 120000), rng.uniform(-0.18, 0.18, 120000)
         edge = 0.05 + 0.25 * y                                   # diagonal step edge
@@ -245,7 +243,7 @@ class Levels(unittest.TestCase):
         self.assertGreater(p["edge_cm2"], 0.0)
 
     def test_strokes_do_not_cross_the_edge_and_carry_their_surface(self):
-        import trajectory as TR
+        from rawshan.processes.plaster import trajectory as TR
         p = FP.compute_fill_plan(self.pilaster(), 2.0, 5.0)
         tr = TR.plan_trajectory(p["thickness_mm"], (0, 600, 0, 300), 2.0, 60.0, 10.0, level_map=p["level_map"],
                                 level_surface_mm={L["n"]: L["target_offset_mm"] for L in p["levels"]})

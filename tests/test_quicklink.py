@@ -9,10 +9,9 @@ import sys
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(REPO, "modules", "elfin"))
 
-from elfin_arm import ElfinError  # noqa: E402
-from quicklink import (QuickLink, QuickLinkStatus, COIL_LOCK, COIL_POWER,  # noqa: E402
+from rawshan.hw.arm.elfin_arm import ElfinError  # noqa: E402
+from rawshan.hw.tool.quicklink import (QuickLink, QuickLinkStatus, COIL_LOCK, COIL_POWER,  # noqa: E402
                        HR_TEMPERATURE, HR_FIRMWARE_VERSION)
 
 

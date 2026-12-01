@@ -4,9 +4,8 @@ import sys
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(REPO, "robot", "web"))
 
-import server  # noqa: E402
+from apps.web import server  # noqa: E402
 
 
 class ServerApi(unittest.TestCase):

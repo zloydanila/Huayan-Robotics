@@ -9,9 +9,8 @@ import sys
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(REPO, "modules", "wall_scan_test"))
 
-import scan_region as SR  # noqa: E402
+from rawshan.scan import scan_region as SR  # noqa: E402
 
 START = (500.0, 0.0, 800.0, 180.0, 0.0, 90.0)
 RIGHT, UP = (1, -1), (2, 1)

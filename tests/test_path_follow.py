@@ -1,4 +1,4 @@
-"""Dry run of the application path (modules/wall_scan_test/path_follow.py), no robot (<1 s)."""
+"""Dry run of the application path (rawshan/processes/plaster/path_follow.py), no robot (<1 s)."""
 import os
 import sys
 import unittest
@@ -6,11 +6,9 @@ import unittest
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(REPO, "modules", "wall_scan_test"))
-sys.path.insert(0, os.path.join(REPO, "modules", "hand_eye"))
 
-import path_follow as PF  # noqa: E402
-from collect import pose_to_T  # noqa: E402
+from rawshan.processes.plaster import path_follow as PF  # noqa: E402
+from rawshan.calib.collect import pose_to_T  # noqa: E402
 
 # the wall: plane y = -750 (base), normal +Y (out of the wall, towards the robot)
 FLANGE0 = [-150.0, -446.0, 900.0, -90.0, 0.0, -171.0]       # like the real scans: camera looks at -Y
@@ -110,7 +108,7 @@ class PointAt(unittest.TestCase):
 
 class ClickMiss(unittest.TestCase):
     def test_a_click_off_the_centre_gives_the_miss_in_mm_on_the_wall(self):
-        import to_base as TB
+        from rawshan.calib import to_base as TB
         K = np.array([[841.0, 0, 640.0], [0, 936.0, 400.0], [0, 0, 1]])
         P = np.array([-120.0, -748.0, 830.0])
         pose = PF.camera_pose_for_point(P, [0.0, 1.0, 0.0], FLANGE0, T_FC)

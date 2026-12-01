@@ -1,4 +1,4 @@
-"""Color <-> depth calibration and map -> robot base (modules/hand_eye/color_depth.py, to_base.py),
+"""Color <-> depth calibration and map -> robot base (rawshan/calib/color_depth.py, to_base.py),
 synthetic, no robot / camera (~3 s)."""
 import os
 import sys
@@ -7,13 +7,10 @@ import unittest
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(REPO, "modules", "hand_eye"))
-sys.path.insert(0, os.path.join(REPO, "modules", "wall_scan_test"))
-sys.path.insert(0, os.path.join(REPO, "modules", "ferret", "tests", "single_shot"))
 
-import color_depth as CD  # noqa: E402
-import to_base as TB  # noqa: E402
-from collect import rpy_to_R  # noqa: E402
+from rawshan.calib import color_depth as CD  # noqa: E402
+from rawshan.calib import to_base as TB  # noqa: E402
+from rawshan.calib.collect import rpy_to_R  # noqa: E402
 
 INTR = dict(fx=956.3, fy=956.3, cx=635.5, cy=395.6, width=1280, height=800)
 BOARD_W, BOARD_H = CD.board_outline_mm()[2, :2]
@@ -75,7 +72,7 @@ class ColorDepth(unittest.TestCase):
 class MapToBase(unittest.TestCase):
     def test_a_map_cell_goes_back_to_its_cloud_point(self):
         import open3d as o3d
-        import wall_heightmap as WH
+        from rawshan.scan import wall_heightmap as WH
         rng = np.random.default_rng(5)
         x, y = rng.uniform(-0.15, 0.15, 80000), rng.uniform(-0.1, 0.1, 80000)
         z = 0.27 - 0.07 * x + 0.004 * np.exp(-((x - 0.05) ** 2 + y ** 2) / 0.0005)   # tilted wall + a 4 mm dip (farther)

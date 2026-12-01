@@ -1,4 +1,4 @@
-"""Look-ahead obstacle guard during a scan (modules/wall_scan_test/scan_guard.py), synthetic depth."""
+"""Look-ahead obstacle guard during a scan (rawshan/motion/scan_guard.py), synthetic depth."""
 import os
 import sys
 import unittest
@@ -6,9 +6,8 @@ import unittest
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(REPO, "modules", "wall_scan_test"))
 
-import scan_guard as G  # noqa: E402
+from rawshan.motion import scan_guard as G  # noqa: E402
 
 H, W = 800, 1280
 

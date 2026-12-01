@@ -1,4 +1,4 @@
-"""Hand-eye calibration, step 2: the AX = XB solver (modules/hand_eye/solve.py), synthetic data.
+"""Hand-eye calibration, step 2: the AX = XB solver (rawshan/calib/solve.py), synthetic data.
 
 A made-up camera mount X and board position; robot poses around the board; the board poses
 the camera "would see" are computed exactly, optionally with noise -- solve() must give X back.
@@ -11,9 +11,8 @@ import unittest
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(REPO, "modules", "hand_eye"))
 
-import solve as S  # noqa: E402
+from rawshan.calib import solve as S  # noqa: E402
 
 
 def rot(ax_deg, ay_deg, az_deg):

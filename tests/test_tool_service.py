@@ -6,7 +6,7 @@ import time
 import unittest
 
 import fakes
-import tool_station as TS
+from rawshan.hw.tool import tool_station as TS
 from test_ql_service import FakeQL
 
 

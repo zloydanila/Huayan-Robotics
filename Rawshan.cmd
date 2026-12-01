@@ -33,7 +33,7 @@ echo Starting Rawshan... the browser opens in a few seconds.
 echo Keep this window open while working. To stop the server: close it or press Ctrl+C.
 echo.
 start "" /min powershell -NoProfile -WindowStyle Hidden -Command "for ($i = 0; $i -lt 60; $i++) { try { Invoke-WebRequest -UseBasicParsing http://localhost:8000/rawshan/api/state -TimeoutSec 1 | Out-Null; Start-Process 'http://localhost:8000/ui/'; break } catch { Start-Sleep -Milliseconds 500 } }"
-".venv\Scripts\python.exe" robot\web\server.py
+".venv\Scripts\python.exe" apps\web\server.py
 echo.
 echo Server stopped.
 pause

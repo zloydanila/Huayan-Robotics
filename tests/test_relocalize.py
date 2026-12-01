@@ -7,12 +7,10 @@ import unittest
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-for p in ("modules/wall_scan_test", "modules/hand_eye", "modules/ferret/tests/single_shot"):
-    sys.path.insert(0, os.path.join(REPO, p))
 
-import relocalize as RL  # noqa: E402
-import to_base as TB  # noqa: E402
-from collect import pose_to_T  # noqa: E402
+from rawshan.scan import relocalize as RL  # noqa: E402
+from rawshan.calib import to_base as TB  # noqa: E402
+from rawshan.calib.collect import pose_to_T  # noqa: E402
 
 
 def relief(x, y):
