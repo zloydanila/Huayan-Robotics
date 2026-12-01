@@ -11,7 +11,8 @@ from rawshan.processes.base import Process
 class PaintProcess(Process):
     name = "paint"
     title = "Покраска деталей"
-    summary = "Детали машин: скан детали → траектория распыления. В разработке"
+    summary = "Детали машин: скан детали со всех сторон (есть) → траектория распыления (в разработке)"
     ready = False
     uses_wall_scan = False
+    uses_object_scan = True
     commands = {}

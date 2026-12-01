@@ -1,0 +1,79 @@
+"""Camera geometry for scanning an object: where the depth camera is for a flange pose and back, a camera
+pose that looks at a point, rays of the camera's pixels, depth image -> points.
+
+Frames (mm): base = robot base; flange = the arm's flange (controller TCP pose [x, y, z, rx, ry, rz]);
+depth = the Ferret depth camera (optical frame: +z forward, +x image right, +y image down).
+    T_base_depth = T_base_flange @ T_flange_depth,   T_flange_depth = hand_eye @ color_depth
+(rawshan/calib/to_base.calibration()).
+"""
+import numpy as np
+
+from rawshan.calib.collect import pose_to_T
+from rawshan.calib.to_base import R_to_rpy
+
+
+def flange_depth(calib) -> np.ndarray:
+    """(T_flange_color, T_color_depth) from to_base.calibration() -> T_flange_depth (4x4 mm)."""
+    X, CD = calib
+    return np.asarray(X, dtype=float) @ np.asarray(CD, dtype=float)
+
+
+def camera_T(flange_pose, T_flange_depth) -> np.ndarray:
+    """Flange pose -> T_base_depth (4x4 mm)."""
+    return pose_to_T(flange_pose) @ T_flange_depth
+
+
+def flange_pose_for(T_base_depth, T_flange_depth) -> list:
+    """The flange pose that puts the depth camera at T_base_depth."""
+    T = np.asarray(T_base_depth, dtype=float) @ np.linalg.inv(T_flange_depth)
+    return [float(v) for v in T[:3, 3]] + R_to_rpy(T[:3, :3])
+
+
+def look_at(cam_pos, target, x_hint=None) -> np.ndarray:
+    """T_base_depth with the camera at cam_pos and its optical axis through target. The roll (image x) is the
+    one closest to x_hint (e.g. the current camera's x: the smallest turn of the wrist); without a hint or
+    when it is along the axis, image x is kept horizontal."""
+    p, t = np.asarray(cam_pos, dtype=float), np.asarray(target, dtype=float)
+    z = t - p
+    z /= np.linalg.norm(z)
+    cands = [] if x_hint is None else [np.asarray(x_hint, dtype=float)]
+    cands += [np.cross(z, [0.0, 0.0, 1.0]), np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])]
+    for x in cands:
+        x = x - z * float(x @ z)
+        if np.linalg.norm(x) > 0.2:
+            break
+    x /= np.linalg.norm(x)
+    y = np.cross(z, x)
+    T = np.eye(4)
+    T[:3, 0], T[:3, 1], T[:3, 2], T[:3, 3] = x, y, z, p
+    return T
+
+
+def pixel_rays(intr: dict, nu: int, nv: int) -> np.ndarray:
+    """Unit ray directions (camera frame) of an nu x nv grid of pixels over the whole image: (nu*nv, 3)."""
+    u = (np.arange(nu) + 0.5) * intr["width"] / nu
+    v = (np.arange(nv) + 0.5) * intr["height"] / nv
+    uu, vv = np.meshgrid(u, v)
+    d = np.stack([(uu - intr["cx"]) / intr["fx"], (vv - intr["cy"]) / intr["fy"], np.ones_like(uu)], axis=-1)
+    d = d.reshape(-1, 3)
+    return d / np.linalg.norm(d, axis=1, keepdims=True)
+
+
+def depth_to_points(depth_mm: np.ndarray, intr: dict, step: int = 1) -> np.ndarray:
+    """Depth image (mm along the optical axis, 0 = none) -> points in the camera frame (mm), (N, 3)."""
+    d = np.asarray(depth_mm, dtype=np.float64)[::step, ::step]
+    vv, uu = np.mgrid[0:d.shape[0], 0:d.shape[1]]
+    uu, vv = uu * step + 0.5 * (step - 1), vv * step + 0.5 * (step - 1)
+    ok = d > 0
+    z = d[ok]
+    return np.stack([(uu[ok] - intr["cx"]) / intr["fx"] * z, (vv[ok] - intr["cy"]) / intr["fy"] * z, z], axis=1)
+
+
+def transform(T, pts) -> np.ndarray:
+    pts = np.asarray(pts, dtype=float)
+    return pts @ np.asarray(T)[:3, :3].T + np.asarray(T)[:3, 3]
+
+
+def rotation_deg(Ra, Rb) -> float:
+    c = (np.trace(np.asarray(Ra).T @ np.asarray(Rb)) - 1.0) / 2.0
+    return float(np.degrees(np.arccos(np.clip(c, -1.0, 1.0))))

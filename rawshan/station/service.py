@@ -142,6 +142,8 @@ QL_POLL_S = 1.0  # QuickLink status (lock / power / temperature) re-read period,
 # The grid scan of a wall-like surface: only for a process that uses it (Process.uses_wall_scan)
 WALL_SCAN_COMMANDS = {"corner", "corners_clear", "set_overlap", "dry_run", "scan", "scan_resume", "shift_area",
                       "area_map", "area_apply", "guard_accept"}
+# The scan of an object from all sides (rawshan/scan/object): only for a process that uses it
+OBJECT_SCAN_COMMANDS = {"object_table", "object_scan"}
 
 
 class RawshanService:
@@ -199,6 +201,7 @@ class RawshanService:
         self._ql_state: Optional[dict] = None  # last read: dict(locked, powered, temp_c) or dict(error)
         self._ql_next = 0.0
         # the processes (one object each, kept while the station runs) and the one picked on the website
+        self._object_result = None             # the last scan of an object (rawshan/scan/object/job.py result)
         self._processes = {cls.name: cls(self) for cls in _processes.PROCESSES}
         self.process = self._processes[_processes.DEFAULT]
         self._update_snapshot(None, None, "")
@@ -287,6 +290,9 @@ class RawshanService:
             if name in WALL_SCAN_COMMANDS and not self.process.uses_wall_scan:
                 self._msg(f"В процессе «{self.process.title}» скан стены не используется", "warn")
                 continue
+            if name in OBJECT_SCAN_COMMANDS and not self.process.uses_object_scan:
+                self._msg(f"В процессе «{self.process.title}» скан детали не используется", "warn")
+                continue
             try:
                 handler(**kw)
             except ElfinError as e:
@@ -321,7 +327,7 @@ class RawshanService:
         if self._scan is not None:
             # A scan owns the arm: no free distance hold / calibration sampling meanwhile.
             ahead = self._scan_guard_tick(frame, dist_mm)
-            if prot is not None and prot.is_protruding and self._scan["kind"] != "tool":
+            if prot is not None and prot.is_protruding and self._scan["kind"] not in ("tool", "object"):
                 self._abort_scan(protrusion_text)   # (docking a tool: the table / tool is near the camera by design)
             elif ahead is not None:
                 kind = self._scan["kind"]
@@ -472,6 +478,7 @@ class RawshanService:
             messages=list(self._messages)[-12:],
             process=self.process.name,
             processes=[p.info() for p in self._processes.values()],
+            object_scan=self._object_info(),
         )
         try:
             snap.update(self.process.snapshot())
@@ -547,6 +554,12 @@ class RawshanService:
             done, total = s.get("step", 0) + (1 if s["phase"] == "reloc_wait" else 0), 4
         if s["kind"] == "autocal":
             done, total = s.get("axis_i", 0), 3
+        if s["kind"] == "object":
+            ji = s["job"].info()
+            phase, done, total = ji["phase"], ji["shots"], ji["max_views"]
+            return dict(kind="object", phase=phase, phase_ru=ji["phase_ru"], done=done, total=total, row=None,
+                        rows=None, elapsed_s=round(time.monotonic() - s["t0"]), points=ji["points"],
+                        frontier=ji["frontier"], searching=ji["searching"])
         return dict(kind=s["kind"], phase=phase, phase_ru=SCAN_PHASE_RU.get(phase, phase), done=done, total=total,
                     waiting=bool(s.get("waiting")),
                     row=(cp._row + 1) if cp is not None else None, rows=self._plan.rows if self._plan else None,
@@ -1239,8 +1252,13 @@ class RawshanService:
         return True
 
     def _park_scan(self):
-        """Keep an interrupted real scan (frames taken so far) so it can be continued."""
+        """Keep an interrupted real scan (frames taken so far) so it can be continued. An object scan saves
+        what it has scanned (its own thread)."""
         s = self._scan
+        if s and s.get("kind") == "object":
+            s["job"].abort("СТОП / ошибка / отключение")
+            self._msg("Скан детали прерван -- отснятое сохранено", "warn")
+            return
         if not s or s.get("kind") != "scan" or s.get("cp") is None:
             return
         cp = s["cp"]
@@ -1348,6 +1366,9 @@ class RawshanService:
 
     def _scan_tick(self, pose, dist_mm):
         s = self._scan
+        if s["kind"] == "object":
+            self._object_tick(s)
+            return
         try:
             if s["phase"] == "to_start":
                 if self._move_step(s, self._plan.start_pose, MOVE_TO_START_SPEED_MM_S):
@@ -2251,6 +2272,98 @@ class RawshanService:
     def _cmd_ql_unlock(self):
         self._ql_switch(False)
 
+    # --- scan of an object from all sides (rawshan/scan/object) -----------------------------------
+
+    def _object_info(self):
+        from rawshan.scan.object import table as OT
+        t = getattr(self, "_obj_table_cache", None)
+        if t is None or time.monotonic() - t[0] > 2.0:
+            tb = OT.load()
+            t = self._obj_table_cache = (time.monotonic(), None if tb is None else
+                                         dict(saved_at=tb.get("saved_at"), rms_mm=tb.get("rms_mm")))
+        return dict(table=t[1], last=self._object_result)
+
+    def _cloud_now(self):
+        """One frame -> (points in the robot base (mm), T_base_depth). Blocks ~2 s: only with the arm still."""
+        from rawshan.calib import to_base as TB
+        from rawshan.scan.object.geometry import camera_T, flange_depth, transform
+        calib = TB.calibration()
+        if calib is None:
+            raise RuntimeError("камера не откалибрована на руке (hand_eye.json + color_depth.json)")
+        if self._pool is None:
+            raise RuntimeError("нет фоновой обработки кадров -- переподключитесь")
+        self.arm.wait_until_ready()
+        ci = self.cam.intrinsics
+        intr = dict(width=ci.width, height=ci.height, fx=ci.fx, fy=ci.fy, cx=ci.cx, cy=ci.cy)
+        depth, color, ir = grab_frames(self.cam, CAPTURE_FRAMES, CAPTURE_FLUSH_S)
+        T = camera_T(self.arm.read_tcp_pose().as_tuple(), flange_depth(calib))
+        pts, _ = self._pool.submit(_process_job, depth, color, ir, intr, 0.6).result(timeout=60)
+        return transform(T, np.asarray(pts, dtype=float) * 1000.0), T
+
+    def _cmd_object_table(self):
+        """Teach the table the objects lie on: the camera ~26 cm over an EMPTY bit of it (scan/object/table.py)."""
+        from rawshan.scan.object import table as OT
+        self._require_ready()
+        if self._scan is not None or self._arm_moving():
+            raise RuntimeError("рука занята -- сначала остановите её")
+        self._msg("Запоминаю стол: снимок и плоскость...")
+        self._flush_messages()
+        pts, T = self._cloud_now()
+        try:
+            tb = OT.fit_table(pts, center_hint=T[:3, 3] + T[:3, 2] * 260.0)
+        except ValueError as e:
+            raise RuntimeError(str(e))
+        OT.save(tb)
+        self._obj_table_cache = None
+        tilt = float(np.degrees(np.arccos(np.clip(tb["n"][2], -1, 1))))
+        self._msg(f"Стол запомнен: наклон {tilt:.1f}° к базе робота, ровность {tb['rms_mm']} мм. Деталь кладите туда, "
+                  "куда смотрела камера -- оттуда робот начнёт искать её сам")
+
+    def _cmd_object_scan(self):
+        """Scan the object on the table from all sides, the robot choosing the views (scan/object/job.py)."""
+        from rawshan.calib import to_base as TB
+        from rawshan.scan.object import table as OT
+        from rawshan.scan.object.geometry import flange_depth
+        from rawshan.scan.object.job import ObjectScanJob
+        self._require_ready()
+        if self._scan is not None or self._arm_moving():
+            raise RuntimeError("рука занята -- сначала остановите её")
+        calib = TB.calibration()
+        if calib is None:
+            raise RuntimeError("камера не откалибрована на руке (hand_eye.json + color_depth.json)")
+        tb = OT.load()
+        if tb is None:
+            raise RuntimeError("сначала «Запомнить стол»: камера ~26 см над пустым местом стола")
+        if self._pool is None:
+            raise RuntimeError("нет фоновой обработки кадров -- переподключитесь")
+        self.heartbeat()
+        self.arm.stop()
+        self.controller.state = STATE_READY
+        job = ObjectScanJob(_StationObjectIO(self), tb, flange_depth(calib))
+        self._object_result = None
+        self._scan = dict(kind="object", phase="object", job=job, t0=time.monotonic(), sent=False,
+                          run_dir=job.folder)
+        self._msg("Скан детали: робот сам выбирает виды -- сверху, потом по краям и с боков. Скорость 30 мм/с, "
+                  "СТОП под рукой. Стол вокруг детали должен быть пустым")
+
+    def _object_tick(self, s):
+        job = s["job"]
+        try:
+            job.tick()
+        except ElfinError:
+            raise                                   # a robot error: the station's fault handling (saves the scan)
+        except Exception as e:                      # anything else: stop the scan, keep what it has
+            log.exception("object scan")
+            self._abort_scan(f"скан детали: {e}")
+            return
+        if job.done:
+            self._scan = None
+            self._object_result = job.result
+            r = job.result or {}
+            if r:
+                self._msg(f"Скан детали: {r['shots']} снимков за {r['seconds']} с, {r['points']} точек, размер "
+                          f"{r.get('size_mm')} мм. {r['why']}")
+
     def _cmd_select_process(self, process: str = ""):
         """The process picked on the website. Only while the arm stands still and no job runs: a job of one
         process must not go on under another's hooks."""
@@ -2401,6 +2514,52 @@ class RawshanService:
             self._replan()
             self._msg("Ошибка сброшена -- нужна новая калибровка дистанции")
 
+
+
+class _StationObjectIO:
+    """ObjectScanJob's view of the station (see rawshan/scan/object/job.py): the station's camera, worker
+    pool, non-blocking moves and the route check through the controller's IK."""
+
+    def __init__(self, st: "RawshanService"):
+        self.st = st
+        self._mv = dict(sent=False)
+
+    def pose(self):
+        return self.st.arm.read_tcp_pose().as_tuple()
+
+    def capture(self) -> dict:
+        st = self.st
+        st.arm.wait_until_ready()
+        ci = st.cam.intrinsics
+        intr = dict(width=ci.width, height=ci.height, fx=ci.fx, fy=ci.fy, cx=ci.cx, cy=ci.cy)
+        depth, color, ir = grab_frames(st.cam, CAPTURE_FRAMES, CAPTURE_FLUSH_S)
+        return dict(depth_mm=depth, color_bgr=color, ir_gray=ir, intr=intr)
+
+    def to_cloud(self, cap):
+        return self.st._pool.submit(_process_job, cap["depth_mm"], cap["color_bgr"], cap["ir_gray"], cap["intr"], 0.6)
+
+    def move_step(self, pose, speed) -> bool:
+        return self.st._move_step(self._mv, tuple(pose), speed)
+
+    def route_ok(self, route):
+        from rawshan.motion import arm_route as AR
+        st = self.st
+        if not hasattr(st.arm, "inverse_kin"):
+            return True, ""
+        job = AR.route_check(route, st._ik(), st.arm.read_tcp_pose().as_tuple(), st.arm.read_joint_pose(),
+                             st._joint_limits, st._joint_vmax, st._space, start_speed=route[0][1], step_mm=10.0)
+        try:
+            while True:
+                next(job)
+        except StopIteration as stop:
+            rep = stop.value
+        except ElfinError as e:
+            return False, f"проверка не удалась: {e}"
+        bad = [t for k, t in rep["issues"] if k == "bad"]
+        return (not bad), "; ".join(bad)[:200]
+
+    def msg(self, text, level="info"):
+        self.st._msg(text, level)
 
 _power = {"t": 0.0, "battery": False}
 

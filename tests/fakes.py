@@ -65,6 +65,7 @@ class FakeArm:
             step = self.move_speed * dt
             if n <= step:
                 self.p[:3] = self.target[:3]
+                self.p[3:6] = self.target[3:6]          # the wrist turns too (object scans look from all sides)
                 self.target = None
                 self.vel[:] = 0
             else:

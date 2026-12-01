@@ -1,0 +1,268 @@
+"""Scan of an object from all sides (rawshan/scan/object): the pieces, the whole exploration on a simulated
+table + part (coverage, and clearance from the REAL part on every move), the search for a part that is not
+in the first frame, and the station running it on fake hardware (~2 min)."""
+import functools
+import os
+import tempfile
+import time
+import unittest
+
+import numpy as np
+
+from rawshan.scan.object import geometry as G
+from rawshan.scan.object import table as OT
+from rawshan.scan.object.voxels import VoxelGrid, UNKNOWN, FREE, PART, EMPTY
+
+
+class Geometry(unittest.TestCase):
+    def test_flange_camera_round_trip(self):
+        from rawshan.scan.object.sim import SIM_T_FLANGE_DEPTH as X
+        T = G.look_at([500.0, 100.0, 400.0], [520.0, 0.0, 50.0])
+        pose = G.flange_pose_for(T, X)
+        self.assertTrue(np.allclose(G.camera_T(pose, X), T, atol=1e-6))
+
+    def test_look_at_points_the_axis_and_keeps_the_hint(self):
+        T = G.look_at([0, 0, 300.0], [0, 0, 0.0], x_hint=[0, 1, 0])
+        self.assertTrue(np.allclose(T[:3, 2], [0, 0, -1]))
+        self.assertTrue(np.allclose(T[:3, 0], [0, 1, 0]))
+
+    def test_depth_to_points(self):
+        intr = dict(width=4, height=2, fx=2.0, fy=2.0, cx=2.0, cy=1.0)
+        d = np.zeros((2, 4)); d[1, 2] = 300.0
+        self.assertTrue(np.allclose(G.depth_to_points(d, intr), [[0.0, 0.0, 300.0]]))
+
+
+class Voxels(unittest.TestCase):
+    def test_grow_keeps_what_is_known(self):
+        g = VoxelGrid([0, 0, 0], [100, 100, 100], 10.0)
+        g.mark_surface(np.array([[55.0, 55.0, 55.0]]), PART)
+        g.grow_to([-200, 0, 0], [100, 300, 100])
+        self.assertEqual(g.state_at(np.array([[55.0, 55.0, 55.0]]))[0], PART)
+        self.assertEqual(g.state_at(np.array([[-150.0, 250.0, 50.0]]))[0], UNKNOWN)
+
+    def test_free_up_to_the_surface_and_the_view_stops_at_it(self):
+        g = VoxelGrid([-100, -100, -50], [100, 100, 400], 10.0)
+        o = np.array([0.0, 0.0, 300.0])
+        g.mark_free(o, np.array([[0.0, 0.0, 0.0]]))
+        g.mark_surface(np.array([[0.0, 0.0, 0.0]]), PART)
+        self.assertEqual(g.state_at(np.array([[0.0, 0.0, 150.0]]))[0], FREE)
+        target = np.zeros_like(g.s, dtype=bool)
+        i, j, k = g.index(np.array([[0.0, 0.0, -30.0]]))[0][0]          # behind the surface
+        target[i, j, k] = True
+        T = G.look_at(o, [0, 0, 0])
+        self.assertEqual(len(g.visible(T, np.array([[0.0, 0.0, 1.0]]), 0.0, 400.0, target)), 0)
+        target[:] = False
+        i, j, k = g.index(np.array([[0.0, 0.0, 100.0]]))[0][0]          # in front of it: seen
+        target[i, j, k] = True
+        self.assertEqual(len(g.visible(T, np.array([[0.0, 0.0, 1.0]]), 0.0, 400.0, target)), 1)
+
+    def test_frontier_is_next_to_the_part_and_to_looked_at_space(self):
+        g = VoxelGrid([0, 0, 0], [100, 100, 100], 10.0)
+        g.mark_surface(np.array([[45.0, 45.0, 45.0]]), PART)
+        self.assertFalse(g.frontier().any())                    # nothing looked at yet
+        g.mark_surface(np.array([[45.0, 45.0, 65.0]]), EMPTY)
+        f = g.frontier()
+        self.assertTrue(f[4, 4, 5])                             # between the part and the looked-at voxel
+        self.assertFalse(f[4, 4, 2])                            # far from the part
+        self.assertFalse(f[4, 4, 4])                            # the part itself
+
+
+class Table(unittest.TestCase):
+    def test_fit_and_refuse(self):
+        rng = np.random.default_rng(0)
+        xy = rng.uniform(-150, 150, (20000, 2))
+        z = 0.02 * xy[:, 0] - 12.0 + rng.normal(0, 0.3, len(xy))
+        t = OT.fit_table(np.c_[xy, z])
+        self.assertGreater(t["n"][2], 0.99)
+        self.assertAlmostEqual(OT.height(t, [0.0, 0.0, -12.0]), 0.0, delta=1.0)
+        wall = np.c_[xy[:, 0], np.zeros(len(xy)), xy[:, 1]]       # a vertical plane: not a table
+        with self.assertRaises(ValueError):
+            OT.fit_table(wall)
+
+
+def _run(job, timeout=600):
+    t0 = time.monotonic()
+    while not job.done and time.monotonic() - t0 < timeout:
+        job.tick()
+        if job.phase in ("cloud", "think", "saving"):
+            time.sleep(0.002)
+    return job
+
+
+def _coverage(world, model_pts, tol=5.0):
+    import open3d as o3d
+    truth = world.part_surface_points(30000)
+    d = np.asarray(o3d.geometry.PointCloud(o3d.utility.Vector3dVector(truth)).compute_point_cloud_distance(
+        o3d.geometry.PointCloud(o3d.utility.Vector3dVector(model_pts))))
+    return truth, d < tol
+
+
+def _clearance(world, io, start_pose):
+    """Min distance from the REAL part of the flange -> camera axis over every move, and min height."""
+    import open3d as o3d
+    sc = o3d.t.geometry.RaycastingScene()
+    for m, is_part in world.meshes:
+        if is_part:
+            sc.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(m))
+    pts, prev = [], None
+    poses = [start_pose] + [p for route in io.routes for p, _, _ in route]
+    for pose in poses:
+        T = G.camera_T(pose, io.T_flange_depth)
+        cur = (np.asarray(pose[:3], dtype=float), T[:3, 3])
+        if prev is not None:
+            for t in np.linspace(0, 1, 30):
+                a, b = prev[0] + (cur[0] - prev[0]) * t, prev[1] + (cur[1] - prev[1]) * t
+                pts += [a + (b - a) * k for k in np.linspace(0, 1, 5)]
+        prev = cur
+    P = np.array(pts, dtype=np.float32)
+    return float(sc.compute_distance(o3d.core.Tensor(P)).numpy().min()), float(P[:, 2].min())
+
+
+class Exploration(unittest.TestCase):
+    """The whole job on a simulated table + box (moves instant, IK = a reach envelope)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from rawshan.scan.object.job import ObjectScanJob
+        from rawshan.scan.object.sim import SimWorld, SimIO
+        cls.world = SimWorld.box_on_table()
+        cls.io = SimIO(cls.world)
+        cls.start = cls.io.pose()
+        cls.folder = tempfile.mkdtemp(prefix="rawshan_obj_")
+        cls.job = _run(ObjectScanJob(cls.io, cls.world.table, cls.io.T_flange_depth, cls.folder))
+
+    def test_it_stops_by_itself(self):
+        self.assertTrue(self.job.done)
+        self.assertLess(self.job.shots, self.job.s.max_views)
+
+    def test_top_and_every_side_are_covered(self):
+        truth, ok = _coverage(self.world, self.job.model.pts)
+        top = truth[:, 2] > truth[:, 2].max() - 1
+        self.assertGreater(ok[top].mean(), 0.98)
+        for name, sel in (("x-", np.abs(truth[:, 0] - 350) < 1), ("x+", np.abs(truth[:, 0] - 750) < 1),
+                          ("y-", np.abs(truth[:, 1] + 125) < 1), ("y+", np.abs(truth[:, 1] - 125) < 1)):
+            self.assertGreater(ok[sel & ~top].mean(), 0.85, name)
+
+    def test_never_near_the_real_part_nor_the_table(self):
+        d, z = _clearance(self.world, self.io, self.start)
+        self.assertGreater(d, 120.0)          # the camera + flange capsule is 70 mm: >= 50 mm air
+        self.assertGreater(z, 140.0)
+
+    def test_files(self):
+        for f in ("model.ply", "preview.png", "result.json", "grid.npz", os.path.join("shot_01", "meta.json")):
+            self.assertTrue(os.path.isfile(os.path.join(self.folder, f)), f)
+        self.assertEqual(self.job.result["shots"], self.job.shots)
+
+
+class Search(unittest.TestCase):
+    def test_the_part_not_in_the_first_frame_is_found_over_the_table(self):
+        from rawshan.scan.object.job import ObjectScanJob
+        from rawshan.scan.object.planner import Settings
+        from rawshan.scan.object.sim import SimWorld, SimIO
+        world = SimWorld.box_on_table(size=(300.0, 200.0, 90.0))
+        io = SimIO(world, start_cam_pos=(350.0, -420.0, 310.0), look_at_pt=(350.0, -420.0, 0.0))   # empty table
+        job = _run(ObjectScanJob(io, world.table, io.T_flange_depth, tempfile.mkdtemp(prefix="rawshan_obj_"),
+                                 Settings(max_views=6)))
+        self.assertTrue(any("Ищу деталь" in t for _, t in io.messages), io.messages)
+        self.assertGreater(len(job.model.pts), 5000)
+        truth, ok = _coverage(world, job.model.pts)
+        self.assertGreater(ok[truth[:, 2] > truth[:, 2].max() - 1].mean(), 0.9)
+
+
+class _SimFrame:
+    def __init__(self, depth, color, ir):
+        self.depth_mm, self.color_bgr, self.ir_gray = depth, color, ir
+
+
+class _SimCam:
+    """The station's camera, seeing the simulated world from the fake arm's pose."""
+
+    def __init__(self, arm, world):
+        from rawshan.hw.camera.ferret_camera import Intrinsics
+        from rawshan.scan.object.sim import SIM_INTR
+        self.arm, self.world = arm, world
+        self.intrinsics = Intrinsics(**SIM_INTR)
+
+    def read(self, timeout_ms=200):
+        from rawshan.scan.object.sim import SIM_INTR, SIM_T_FLANGE_DEPTH
+        time.sleep(0.02)
+        d = self.world.render(G.camera_T(self.arm.read_tcp_pose().as_tuple(), SIM_T_FLANGE_DEPTH), SIM_INTR)
+        rng = np.random.default_rng()
+        tex = (100 + rng.integers(0, 60, d.shape)).astype(np.uint8)          # some texture / IR signal
+        return _SimFrame(d, np.dstack([tex, tex, tex]), tex)
+
+    def device_name(self):
+        return "SimCam"
+
+    def stop(self):
+        pass
+
+
+class StationRunsIt(unittest.TestCase):
+    """The station's side: process gating, the table, the job through the station's camera / pool / moves."""
+
+    def setUp(self):
+        import concurrent.futures
+        import fakes
+        from rawshan.calib import to_base as TB
+        from rawshan.scan.object import job as J, store
+        from rawshan.scan.object.planner import Settings
+        from rawshan.scan.object.sim import SimWorld, SimIO, SIM_T_FLANGE_DEPTH
+        self.fakes = fakes
+        from rawshan.station import service as SVC
+        from rawshan.scan.object.sim import sim_process_job
+        self._saved = (OT.TABLE_FILE, TB.calibration, J.MOVE_SPEED_MM_S, J.Settings, store.OBJECTS_DIR, SVC._process_job)
+        SVC._process_job = sim_process_job        # simulated frames have no IR speckle for the real denoise
+        tmp = tempfile.mkdtemp(prefix="rawshan_obj_")
+        OT.TABLE_FILE = os.path.join(tmp, "object_table.json")        # never the robot's own file
+        store.OBJECTS_DIR = os.path.join(tmp, "objects")
+        TB.calibration = lambda: (SIM_T_FLANGE_DEPTH, np.eye(4))
+        J.MOVE_SPEED_MM_S = 400.0
+        J.Settings = functools.partial(Settings, max_views=3)
+        self.world = SimWorld.box_on_table(size=(300.0, 200.0, 80.0))
+        self.svc, self.arm = fakes.make_service(calibrated=True)
+        self.arm.p[:] = SimIO(self.world, start_cam_pos=(550.0, 40.0, 360.0), look_at_pt=(550.0, 0.0, 80.0)).pose()  # over the part
+        self.svc.cam = _SimCam(self.arm, self.world)
+        self.pool = self.svc._pool = concurrent.futures.ProcessPoolExecutor(max_workers=2)
+
+    def tearDown(self):
+        from rawshan.calib import to_base as TB
+        from rawshan.scan.object import job as J, store
+        from rawshan.station import service as SVC
+        self.svc.shutdown()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        OT.TABLE_FILE, TB.calibration, J.MOVE_SPEED_MM_S, J.Settings, store.OBJECTS_DIR, SVC._process_job = self._saved
+
+    def msgs(self, n=4):
+        return " | ".join(self.fakes.last_messages(self.svc, n))
+
+    def test_gating_and_the_table_first(self):
+        self.svc.command("object_scan")
+        time.sleep(0.4)
+        self.assertIn("скан детали не используется", self.msgs())          # plaster is selected
+        self.svc.command("select_process", process="paint")
+        self.svc.command("object_scan")
+        time.sleep(0.4)
+        self.assertIn("Запомнить стол", self.msgs())
+        self.assertIsNone(self.svc.snapshot().get("scan"))
+
+    def test_a_scan_through_the_station(self):
+        OT.save(self.world.table)
+        self.svc.command("select_process", process="paint")
+        self.svc.heartbeat()
+        self.svc.command("object_scan")
+        self.assertTrue(self.fakes.wait_for(lambda: (self.svc.snapshot().get("scan") or {}).get("kind") == "object",
+                                            10, self.svc), self.msgs())
+        self.assertTrue(self.fakes.wait_for(lambda: self.svc.snapshot().get("scan") is None, 240, self.svc), self.msgs())
+        last = self.svc.snapshot()["object_scan"]["last"]
+        self.assertIsNotNone(last, self.msgs(8))
+        self.assertEqual(last["shots"], 3)
+        self.assertGreater(last["points"], 2000)
+        self.assertIn("предел видов", last["why"])
+        self.assertGreater(len(self.arm.moves), 0)
+        from rawshan.scan.object import store
+        self.assertTrue(os.path.isfile(os.path.join(store.OBJECTS_DIR, last["name"], "model.ply")))
+
+
+if __name__ == "__main__":
+    unittest.main()

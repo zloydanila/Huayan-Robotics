@@ -340,6 +340,14 @@
       '<div class="rs-row" id="rs-resume-row" style="display:none"><button class="rs-b warn wide" data-cmd="scan_resume" id="rs-resume">Продолжить скан</button></div>' +
       '<div id="rs-progress" class="rs-muted">Сухой прогон проезжает точки медленно, без съёмки — для проверки маршрута.</div>' +
       '<div id="rs-last"></div>', " data-wallscan") +
+    '   <div class="rs-step" id="rs-obj-card" style="display:none"><div class="h"><span class="n">2</span>' +
+    '    <span class="t">Скан детали</span><span id="rs-obj-tag"></span></div><div class="in">' +
+    '    <div class="rs-muted" style="margin-bottom:8px">Один раз: камера ~26 см над пустым местом стола — «Запомнить стол». ' +
+    '     Потом деталь на это место, стол вокруг пустой, — «Скан детали»: робот сам найдёт деталь и обойдёт её сверху и с боков.</div>' +
+    '    <div class="rs-row"><span class="rs-tag info" id="rs-obj-table">—</span><span style="flex:1"></span>' +
+    '     <button class="rs-b small" data-cmd="object_table" id="rs-obj-tbtn">Запомнить стол</button></div>' +
+    '    <div class="rs-row"><button class="rs-b primary wide" data-cmd="object_scan" id="rs-obj-go">Скан детали</button></div>' +
+    '    <div id="rs-obj-prog" class="rs-muted"></div><div id="rs-obj-last"></div><div id="rs-obj-hist"></div></div></div>' +
     '   <div class="rs-step" id="rs-proc-card" style="display:none"><div class="h"><span class="n">2</span>' +
     '    <span class="t" id="rs-proc-title">Процесс</span><span class="rs-tag info">в разработке</span></div>' +
     '    <div class="in" id="rs-proc-in"></div></div>' +
@@ -1038,15 +1046,50 @@
         ' title="' + esc(p.summary) + '">' + esc(p.title) + (p.ready ? "" : '<span class="dev">скоро</span>') + "</button>";
     }).join("");
     var wall = !cur || cur.uses_wall_scan;           // no state yet (server without robot): everything as before
+    var obj = !!(cur && cur.uses_object_scan);
     page.classList.toggle("no-wallscan", !wall);
     if (!wall && tab !== "scan") setTab("scan");
-    $("rs-proc-card").style.display = wall ? "none" : "";
-    if (!wall) {
+    $("rs-obj-card").style.display = obj ? "" : "none";
+    if (obj) renderObject(s, busy, cur);
+    $("rs-proc-card").style.display = wall || obj ? "none" : "";
+    if (!wall && !obj) {
       $("rs-proc-title").textContent = cur.title;
       guard($("rs-proc-in")).innerHTML = "<div>" + esc(cur.summary) + "</div>" +
         '<div class="rs-muted" style="margin-top:6px">Своих операций у процесса пока нет. Уже работает общее для всех процессов: ' +
         "подключение, калибровка, джог, инструмент (QuickLink, взять / вернуть). Скан, план и траектории для него появятся позже.</div>";
     }
+  }
+
+  // scan of an object from all sides (service: object_table / object_scan, state.object_scan, scan.kind "object")
+  var objHistKey = null, objHist = [];               // null: load the history on the first render
+  function loadObjects() {
+    fetch(API + "/objects").then(function (r) { return r.json(); }).then(function (l) { objHist = l || []; render(); })["catch"](function () {});
+  }
+  function renderObject(s, busy, cur) {
+    var o = s.object_scan || {}, tb = o.table, sc = s.scan && s.scan.kind === "object" ? s.scan : null, rd = ready_(s);
+    tag($("rs-obj-table"), tb ? "ok" : "warn", tb ? "стол запомнен " + String(tb.saved_at || "").slice(5, 16) +
+      (tb.rms_mm != null ? " · ровность " + tb.rms_mm + " мм" : "") : "стол не запомнен");
+    $("rs-obj-tbtn").disabled = !rd || busy || !!s.scan;
+    $("rs-obj-go").disabled = !rd || busy || !!s.scan || !tb;
+    var tg = $("rs-obj-tag");
+    if (sc) tag(tg, "warn", "идёт"); else { tg.className = ""; tg.textContent = ""; }
+    guard($("rs-obj-prog")).innerHTML = sc ? "<b>" + esc(sc.phase_ru) + "</b> · снимков " + sc.done + " (не больше " + sc.total + ")" +
+      " · точек " + (sc.points || 0) + (sc.frontier != null ? " · не досмотрено мест: " + sc.frontier : "") + " · " + fmtTime(sc.elapsed_s) +
+      (sc.searching ? '<div>ищу деталь над серединой запомненного стола</div>' : "") :
+      (cur.ready ? "" : "Покраска пока в разработке; скан детали уже работает.");
+    var last = o.last;
+    var key = last ? last.name : "";
+    if (key !== objHistKey) { objHistKey = key; loadObjects(); }
+    guard($("rs-obj-last")).innerHTML = !last ? "" :
+      '<div style="margin-top:8px"><b>Последний скан</b>: ' + last.shots + " снимков, " + fmtTime(last.seconds) + ", " + last.points + " точек" +
+      (last.size_mm ? ", размер " + last.size_mm.join(" × ") + " мм" : "") + '<div class="rs-muted">' + esc(last.why) + "</div>" +
+      (last.preview ? '<img src="' + esc(last.preview) + "?v=" + esc(last.name) + '" style="width:100%;margin-top:6px;background:#fff;border-radius:4px">' : "") +
+      (last.model ? '<div><a href="' + esc(last.model) + '" style="color:' + C.blue + '" download>model.ply</a> — облако детали в координатах робота, м</div>' : "") + "</div>";
+    guard($("rs-obj-hist")).innerHTML = objHist.length > 1 ? '<details class="rs-more"><summary>Прошлые сканы (' + objHist.length + ")</summary>" +
+      objHist.map(function (r) {
+        return '<div class="rs-muted">' + esc(runDate(r.name)) + " · " + r.shots + " снимков · " + (r.size_mm ? r.size_mm.join("×") + " мм" : "—") +
+          (r.model ? ' · <a href="' + esc(r.model) + '" style="color:' + C.blue + '" download>model.ply</a>' : "") + "</div>";
+      }).join("") + "</details>" : "";
   }
 
   function renderTile() {
@@ -1065,7 +1108,8 @@
     if (!coachOn) return;
     var body = guard($("rc-body")), foot = guard($("rc-foot"));
     if (sc) {
-      $("rc-title").textContent = sc.kind === "autocal" ? "Автокалибровка" : sc.kind === "dry" ? "Сухой прогон" : "Скан";
+      $("rc-title").textContent = sc.kind === "autocal" ? "Автокалибровка" : sc.kind === "dry" ? "Сухой прогон" :
+        sc.kind === "object" ? "Скан детали" : "Скан";
       body.innerHTML = "<div><b>" + sc.phase_ru + "</b>" + (sc.row ? " · ряд " + sc.row + " из " + sc.rows : "") + "</div>" +
         '<div class="rs-muted">' + sc.done + " из " + sc.total + " · " + fmtTime(sc.elapsed_s) + "</div>" + bar(sc.total ? 100 * sc.done / sc.total : 0);
       foot.innerHTML = '<button class="rs-b small" data-open>Rawshan</button><button class="rs-b small danger" data-cmd="stop">СТОП</button>';
@@ -1421,7 +1465,8 @@
     // top bar
     var st = { ready: "подключено", warming: "прогрев камеры…", connecting: "подключение…", error: "ошибка подключения",
                disconnected: "не подключено", offline: "нет связи с сервером" }[s.status] || (s.status || "—");
-    $("rs-conn").textContent = scanBusy ? (s.scan.kind === "autocal" ? "автокалибровка" : s.scan.kind === "dry" ? "сухой прогон" : "скан") +
+    $("rs-conn").textContent = scanBusy ? (s.scan.kind === "autocal" ? "автокалибровка" : s.scan.kind === "dry" ? "сухой прогон" :
+      s.scan.kind === "object" ? "скан детали" : "скан") +
       " " + s.scan.done + "/" + s.scan.total : s.state === "FAULT" ? "ошибка удержания" : holding ? "удержание дистанции" : st;
     $("rs-connect").style.display = ready ? "none" : "";
     $("rs-battery").style.display = s.on_battery ? "" : "none";

@@ -25,6 +25,7 @@ class Process:
     summary = ""            # one line under it
     ready = False           # False: in development -- can be selected to look around, does no work yet
     uses_wall_scan = False  # the panel's scan / results / wall sections (grid scan of a wall-like surface)
+    uses_object_scan = False  # scan of an object from all sides by itself (rawshan/scan/object: a car part)
     # commands of this process the panel may send: name -> names of the JSON arguments it takes
     commands: dict = {}
 
@@ -33,7 +34,7 @@ class Process:
 
     def info(self) -> dict:
         return dict(name=self.name, title=self.title, summary=self.summary, ready=self.ready,
-                    uses_wall_scan=self.uses_wall_scan)
+                    uses_wall_scan=self.uses_wall_scan, uses_object_scan=self.uses_object_scan)
 
     # --- selection ----------------------------------------------------------------------------
 

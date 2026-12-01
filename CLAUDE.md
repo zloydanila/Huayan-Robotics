@@ -13,7 +13,8 @@ Creality CR-Scan Ferret (Orbbec Gemini 215) на фланце промышлен
 выбирает процесс на сайте (переключатель в синей полосе панели):
 - **штукатурка стен** — работает (скан → карта высот → план слоя → траектория);
 - **фрезеровка** — заготовка, что именно фрезеруем — ещё не решено (`rawshan/processes/milling/README.md`);
-- **покраска деталей машин** — заготовка (детали кривые, не плоскость; `rawshan/processes/paint/README.md`).
+- **покраска деталей машин** — есть **автоматический скан детали со всех сторон** (`rawshan/scan/object/`,
+  `docs/object_scan.md`); сама покраска — заготовка (`rawshan/processes/paint/README.md`).
 
 Поэтому общий код (железо, калибровки, скан, безопасность, станция) лежит отдельно от
 процессов и никогда их не импортирует, а процессы не импортируют друг друга.
@@ -44,6 +45,10 @@ rawshan/                      ← корень репозитория
 │   │                  wall_heightmap, patch_merge, relocalize, camera_axes, saved_shots,
 │   │                  relief (мелкие неровности), map_view (карта для клика); wall_heightmap — и файлы
 │   │                  heightmap.npz (load_heightmap / save_heightmap_npz)
+│   │   └── object/    скан ОБЪЕКТА со всех сторон сам (деталь на столе; целая машина — заложено):
+│   │                  voxels (что известно о пространстве, граница), model (кадры в базу + ICP, облако),
+│   │                  planner (следующий вид + безопасность), job (задание станции), table, store,
+│   │                  stands (несколько стоянок робота — на будущее), sim (стол+деталь+камера для тестов)
 │   ├── motion/     4  standoff_safety (дистанция, препятствия, регулятор), standoff_calibration
 │   │                  (сохранение калибровки осей), scan_guard (препятствие впереди), arm_route (проверка
 │   │                  маршрута через IK, «едем только где рука уже была», наведение на точку карты)
@@ -155,6 +160,10 @@ SDK, вендорные XU-команды активации проектора,
 - Всё запускается из корня репо одним venv: `.\.venv\Scripts\python.exe apps\web\server.py`,
   `.\.venv\Scripts\python.exe experiments\wall_scan\run_wall_scan.py`,
   `.\.venv\Scripts\python.exe -m rawshan.calib.collect` (модули пакета с `main()` — через `-m`).
+- **Скан детали** (`rawshan/scan/object/`, `docs/object_scan.md`): нужен «Запомнить стол»
+  (`calib/object_table.json`); логику обхода проверять в симуляторе `rawshan/scan/object/sim.py`
+  (стол + деталь мешами, камера с дальностью Ferret 17–34 см) — тесты `tests/test_object_scan.py`.
+  Безопасность поз и переездов — `planner.py` (капсула камера+фланец, стол, деталь, «столб» под ней).
 - **Старая раскладка** (`modules/...`, `robot/`): веб-сервер при старте сам переносит данные
   компьютера в `data/` и `calib/` (`rawshan.core.migrate`, ничего не перезаписывает). Вручную:
   `.\.venv\Scripts\python.exe -m rawshan.core.migrate`.

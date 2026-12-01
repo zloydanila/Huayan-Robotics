@@ -54,7 +54,8 @@ STATION_COMMANDS = {"connect", "disconnect", "stop", "cal_distance_start", "cal_
                     "jog", "jog_stop", "auto_calibrate", "shift_area", "scan_resume",
                     "ql_lock", "ql_unlock", "point_at", "point_miss", "aim_apply", "aim_reset", "relocalize",
                     "area_map", "area_apply", "goto_scan_end", "guard_accept",
-                    "tool_teach", "tool_pick", "tool_place", "tool_continue", "select_process"}
+                    "tool_teach", "tool_pick", "tool_place", "tool_continue", "select_process",
+                    "object_table", "object_scan"}
 # ... and every process's (rawshan/processes/registry.py: Process.commands)
 ALLOWED_COMMANDS = STATION_COMMANDS | set(_processes.commands())
 # Arguments a command may carry in its JSON body (anything else is dropped).
@@ -145,6 +146,8 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
     app.mount("/rawshan/runs", StaticFiles(directory=RUNS_DIR), name="rawshan-runs")  # scan results (heightmap.png, ...)
     os.makedirs(WALLS_DIR, exist_ok=True)
     app.mount("/rawshan/walls", StaticFiles(directory=WALLS_DIR), name="rawshan-walls")  # merged walls
+    os.makedirs(_paths.OBJECTS_DIR, exist_ok=True)
+    app.mount("/rawshan/objects", StaticFiles(directory=_paths.OBJECTS_DIR), name="rawshan-objects")  # object scans
 
     # --- Rawshan API (must be registered before the catch-all pass-through) ---
 
@@ -189,6 +192,12 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
     # the processes' own pages of the API (results of plastering: fill plan, walls, trajectory, report ...)
     from apps.web.routes import plaster as _plaster_routes
     _plaster_routes.register(app, _json)
+
+    @app.get("/rawshan/api/objects")
+    async def api_objects():
+        """Scans of objects (car parts), newest first (rawshan/scan/object/store.py)."""
+        from rawshan.scan.object.store import list_scans
+        return JSONResponse(await asyncio.to_thread(list_scans), headers={"Cache-Control": "no-store"})
 
     @app.get("/rawshan/api/mapview")
     async def api_mapview(run: str, mode: str = "shape"):

@@ -6,6 +6,7 @@
                runs/          one folder per scan, <YYYYmmdd_HHMMSS>/
                walls/         walls of several scans (plaster)
                handeye_runs/  hand-eye collection sessions
+               objects/       scans of objects (car parts) from all sides
 """
 import os
 import re
@@ -17,6 +18,7 @@ DATA_DIR = os.path.join(REPO, "data")
 RUNS_DIR = os.path.join(DATA_DIR, "runs")
 WALLS_DIR = os.path.join(DATA_DIR, "walls")
 HANDEYE_RUNS_DIR = os.path.join(DATA_DIR, "handeye_runs")
+OBJECTS_DIR = os.path.join(DATA_DIR, "objects")      # scans of objects (car parts): <YYYYmmdd_HHMMSS>/
 RUN_NAME_RE = re.compile(r"^\d{8}_\d{6}$")   # a scan / a wall folder: <YYYYmmdd_HHMMSS>
 
 ELFIN_SDK_DIR = os.path.join(REPO, "vendor", "elfin-sdk")
