@@ -694,9 +694,11 @@
     $("rs-tool-ta").classList.toggle("success", !!(sl && sl.approach));
     $("rs-tool-td").classList.toggle("success", !!(sl && sl.dock));
     var usable = sl && !sl.problem, locked = !!(q && !q.error && q.locked);
-    $("rs-tool-pick").disabled = off || !usable || locked;
-    $("rs-tool-place").disabled = off || !usable || !(q && !q.error && q.locked);
-    var info = !sl ? "" : sl.problem ? sl.problem : "готово: подход в " + (sl.dist_mm / 10).toFixed(1) + " см от стыковки";
+    var far = !!(usable && sl.start);                  // the arm is too far from / below the approach point
+    $("rs-tool-pick").disabled = off || !usable || locked || far;
+    $("rs-tool-place").disabled = off || !usable || !(q && !q.error && q.locked) || far;
+    var info = !sl ? "" : sl.problem ? sl.problem : sl.start ? sl.start :
+      "готово: подход в " + (sl.dist_mm / 10).toFixed(1) + " см от стыковки";
     if (s.scan && s.scan.kind === "tool") info = s.scan.phase_ru + " (" + s.scan.done + "/" + s.scan.total + ")";
     var waiting = !!(s.scan && s.scan.kind === "tool" && s.scan.waiting);
     $("rs-tool-go").style.display = waiting ? "" : "none";

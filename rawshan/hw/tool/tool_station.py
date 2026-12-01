@@ -27,6 +27,12 @@ APPROACH_SPEED_MM_S = 30.0     # free air to / from the approach pose
 DOCK_SPEED_MM_S = 10.0         # the last straight bit into the plate and out of it
 MIN_DOCK_MM = 20.0             # approach must be at least this far from dock (room to come in straight)
 MAX_DOCK_MM = 200.0            # ... and not farther (the straight bit is slow and blind)
+MIN_RISE_MM = 15.0             # approach must be at least this much HIGHER than dock (base Z): the slow bit goes
+                               # DOWN into the plate, never in from the side or from below
+START_NEAR_MM = 150.0          # pick / place starts only with the flange this close to the approach point: the
+                               # first move is a straight line, and IK knows joints, not the table or the rack
+START_BELOW_MM = 20.0          # ... and not lower than the approach point by more than this (from below the
+                               # straight line comes up through the rack)
 PAUSE_TEXT = "стою над инструментом -- проверьте и нажмите «Продолжить»"
 MAX_TEACH_ROT_DEG = 2.0        # approach and dock: the same tool orientation (a straight move in)
 
@@ -81,10 +87,31 @@ def check_slot(slot: dict) -> Optional[str]:
         return f"подход всего в {dist:.0f} мм от стыковки -- отведите подход на 5-10 см"
     if dist > MAX_DOCK_MM:
         return f"подход в {dist / 10:.0f} см от стыковки -- больше {MAX_DOCK_MM / 10:.0f} см, подведите ближе"
+    rise = a[2] - d[2]
+    if rise < MIN_RISE_MM:
+        return (f"подход не выше стыковки (выше на {rise:.0f} мм, нужно от {MIN_RISE_MM:.0f}) -- рука входила бы в "
+                "стыковку сбоку или снизу: запомните подход, подняв руку из стыковки строго вверх на 5-10 см")
     rot = rotation_diff_deg(a, d)
     if rot > MAX_TEACH_ROT_DEG:
         return (f"между подходом и стыковкой рука повёрнута на {rot:.1f}° -- последний участок должен быть "
                 f"прямым: запомните обе точки с одной ориентацией (допуск {MAX_TEACH_ROT_DEG:.0f}°)")
+    return None
+
+
+def start_check(slot: dict, pose) -> Optional[str]:
+    """None if a pick / place may start with the flange at `pose`, else why not (operator text). The move to
+    the approach point is a straight line through whatever is in between -- only from near and not from below."""
+    a = slot.get("approach")
+    if a is None or pose is None:
+        return None                      # an untaught slot: check_slot says so
+    far = math.dist(pose[:3], a[:3])
+    if far > START_NEAR_MM:
+        return (f"рука в {far / 10:.0f} см от точки подхода -- к инструменту едем по прямой только с "
+                f"{START_NEAR_MM / 10:.0f} см: подведите руку пультом над гнездо")
+    below = a[2] - pose[2]
+    if below > START_BELOW_MM:
+        return (f"рука на {below / 10:.0f} см ниже точки подхода -- по прямой снизу можно задеть держатель: "
+                "поднимите руку пультом")
     return None
 
 

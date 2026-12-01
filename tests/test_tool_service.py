@@ -85,6 +85,23 @@ class ToolService(unittest.TestCase):
         time.sleep(0.4)
         self.assertIn("нет инструмента", self.msgs(2))
 
+    def test_refused_from_far_or_from_below(self):
+        self.teach()
+        self.arm.p[:3] = [self.A[0], -50.0 + 300.0, self.A[2]]          # 30 cm aside: straight across the table
+        time.sleep(0.4)
+        info = next(t for t in self.svc.snapshot()["tools"] if t["n"] == 1)
+        self.assertIn("от точки подхода", info["start"])                # the panel shows it before any press
+        self.svc.command("tool_pick", slot=1)
+        time.sleep(0.4)
+        self.assertIn("от точки подхода", self.msgs(2))
+        self.assertIsNone(self.svc.snapshot().get("scan"))
+        self.arm.p[:3] = [self.A[0], -50.0 + 60.0, self.A[2] - 50.0]    # near, but 5 cm lower
+        self.svc.command("tool_pick", slot=1)
+        time.sleep(0.4)
+        self.assertIn("ниже точки подхода", self.msgs(2))
+        self.assertIsNone(self.svc.snapshot().get("scan"))
+        self.assertEqual(self.ql.calls, [])
+
     def test_stop_button_stops_it(self):
         self.teach()
         self.svc.heartbeat()
@@ -121,7 +138,7 @@ class ToolServiceSilentLock(ToolService):
 
     # the inherited tests are not repeated here
     test_teach_pick_and_place = test_lock_does_not_close_backs_off_empty = None
-    test_refusals = test_stop_button_stops_it = None
+    test_refusals = test_stop_button_stops_it = test_refused_from_far_or_from_below = None
 
 
 def fakes_err(text):

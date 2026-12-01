@@ -2061,7 +2061,8 @@ class RawshanService:
             a, d = sl.get("approach"), sl.get("dock")
             out.append(dict(n=n, name=sl.get("name"), approach=a is not None, dock=d is not None,
                             dist_mm=None if a is None or d is None else round(math.dist(a[:3], d[:3])),
-                            problem=TS.check_slot(sl)))
+                            problem=TS.check_slot(sl),
+                            start=TS.start_check(sl, self._last_pose)))     # from where the arm stands now
         return out
 
     def _cmd_tool_teach(self, slot: float = 1, which: float = 0):
@@ -2115,6 +2116,9 @@ class RawshanService:
             raise RuntimeError("замок уже закрыт -- на руке инструмент? Сначала «Вернуть» его")
         if op == "place" and not locked:
             raise RuntimeError("замок открыт -- на руке нет инструмента")
+        why = TS.start_check(slots[n], self.arm.read_tcp_pose().as_tuple())
+        if why:
+            raise RuntimeError(f"гнездо {n}: {why}")
         route = [(arg[0], arg[1], label) for kind, arg, label in steps if kind == "move"]
         red = False
         if hasattr(self.arm, "inverse_kin"):
