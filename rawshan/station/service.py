@@ -43,6 +43,9 @@ from rawshan.hw.arm.elfin_arm import ElfinArm, ElfinError  # noqa: E402
 from rawshan.hw.arm.modbus_bridge import ModbusBridge  # noqa: E402
 from rawshan.hw.tool.quicklink import QuickLink  # noqa: E402
 from rawshan.hw.tool import tool_station as TS  # noqa: E402
+TOOL_MODBUS_TRIES = 4      # lock / read attempts before giving up
+TOOL_RETRY_S = 0.5
+TOOL_SETTLE_S = 0.5        # after a move, before talking to the lock
 from rawshan.motion.standoff_safety import (  # noqa: E402
     center_distance_mm, check_protrusion, SafetyMonitor, StandoffController, Calibration, AXIS_NAMES,
     STATE_IDLE, STATE_CALIBRATING, STATE_READY, STATE_RUNNING, STATE_RECOVERING, STATE_AVOIDING, STATE_FAULT,
@@ -545,6 +548,7 @@ class RawshanService:
         if s["kind"] == "autocal":
             done, total = s.get("axis_i", 0), 3
         return dict(kind=s["kind"], phase=phase, phase_ru=SCAN_PHASE_RU.get(phase, phase), done=done, total=total,
+                    waiting=bool(s.get("waiting")),
                     row=(cp._row + 1) if cp is not None else None, rows=self._plan.rows if self._plan else None,
                     elapsed_s=round(time.monotonic() - s["t0"]))
 
@@ -2079,6 +2083,13 @@ class RawshanService:
                   + (f" -- {problem}" if problem else " -- гнездо готово: можно «Взять» / «Вернуть»"),
                   "warn" if problem and not problem.startswith("теперь") else "info")
 
+    def _cmd_tool_continue(self):
+        s = self._scan
+        if s is None or s["kind"] != "tool" or not s.get("waiting"):
+            raise RuntimeError("сейчас нечего продолжать")
+        self.heartbeat()
+        s.update(waiting=False, idx=s["idx"] + 1)
+
     def _cmd_tool_pick(self, slot: float = 1):
         self._tool_start(int(slot), "pick")
 
@@ -2142,29 +2153,46 @@ class RawshanService:
                 self._msg(f"Готово: инструмент {'взят из' if s['op'] == 'pick' else 'возвращён в'} гнездо {s['slot']}")
             return
         kind, arg, label = s["steps"][s["idx"]]
+        now = time.monotonic()
+        if now < s.get("retry_at", 0.0):
+            return
         if kind == "move":
             if self._move_step(s, arg[0], arg[1]):
-                s["idx"] += 1
+                s.update(idx=s["idx"] + 1, tries=0, retry_at=now + TOOL_SETTLE_S)   # let the arm settle before the lock
+            return
+        if kind == "pause":
+            s["waiting"] = True                        # until «Продолжить» (tool_continue)
             return
         if kind in ("lock", "unlock"):
             try:
                 self._ql.lock() if kind == "lock" else self._ql.unlock()
             except ElfinError as e:
+                s["tries"] = s.get("tries", 0) + 1
+                silent = "did not change" not in str(e)  # no reply at all (40059) vs. a clear "the coil stayed put"
+                if silent and s["tries"] < TOOL_MODBUS_TRIES:   # Modbus drops a reply now and then: try again
+                    s["retry_at"] = now + TOOL_RETRY_S
+                    return
                 self._msg(f"{label}: {e}", "warn")       # judged by the next 'expect' (the coil itself)
-            s["idx"] += 1
+            s.update(idx=s["idx"] + 1, tries=0, retry_at=now + TOOL_RETRY_S)
             return
         if kind == "expect":
             try:
                 ok = self._ql.is_locked() == arg
             except ElfinError as e:
-                ok, e_text = False, str(e)
-            else:
-                e_text = ""
+                s["tries"] = s.get("tries", 0) + 1
+                if s["tries"] < TOOL_MODBUS_TRIES:
+                    s["retry_at"] = now + TOOL_RETRY_S
+                    return
+                # the lock state is UNKNOWN: moving on could carry a half-locked tool or drag it -- stop right here
+                raise RuntimeError(f"замок QuickLink не отвечает ({e}) -- рука остановлена на месте. Проверьте питание и "
+                                   "кабель замка, кнопками «Взять»/«Отпустить» поставьте замок как нужно, потом отведите "
+                                   "руку вверх с пульта")
+            s["tries"] = 0
             if ok:
                 s["idx"] += 1
                 return
             if s["recovering"]:          # the recovery's own check failed: stop where we are
-                raise RuntimeError(f"замок не в нужном состоянии и после повтора {e_text}".strip())
+                raise RuntimeError("замок не в нужном состоянии и после повтора -- рука остановлена на месте")
             slot = self._tool_slots()[s["slot"]]
             s.update(steps=TS.recovery(slot, s["op"]), idx=0, recovering=True,
                      fail_text=("Замок не закрылся на инструменте -- открыл обратно и отъехал пустым. Инструмент лежит "

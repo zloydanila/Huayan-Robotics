@@ -94,6 +94,26 @@ class TestLayers(unittest.TestCase):
                     bad.append(f"{rel}:{line} imports {mod}")
         self.assertEqual(bad, [], "the package must not depend on apps/experiments:\n" + "\n".join(bad))
 
+    def test_no_old_layout_imports(self):
+        """`import elfin_arm` / `from fill_plan import ...` (modules/ before 2026-12-02, by bare name) -- in the
+        package, the web app and the tests. Code written the old way (or merged from an old branch) fails here,
+        not on the robot."""
+        pkg_modules = {os.path.splitext(f)[0] for d, _, fs in os.walk(PKG) for f in fs
+                       if f.endswith(".py") and f != "__init__.py"}
+        bad = []
+        for top in ("rawshan", "apps", "tests"):
+            for d, _, fs in os.walk(os.path.join(REPO, top)):
+                for f in fs:
+                    if not f.endswith(".py"):
+                        continue
+                    p = os.path.join(d, f)
+                    with open(p, encoding="utf-8") as fh:
+                        tree = ast.parse(fh.read())
+                    for line, mod in _imports(tree):
+                        if mod.split(".")[0] in pkg_modules:
+                            bad.append(f"{os.path.relpath(p, REPO)}:{line} imports {mod} (use rawshan.<layer>.{mod})")
+        self.assertEqual(bad, [], "old-layout imports:\n" + "\n".join(bad))
+
     def test_no_sys_path_tricks(self):
         bad = []
         for rel, tree in _sources():

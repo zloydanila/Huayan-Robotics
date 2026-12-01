@@ -54,7 +54,7 @@ STATION_COMMANDS = {"connect", "disconnect", "stop", "cal_distance_start", "cal_
                     "jog", "jog_stop", "auto_calibrate", "shift_area", "scan_resume",
                     "ql_lock", "ql_unlock", "point_at", "point_miss", "aim_apply", "aim_reset", "relocalize",
                     "area_map", "area_apply", "goto_scan_end", "guard_accept",
-                    "tool_teach", "tool_pick", "tool_place", "select_process"}
+                    "tool_teach", "tool_pick", "tool_place", "tool_continue", "select_process"}
 # ... and every process's (rawshan/processes/registry.py: Process.commands)
 ALLOWED_COMMANDS = STATION_COMMANDS | set(_processes.commands())
 # Arguments a command may carry in its JSON body (anything else is dropped).

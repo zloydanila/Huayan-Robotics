@@ -39,6 +39,13 @@ class ToolService(unittest.TestCase):
         self.svc.heartbeat()
         self.svc.command(op, slot=slot)
         self.assertTrue(fakes.wait_for(lambda: self.svc.snapshot().get("scan") is not None, 3, self.svc), self.msgs())
+        # it stops above the tool and waits for «Продолжить»
+        self.assertTrue(fakes.wait_for(lambda: (self.svc.snapshot().get("scan") or {}).get("waiting"), 15, self.svc),
+                        self.msgs())
+        self.assertLess(abs(self.arm.p[2] - self.A[2]), 1.0)            # at the approach point, not lower
+        time.sleep(0.5)
+        self.assertLess(abs(self.arm.p[2] - self.A[2]), 1.0)            # and stays there
+        self.svc.command("tool_continue")
         self.assertTrue(fakes.wait_for(lambda: self.svc.snapshot().get("scan") is None, 30, self.svc), self.msgs())
 
     def test_teach_pick_and_place(self):
@@ -86,6 +93,40 @@ class ToolService(unittest.TestCase):
         self.svc.command("stop")
         self.assertTrue(fakes.wait_for(lambda: self.svc.snapshot().get("scan") is None, 3, self.svc))
         self.assertEqual(self.ql.calls, [])
+
+
+
+class ToolServiceSilentLock(ToolService):
+    """The QuickLink stops answering at the dock (Modbus 40059 on 02.12): retry, then stop in place."""
+    def test_lock_silent_stops_at_dock(self):
+        self.teach()
+        orig = self.ql.is_locked
+        ok_reads = [1]                                 # the pre-start check answers, then silence
+
+        def flaky():
+            if ok_reads[0]:
+                ok_reads[0] -= 1
+                return orig()
+            raise fakes_err("Modbus read_coil failed: code=40059")
+        self.ql.is_locked = flaky
+        self.ql.lock = lambda: (_ for _ in ()).throw(fakes_err("Modbus read_coil failed: code=40059"))
+        self.svc.heartbeat()
+        self.svc.command("tool_pick", slot=1)
+        self.assertTrue(fakes.wait_for(lambda: (self.svc.snapshot().get("scan") or {}).get("waiting"), 15, self.svc),
+                        self.msgs())
+        self.svc.command("tool_continue")
+        self.assertTrue(fakes.wait_for(lambda: self.svc.snapshot().get("scan") is None, 30, self.svc), self.msgs())
+        self.assertLess(abs(self.arm.p[2] - self.D[2]), 1.0)            # stayed at the dock, did not drive away
+        self.assertIn("не отвечает", self.msgs())
+
+    # the inherited tests are not repeated here
+    test_teach_pick_and_place = test_lock_does_not_close_backs_off_empty = None
+    test_refusals = test_stop_button_stops_it = None
+
+
+def fakes_err(text):
+    from rawshan.hw.arm.elfin_arm import ElfinError
+    return ElfinError(text)
 
 
 if __name__ == "__main__":
