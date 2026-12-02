@@ -59,7 +59,7 @@ rawshan/                      ← корень репозитория
 │   │   │              итог скана без «не стены»), fill_plan, trajectory, plumb, report, surface3d,
 │   │   │              wall_project, path_follow (мазки → маршрут камеры)
 │   │   ├── milling/   MillingProcess (в разработке: G-code по UCS детали), ucs.py (UCS по 3 точкам,
-│   │   │              база ↔ UCS), README — план по шагам
+│   │   │              база ↔ UCS), gcode.py (разбор G-code → ломаные, ошибки по строкам), README — план
 │   │   └── paint/     заготовка (PaintProcess), README — чего не хватает
 │   └── station/    6  service.py — RawshanService: один поток владеет камерой и рукой; общее для всех
 │                      процессов + активный процесс (select_process). Процессы знает только через registry
@@ -69,7 +69,8 @@ rawshan/                      ← корень репозитория
 │   ├── ferret/               точность камеры (отчёт PDF, рекомендуемая дистанция 260 мм), single_shot UI,
 │   │                         live_scanner (ICP/TSDF)
 │   ├── elfin/                пробы руки, QuickLink, IK, ql.py
-│   ├── milling/              ucs_try.py — UCS на контроллере против нашего расчёта (рука не двигается)
+│   ├── milling/              ucs_try.py — UCS на контроллере против нашего расчёта (рука не двигается);
+│   │                         gcode_preview.py — G-code → итог + 3D-страница; samples/ — примеры .nc
 │   └── wall_scan/            скан стены без веба (run_wall_scan), офлайн-пересшивка, сравнение сканов,
 │                             калибровка волны глубины, пересборка карт
 ├── tests/                    автотесты без робота: .\.venv\Scripts\python.exe -m unittest discover -s tests

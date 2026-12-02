@@ -1,0 +1,108 @@
+/* Rawshan: 3D preview of a G-code toolpath (milling).
+   Needs three.js r147 as globals (vendor/three/three.min.js + OrbitControls.js).
+   Data: rawshan/processes/milling/gcode.py preview_data() --
+     {paths: [{kind: "cut"|"rapid", line, pts: [[x,y,z],...]}], bounds, cut_bounds: [[x,y,z],[x,y,z]], ...}
+   Program coordinates, mm, Z up; (0,0,0) = the program zero.
+   Use: var v = RawshanGcode3D.mount(div, data, {height: 420});
+        v.showRapids(false); v.highlightLine(12); v.resetView(); v.dispose(); */
+(function () {
+  "use strict";
+  var CUT = 0x1f6fd6, CUT_HI = 0xff7a00, RAPID = 0xd23c3c, BOX = 0x9aa3ad;
+
+  function mount(host, data, opts) {
+    opts = opts || {};
+    var W = host.clientWidth || 640, H = opts.height || 420;
+    var scene = new THREE.Scene();
+    scene.background = new THREE.Color(opts.background || 0xffffff);
+    var renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(window.devicePixelRatio || 1);
+    renderer.setSize(W, H);
+    host.innerHTML = "";
+    host.appendChild(renderer.domElement);
+
+    var lo = data.bounds ? data.bounds[0] : [0, 0, 0], hi = data.bounds ? data.bounds[1] : [10, 10, 10];
+    var size = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], 10);
+    var centre = new THREE.Vector3((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2);
+
+    var camera = new THREE.PerspectiveCamera(40, W / H, size / 1000, size * 50);
+    camera.up.set(0, 0, 1);
+    var controls = new THREE.OrbitControls(camera, renderer.domElement);
+
+    function resetView() {
+      camera.position.set(centre.x + size * 0.6, centre.y - size * 1.4, centre.z + size * 1.0);
+      controls.target.copy(centre);
+      controls.update();
+    }
+
+    // toolpath: cuts as one LineSegments, rapids as dashed LineSegments; per-source-line ranges for highlighting
+    function segs(kind) {
+      var v = [], ranges = {};
+      data.paths.forEach(function (p) {
+        if (p.kind !== kind) return;
+        var from = v.length / 3;
+        for (var i = 1; i < p.pts.length; i++) v.push.apply(v, p.pts[i - 1].concat(p.pts[i]));
+        (ranges[p.line] = ranges[p.line] || []).push([from, v.length / 3]);
+      });
+      var g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.Float32BufferAttribute(v, 3));
+      return { geom: g, ranges: ranges, n: v.length / 3 };
+    }
+    var cut = segs("cut"), rapid = segs("rapid");
+    var cutColors = new Float32Array(cut.n * 3);
+    function paintCuts(line) {
+      var c = new THREE.Color(CUT), h = new THREE.Color(CUT_HI);
+      for (var i = 0; i < cut.n; i++) { cutColors[3 * i] = c.r; cutColors[3 * i + 1] = c.g; cutColors[3 * i + 2] = c.b; }
+      (cut.ranges[line] || []).forEach(function (r) {
+        for (var i = r[0]; i < r[1]; i++) { cutColors[3 * i] = h.r; cutColors[3 * i + 1] = h.g; cutColors[3 * i + 2] = h.b; }
+      });
+      cut.geom.setAttribute("color", new THREE.BufferAttribute(cutColors, 3));
+    }
+    paintCuts(null);
+    var cutLines = new THREE.LineSegments(cut.geom, new THREE.LineBasicMaterial({ vertexColors: true }));
+    var rapidLines = new THREE.LineSegments(rapid.geom, new THREE.LineDashedMaterial({
+      color: RAPID, dashSize: size / 120, gapSize: size / 120 }));
+    rapidLines.computeLineDistances();
+    scene.add(cutLines, rapidLines);
+
+    // program zero: X red, Y green, Z blue; grid on Z = 0; box around the cuts
+    var axes = new THREE.AxesHelper(size * 0.15);
+    scene.add(axes);
+    var gsz = Math.ceil(size * 1.4 / 10) * 10;
+    var grid = new THREE.GridHelper(gsz, Math.min(60, gsz / 10), 0xc8cdd3, 0xe6e9ec);
+    grid.rotation.x = Math.PI / 2;
+    grid.position.set(centre.x, centre.y, 0);
+    scene.add(grid);
+    var cb = data.cut_bounds || data.bounds;           // grey box: around the cuts only
+    if (cb) {
+      var bg = new THREE.BoxGeometry(Math.max(cb[1][0] - cb[0][0], 0.01), Math.max(cb[1][1] - cb[0][1], 0.01),
+                                     Math.max(cb[1][2] - cb[0][2], 0.01));
+      var box = new THREE.LineSegments(new THREE.EdgesGeometry(bg), new THREE.LineBasicMaterial({ color: BOX }));
+      box.position.set((cb[0][0] + cb[1][0]) / 2, (cb[0][1] + cb[1][1]) / 2, (cb[0][2] + cb[1][2]) / 2);
+      scene.add(box);
+    }
+
+    resetView();
+    var alive = true;
+    (function loop() { if (!alive) return; requestAnimationFrame(loop); renderer.render(scene, camera); })();
+    function onResize() {
+      var w = host.clientWidth || W;
+      renderer.setSize(w, H); camera.aspect = w / H; camera.updateProjectionMatrix();
+    }
+    window.addEventListener("resize", onResize);
+
+    return {
+      showRapids: function (on) { rapidLines.visible = !!on; },
+      highlightLine: function (line) { paintCuts(line); },
+      resetView: resetView,
+      dispose: function () {
+        alive = false;
+        window.removeEventListener("resize", onResize);
+        controls.dispose(); renderer.dispose();
+        scene.traverse(function (o) { if (o.geometry) o.geometry.dispose(); if (o.material) o.material.dispose(); });
+        host.innerHTML = "";
+      }
+    };
+  }
+
+  window.RawshanGcode3D = { mount: mount };
+})();
