@@ -101,6 +101,20 @@ class MillingOnStation(unittest.TestCase):
         self.assertTrue(any(mk[3] == "bad" for mk in c["marks"]))
         self.assertIn("запускать нельзя", self.msgs(8))
 
+    def test_calibrated_tcp_is_used(self):
+        import json
+        with open(MP.store_file(), "w", encoding="utf-8") as f:     # what tcp_try.py writes
+            json.dump({"tcp_mm": [5.0, 0.0, 100.0], "tcp_at": "2026-12-02 18:30", "tcp_rms_mm": 0.3}, f)
+        self.svc.process.__init__(self.svc)                            # the process reads it on start
+        self.arm.p[:3] = (50, 0, 0)
+        self.arm.p[3:] = (180.0, 0, 0)                                 # flange down: its X stays, Z flips
+        self.run_cmd("mill_ucs_point", n=1)
+        self.assertEqual([round(v, 3) for v in self.mill()["points"][0]], [55.0, 0.0, -100.0])
+        self.assertEqual(self.mill()["tcp_at"], "2026-12-02 18:30")
+        self.run_cmd("mill_tool", length=80)                           # typing a length replaces the calibration
+        self.assertEqual(self.mill()["tcp_mm"], [0.0, 0.0, 80.0])
+        self.assertIsNone(self.mill()["tcp_at"])
+
     def test_refusals(self):
         self.run_cmd("mill_check")
         self.assertIn("сначала задайте UCS", self.msgs())

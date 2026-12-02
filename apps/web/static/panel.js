@@ -1169,7 +1169,9 @@
   function xyz(v, d) { return v ? v.map(function (c) { return c.toFixed(d == null ? 1 : d); }).join(", ") : "—"; }
   function renderMill(s, busy) {
     var m = s.milling || {}, rd = ready_(s), free = rd && !busy && !s.scan, chk = m.checking;
-    $("rs-mill-lencur").textContent = "сейчас " + (m.tool_len_mm || 0) + " мм";
+    var tc = m.tcp_mm || [0, 0, m.tool_len_mm || 0];
+    $("rs-mill-lencur").textContent = m.tcp_at ? "TCP откалиброван " + m.tcp_at.slice(5) + ": X " + tc[0].toFixed(2) +
+      " Y " + tc[1].toFixed(2) + " Z " + tc[2].toFixed(2) + " мм (±" + m.tcp_rms_mm + ")" : "сейчас " + (m.tool_len_mm || 0) + " мм";
     if (document.activeElement !== $("rs-mill-len") && $("rs-mill-len").value === "") $("rs-mill-len").value = m.tool_len_mm || 0;
     [1, 2, 3].forEach(function (n) {
       var p = (m.points || [])[n - 1], u = (m.ucs_points || [])[n - 1], b = page.querySelector('[data-mpt="' + n + '"]');

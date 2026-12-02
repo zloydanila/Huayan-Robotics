@@ -72,6 +72,7 @@ class MillingProcess(Process):
         except (OSError, ValueError):
             d = {}
         d.setdefault("tool_len_mm", 0.0)
+        d.setdefault("tcp_mm", [0.0, 0.0, float(d["tool_len_mm"])])   # tip on the flange; tcp_try.py calibrates it
         d.setdefault("ucs", {})
         return d
 
@@ -82,14 +83,19 @@ class MillingProcess(Process):
 
     @property
     def tool_len(self):
-        return float(self._store["tool_len_mm"])
+        return float(self._store["tcp_mm"][2])
+
+    @property
+    def tcp_offset(self):
+        """The tool tip in the flange frame, mm: [0, 0, length] typed in, or [x, y, z] from tcp_try.py."""
+        return [float(v) for v in self._store["tcp_mm"]]
 
     def _tcp(self):
-        return (0.0, 0.0, self.tool_len, 0.0, 0.0, 0.0)
+        return (*self.tcp_offset, 0.0, 0.0, 0.0)
 
     def _tip(self, pose):
         """Tool tip (base mm) for a flange pose."""
-        return (np.asarray(pose[:3], float) + U.rot(*pose[3:6]) @ [0.0, 0.0, self.tool_len]).tolist()
+        return (np.asarray(pose[:3], float) + U.rot(*pose[3:6]) @ np.asarray(self.tcp_offset)).tolist()
 
     def _need_arm(self):
         self.st._require_ready()
@@ -108,6 +114,9 @@ class MillingProcess(Process):
         if not 0.0 <= length <= 400.0:
             raise RuntimeError("длина инструмента: 0…400 мм")
         self._store["tool_len_mm"] = round(length, 2)
+        self._store["tcp_mm"] = [0.0, 0.0, round(length, 2)]       # typed in: on the flange axis
+        for k in ("tcp_at", "tcp_rms_mm"):
+            self._store.pop(k, None)
         self._save_store()
         self._changed()
         self.st._msg(f"Фрезеровка: длина инструмента {length:.1f} мм" +
@@ -285,7 +294,8 @@ class MillingProcess(Process):
                 live.update(ucs=[round(v, 2) for v in u], prog=[round(a - b, 2) for a, b in zip(u, self.zero)])
         j = self._job
         return dict(milling=dict(
-            tool_len_mm=self.tool_len, points=self.points, ucs=self.ucs, ucs_name=self.ucs_name, zero=self.zero,
+            tool_len_mm=self.tool_len, tcp_mm=self.tcp_offset, tcp_at=self._store.get("tcp_at"),
+            tcp_rms_mm=self._store.get("tcp_rms_mm"), points=self.points, ucs=self.ucs, ucs_name=self.ucs_name, zero=self.zero,
             ucs_points=[U.to_ucs(self.ucs, p) if (self.ucs and p) else None for p in self.points],
             saved=[dict(name=k, created=v.get("created", "")) for k, v in sorted(self._store["ucs"].items())],
             program=self.program, live=live, check=self.check,
