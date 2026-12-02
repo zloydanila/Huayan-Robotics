@@ -348,6 +348,25 @@
     '     <button class="rs-b small" data-cmd="object_table" id="rs-obj-tbtn">Запомнить стол</button></div>' +
     '    <div class="rs-row"><button class="rs-b primary wide" data-cmd="object_scan" id="rs-obj-go">Скан детали</button></div>' +
     '    <div id="rs-obj-prog" class="rs-muted"></div><div id="rs-obj-last"></div><div id="rs-obj-hist"></div></div></div>' +
+    '   <div class="rs-step" id="rs-mill-card" style="display:none"><div class="h"><span class="n">2</span>' +
+    '    <span class="t">Фрезеровка — программа G-code</span><span id="rs-mill-tag"></span></div><div class="in">' +
+    '    <div class="rs-row" style="margin-top:0"><span class="rs-muted">Режим</span><span class="rs-seg">' +
+    '     <button class="on">3-осевой</button><button disabled title="этап 2">5-осевой</button>' +
+    '     <button disabled title="этап 3">5-осевой + скан</button></span></div>' +
+    '    <div class="rs-row"><label class="rs-b primary" for="rs-mill-file">Открыть G-code…</label>' +
+    '     <input type="file" id="rs-mill-file" accept=".nc,.gcode,.ngc,.tap,.cnc,.txt" style="display:none">' +
+    '     <select class="rs-inp" id="rs-mill-list"><option value="">— загруженные ранее —</option></select></div>' +
+    '    <div id="rs-mill-sum" class="rs-muted">Программа из CAM (.nc / .gcode): постпроцессор Grbl / generic, мм, G0 G1 G2 G3. ' +
+    '     Ноль программы — угол детали сверху, Z вверх из материала.</div>' +
+    '    <div id="rs-mill-view" style="margin-top:8px"></div>' +
+    '    <div class="rs-row" id="rs-mill-ctl" style="display:none"><label class="rs-chk"><input type="checkbox" id="rs-mill-rap" checked> холостые ходы</label>' +
+    '     <span class="rs-muted">строка</span><input class="rs-inp" id="rs-mill-ln" type="number" min="1" style="flex:0 0 90px;min-width:0">' +
+    '     <button class="rs-b small" id="rs-mill-reset">Вид</button></div>' +
+    '    <div id="rs-mill-probs" style="max-height:170px;overflow:auto;font-size:12px"></div>' +
+    '    <div class="rs-row"><button class="rs-b" disabled title="следующий шаг: UCS детали по трём точкам">Задать UCS</button>' +
+    '     <button class="rs-b" disabled title="следующий шаг: кинематика всей траектории">Проверить</button>' +
+    '     <button class="rs-b primary" disabled title="после UCS и проверки">Старт</button></div>' +
+    '    <div class="rs-muted">UCS детали, проверка траектории и запуск — следующие шаги.</div></div></div>' +
     '   <div class="rs-step" id="rs-proc-card" style="display:none"><div class="h"><span class="n">2</span>' +
     '    <span class="t" id="rs-proc-title">Процесс</span><span class="rs-tag info">в разработке</span></div>' +
     '    <div class="in" id="rs-proc-in"></div></div>' +
@@ -1051,14 +1070,99 @@
     if (!wall && tab !== "scan") setTab("scan");
     $("rs-obj-card").style.display = obj ? "" : "none";
     if (obj) renderObject(s, busy, cur);
-    $("rs-proc-card").style.display = wall || obj ? "none" : "";
-    if (!wall && !obj) {
+    var mill = !!(cur && cur.name === "milling");
+    $("rs-mill-card").style.display = mill ? "" : "none";
+    if (mill && !millListed) { millListed = true; loadMillList(); }
+    $("rs-proc-card").style.display = wall || obj || mill ? "none" : "";
+    if (!wall && !obj && !mill) {
       $("rs-proc-title").textContent = cur.title;
       guard($("rs-proc-in")).innerHTML = "<div>" + esc(cur.summary) + "</div>" +
         '<div class="rs-muted" style="margin-top:6px">Своих операций у процесса пока нет. Уже работает общее для всех процессов: ' +
         "подключение, калибровка, джог, инструмент (QuickLink, взять / вернуть). Скан, план и траектории для него появятся позже.</div>";
     }
   }
+
+  // milling: load a G-code program, see it in 3D (apps/web/routes/milling.py; gcode3d.js). Needs no robot.
+  var millView = null, millLoading = null, millListed = false;
+  function loadGcode3d() {
+    if (window.RawshanGcode3D && window.THREE && THREE.OrbitControls) return Promise.resolve();
+    if (millLoading) return millLoading;
+    function one(src) {
+      return new Promise(function (ok, bad) {
+        var el = document.createElement("script");
+        el.src = "/rawshan/static/" + src; el.onload = ok; el.onerror = function () { bad(new Error(src)); };
+        document.head.appendChild(el);
+      });
+    }
+    millLoading = (window.THREE ? Promise.resolve() : one("vendor/three/three.min.js"))
+      .then(function () { return window.THREE.OrbitControls ? null : one("vendor/three/OrbitControls.js"); })
+      .then(function () { return one("gcode3d.js"); })["catch"](function (e) { millLoading = null; throw e; });
+    return millLoading;
+  }
+  function loadMillList(select) {
+    api("GET", "/milling/programs").then(function (list) {
+      var sel = $("rs-mill-list");
+      sel.innerHTML = '<option value="">— загруженные ранее —</option>' + (list || []).map(function (p) {
+        return '<option value="' + esc(p.name) + '">' + esc(p.name) + " · " + esc(p.saved_at) + "</option>";
+      }).join("");
+      if (select) sel.value = select;
+    })["catch"](function () {});
+  }
+  function millBusy(text) {
+    guard($("rs-mill-sum")).innerHTML = '<span class="rs-muted">' + esc(text) + "</span>";
+  }
+  function showMill(d) {
+    var tg = $("rs-mill-tag");
+    if (!d || d.error) {
+      guard($("rs-mill-sum")).innerHTML = '<span class="rs-err">' + esc(d ? d.error : "нет ответа") + "</span>";
+      tag(tg, "err", "ошибка");
+      return;
+    }
+    var st = d.stats || {}, b = d.cut_bounds || d.bounds;
+    tag(tg, d.ok ? "ok" : "err", d.ok ? "программа годится" : "есть ошибки");
+    guard($("rs-mill-sum")).innerHTML = "<div><b style=\"color:#fff\">" + esc(d.name) + "</b> · строк " + d.lines +
+      " · перемещений " + st.moves + "</div>" +
+      "<div>резание <b>" + st.cut_mm + "</b> мм, холостые " + st.rapid_mm + " мм, время ≈ <b>" + fmtTime(st.time_s) + "</b>" +
+      ' <span class="rs-muted">(холостые 50 мм/с)</span></div>' +
+      (b ? "<div>габарит резания: X " + b[0][0].toFixed(1) + "…" + b[1][0].toFixed(1) + ", Y " + b[0][1].toFixed(1) + "…" +
+        b[1][1].toFixed(1) + ", Z " + b[0][2].toFixed(2) + "…" + b[1][2].toFixed(2) + " мм</div>" : "") +
+      (d.thinned > 1 ? '<div class="rs-muted">длинная программа: в просмотре каждая ' + d.thinned + "-я точка</div>" : "");
+    guard($("rs-mill-probs")).innerHTML = (d.errors || []).map(function (e) {
+      return '<div class="rs-err">строка ' + e[0] + ": " + esc(e[1]) + "</div>";
+    }).join("") + (d.warnings || []).map(function (w) {
+      return '<div style="color:' + C.orange + '">строка ' + w[0] + ": " + esc(w[1]) + "</div>";
+    }).join("");
+    loadGcode3d().then(function () {
+      if (millView) millView.dispose();
+      millView = RawshanGcode3D.mount($("rs-mill-view"), d, { height: 360, background: 0xf4f6f8 });
+      millView.showRapids($("rs-mill-rap").checked);
+      $("rs-mill-ctl").style.display = "";
+    })["catch"](function () { guard($("rs-mill-view")).innerHTML = '<div class="rs-err">Не удалось открыть 3D</div>'; });
+  }
+  $("rs-mill-file").addEventListener("change", function (e) {
+    var f = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!f) return;
+    millBusy("Читаю " + f.name + "…");
+    var rd = new FileReader();
+    rd.onload = function () {
+      api("POST", "/milling/program", { name: f.name, text: String(rd.result) }).then(function (d) {
+        showMill(d);
+        if (d && !d.error) loadMillList(d.name);
+      })["catch"](function () { showMill(null); });
+    };
+    rd.onerror = function () { showMill({ error: "не удалось прочитать файл" }); };
+    rd.readAsText(f);
+  });
+  $("rs-mill-list").addEventListener("change", function (e) {
+    var n = e.target.value;
+    if (!n) return;
+    millBusy("Открываю " + n + "…");
+    api("GET", "/milling/program?name=" + encodeURIComponent(n)).then(showMill)["catch"](function () { showMill(null); });
+  });
+  $("rs-mill-rap").addEventListener("change", function (e) { if (millView) millView.showRapids(e.target.checked); });
+  $("rs-mill-ln").addEventListener("input", function (e) { if (millView) millView.highlightLine(+e.target.value); });
+  $("rs-mill-reset").addEventListener("click", function () { if (millView) millView.resetView(); });
 
   // scan of an object from all sides (service: object_table / object_scan, state.object_scan, scan.kind "object")
   var objHistKey = null, objHist = [];               // null: load the history on the first render

@@ -1,9 +1,11 @@
-"""Milling as a station process -- a placeholder: selectable on the website, does no work yet.
+"""Milling as a station process: the arm as a 3-axis mill running G-code (README.md -- the plan by steps).
+
+So far no arm commands: the panel's «Фрезеровка» section loads a G-code program and shows it in 3D through
+the web routes (apps/web/routes/milling.py -> programs.py / gcode.py), which need no robot. Next: the UCS
+of the part (ucs.py), the kinematics check of the whole path, the run itself.
 
 What the station already gives it as is: connection, camera, jog, distance / axis calibration,
 QuickLink + tool pick-up from a taught slot (the spindle is a tool), "point the camera at", safety.
-Still to decide before any code here (see README.md): what is milled, the tool and its TCP, how the
-surface is scanned, the toolpath.
 """
 from rawshan.processes.base import Process
 
@@ -11,7 +13,7 @@ from rawshan.processes.base import Process
 class MillingProcess(Process):
     name = "milling"
     title = "Фрезеровка"
-    summary = "В разработке: процесс ещё не определён"
+    summary = "3 оси по G-code: загрузка и просмотр программы (есть) → UCS, проверка, запуск (в разработке)"
     ready = False
     uses_wall_scan = False
     commands = {}

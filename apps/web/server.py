@@ -192,6 +192,8 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
     # the processes' own pages of the API (results of plastering: fill plan, walls, trajectory, report ...)
     from apps.web.routes import plaster as _plaster_routes
     _plaster_routes.register(app, _json)
+    from apps.web.routes import milling as _milling_routes
+    _milling_routes.register(app, _json)
 
     @app.get("/rawshan/api/objects")
     async def api_objects():
