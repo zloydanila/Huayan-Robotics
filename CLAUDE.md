@@ -12,7 +12,8 @@ Creality CR-Scan Ferret (Orbbec Gemini 215) на фланце промышлен
 **Робот делает несколько процессов на одном железе** (одна рука, одна камера) — пользователь
 выбирает процесс на сайте (переключатель в синей полосе панели):
 - **штукатурка стен** — работает (скан → карта высот → план слоя → траектория);
-- **фрезеровка** — заготовка, что именно фрезеруем — ещё не решено (`rawshan/processes/milling/README.md`);
+- **фрезеровка** — рука как фрезер по G-code (UCS детали, ноль, проверка кинематики, запуск); этап 1 —
+  3 оси, в разработке, план — `rawshan/processes/milling/README.md`;
 - **покраска деталей машин** — есть **автоматический скан детали со всех сторон** (`rawshan/scan/object/`,
   `docs/object_scan.md`); сама покраска — заготовка (`rawshan/processes/paint/README.md`).
 
@@ -57,7 +58,8 @@ rawshan/                      ← корень репозитория
 │   │   ├── plaster/   process.py (PlasterProcess: команда traj_dry, живой вид прогона, сверка стены,
 │   │   │              итог скана без «не стены»), fill_plan, trajectory, plumb, report, surface3d,
 │   │   │              wall_project, path_follow (мазки → маршрут камеры)
-│   │   ├── milling/   заготовка (MillingProcess), README — что решить
+│   │   ├── milling/   MillingProcess (в разработке: G-code по UCS детали), ucs.py (UCS по 3 точкам,
+│   │   │              база ↔ UCS), README — план по шагам
 │   │   └── paint/     заготовка (PaintProcess), README — чего не хватает
 │   └── station/    6  service.py — RawshanService: один поток владеет камерой и рукой; общее для всех
 │                      процессов + активный процесс (select_process). Процессы знает только через registry
@@ -67,6 +69,7 @@ rawshan/                      ← корень репозитория
 │   ├── ferret/               точность камеры (отчёт PDF, рекомендуемая дистанция 260 мм), single_shot UI,
 │   │                         live_scanner (ICP/TSDF)
 │   ├── elfin/                пробы руки, QuickLink, IK, ql.py
+│   ├── milling/              ucs_try.py — UCS на контроллере против нашего расчёта (рука не двигается)
 │   └── wall_scan/            скан стены без веба (run_wall_scan), офлайн-пересшивка, сравнение сканов,
 │                             калибровка волны глубины, пересборка карт
 ├── tests/                    автотесты без робота: .\.venv\Scripts\python.exe -m unittest discover -s tests
