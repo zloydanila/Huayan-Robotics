@@ -147,13 +147,14 @@ def ik_stroke_filter(ik, start_joints, limits=None, step_mm: float = 10.0):
 def route_check(route, ik, start_pose, start_joints, limits=None, joint_vmax=None, space=None,
                 start_speed: float = 30.0, step_mm: float = 5.0):
     """Generator like scan_region.reach_job, for any route [(pose6, speed, label)]: one IK call per
-    yield, returns dict(worst, issues=[(status, text)], calls). Straight lines, constant orientation."""
+    yield, returns dict(worst, issues=[(status, text)], calls, statuses=[(status, reason) per route item]).
+    Straight lines, constant orientation."""
     from rawshan.scan import scan_region as SR
     seed = list(start_joints)
     first = ik(tuple(start_pose), seed)
     if first is not None:
         seed = list(first)
-    issues, worst, calls = [], "ok", 1
+    issues, worst, calls, statuses = [], "ok", 1, []
     prev = tuple(start_pose)
     total = sum(max(1, math.ceil(math.dist(a[:3], b[:3]) / step_mm))
                 for a, b in zip([tuple(start_pose)] + [r[0] for r in route], [r[0] for r in route]))
@@ -186,12 +187,13 @@ def route_check(route, ik, start_pose, start_joints, limits=None, joint_vmax=Non
                     pt.flag("warn", f"суставу нужно {fr * 100:.0f}% макс. скорости")
             SR._judge(sol, limits, pt)
             seed = list(sol)
+        statuses.append((pt.status, pt.reason))
         if pt.status != "ok":
             issues.append((pt.status, f"{label} (точка {k + 1}): {pt.reason}"))
             if SR._RANK[pt.status] > SR._RANK[worst]:
                 worst = pt.status
         prev = tuple(pose)
-    return dict(worst=worst, issues=issues, calls=calls)
+    return dict(worst=worst, issues=issues, calls=calls, statuses=statuses)
 
 
 AWAY_MM = 80.0      # the known-free space reaches this much farther from the wall than the scan went (lifts, a

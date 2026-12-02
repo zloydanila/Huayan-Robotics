@@ -1,0 +1,90 @@
+"""Milling, a program as an arm route (rawshan/processes/milling/check.py) + route_check on a fake IK."""
+import math
+import unittest
+
+import numpy as np
+
+from rawshan.motion.arm_route import route_check
+from rawshan.processes.milling import check as C
+from rawshan.processes.milling import gcode as G
+from rawshan.processes.milling import ucs as U
+
+SQUARE = "G0 Z5\nG0 X0 Y0\nG1 Z-1 F600\nG1 X50\nY30\nX0\nY0\nG0 Z5\n"
+
+
+class Route(unittest.TestCase):
+    def setUp(self):
+        r = U.rot(5, -3, 30)                     # a part turned 30 deg, slightly tilted
+        o = np.array([500.0, -100.0, 120.0])
+        self.ucs = U.from_3_points(o, o + r @ [200, 0, 0], o + r @ [30, 150, 0])
+
+    def test_points_land_in_the_ucs(self):
+        route, marks, _ = C.program_route(G.parse(SQUARE), self.ucs, zero=(10, 20, 0))
+        self.assertEqual(len(route), len(marks))
+        for (pose, _, label), (line, p) in zip(route, marks):
+            back = U.to_ucs(self.ucs, pose[:3])
+            self.assertTrue(np.allclose(back, np.add(p, (10, 20, 0)), atol=1e-6), (label, back, p))
+        self.assertEqual(marks[0][0], 1)
+
+    def test_tool_points_into_the_material(self):
+        rpy = C.tool_rpy(self.ucs, current_rpy=(180, 0, 37))
+        tool_z = U.rot(*rpy)[:, 2]
+        self.assertAlmostEqual(float(tool_z @ U.rot(*self.ucs[3:])[:, 2]), -1.0, places=9)
+
+    def test_turn_follows_the_flange(self):
+        flat = U.from_3_points((0, 0, 0), (100, 0, 0), (0, 100, 0))
+        for rz in (0, 45, -120):
+            rpy = C.tool_rpy(flat, current_rpy=(180, 0, rz))
+            self.assertLess(U.axis_angle_deg((0, 0, 0, *rpy), (0, 0, 0, 180, 0, rz)), 1e-6, rz)
+
+    def test_speeds_and_thinning(self):
+        route, _, step = C.program_route(G.parse(SQUARE), self.ucs)
+        self.assertEqual({s for _, s, _ in route}, {C.RAPID_MM_S, 10.0})     # F600 = 10 mm/s
+        circle = G.parse("G0 X10 Y0\nG2 X10 Y0 I-10 J0 F600", arc_tol_mm=0.001)
+        r_full, _, _ = C.program_route(circle, self.ucs)
+        r_thin, _, step = C.program_route(circle, self.ucs, max_points=20)
+        self.assertLess(len(r_thin), len(r_full))
+        self.assertEqual(r_thin[-1][0][:3], r_full[-1][0][:3])                # the end is kept
+
+
+class FakeIk:
+    """Reachable inside a ball: joints = a smooth function of the position."""
+    def __init__(self, reach=900.0):
+        self.reach, self.calls = reach, 0
+
+    def __call__(self, pose, seed):
+        self.calls += 1
+        if math.dist(pose[:3], (0, 0, 0)) > self.reach:
+            return None
+        x, y, z = pose[:3]
+        return (math.degrees(math.atan2(y, x)), z / 10, x / 20, 0.0, 45.0, 0.0)
+
+
+def run(job):
+    try:
+        while True:
+            next(job)
+    except StopIteration as e:
+        return e.value
+
+
+class Check(unittest.TestCase):
+    def test_reachable_program_is_green(self):
+        ucs = U.from_3_points((400, 0, 100), (600, 0, 100), (400, 200, 100))
+        route, marks, step = C.program_route(G.parse(SQUARE), ucs)
+        rep = run(route_check(route, FakeIk(), route[0][0], (0,) * 6, step_mm=step))
+        self.assertEqual(rep["worst"], "ok", rep["issues"])
+        self.assertEqual(len(rep["statuses"]), len(route))
+
+    def test_out_of_reach_is_red_with_the_line(self):
+        ucs = U.from_3_points((850, 0, 100), (1050, 0, 100), (850, 200, 100))   # X50 goes beyond 900 mm
+        route, marks, step = C.program_route(G.parse(SQUARE), ucs)
+        rep = run(route_check(route, FakeIk(), route[0][0], (0,) * 6, step_mm=step))
+        self.assertEqual(rep["worst"], "bad")
+        bad = [marks[i][0] for i, (st, _) in enumerate(rep["statuses"]) if st == "bad"]
+        self.assertIn(4, bad)                                                    # "G1 X50" is line 4
+        self.assertIn("строка 4", rep["issues"][0][1])
+
+
+if __name__ == "__main__":
+    unittest.main()

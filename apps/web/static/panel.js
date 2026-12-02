@@ -363,10 +363,33 @@
     '     <span class="rs-muted">строка</span><input class="rs-inp" id="rs-mill-ln" type="number" min="1" style="flex:0 0 90px;min-width:0">' +
     '     <button class="rs-b small" id="rs-mill-reset">Вид</button></div>' +
     '    <div id="rs-mill-probs" style="max-height:170px;overflow:auto;font-size:12px"></div>' +
-    '    <div class="rs-row"><button class="rs-b" disabled title="следующий шаг: UCS детали по трём точкам">Задать UCS</button>' +
-    '     <button class="rs-b" disabled title="следующий шаг: кинематика всей траектории">Проверить</button>' +
-    '     <button class="rs-b primary" disabled title="после UCS и проверки">Старт</button></div>' +
-    '    <div class="rs-muted">UCS детали, проверка траектории и запуск — следующие шаги.</div></div></div>' +
+    '    <details class="rs-more" id="rs-mill-ucsbox" open><summary>UCS детали — система координат по трём точкам</summary>' +
+    '     <div class="rs-row"><span class="rs-muted">Длина инструмента</span>' +
+    '      <input class="rs-inp" id="rs-mill-len" type="number" min="0" max="400" step="0.1" style="flex:0 0 90px;min-width:0">' +
+    '      <span class="rs-muted">мм от фланца</span><button class="rs-b small" id="rs-mill-lenset">Задать</button>' +
+    '      <span class="rs-muted" id="rs-mill-lencur"></span></div>' +
+    '     <div class="rs-muted" style="margin:4px 0">Подведите кончик инструмента джогом к точке и нажмите её кнопку. ' +
+    '      1 — угол детали (начало), 2 — вдоль края (это +X), 3 — по другому краю или в стороне (+Y). Точки — в 10–30 см друг от друга.</div>' +
+    '     <div class="rs-cbtn" style="margin-bottom:6px"><button class="rs-b" data-mpt="1">Точка 1<small id="rs-mpt1">не задана</small></button>' +
+    '      <button class="rs-b" data-mpt="2">Точка 2<small id="rs-mpt2">не задана</small></button>' +
+    '      <button class="rs-b" data-mpt="3">Точка 3<small id="rs-mpt3">не задана</small></button></div>' +
+    '     <div class="rs-row"><button class="rs-b primary" data-cmd="mill_ucs_compute" id="rs-mill-calc">Посчитать UCS</button>' +
+    '      <span id="rs-mill-ucs" class="rs-muted">UCS не задан</span></div>' +
+    '     <div class="rs-row"><span class="rs-muted">Сейчас в UCS:</span><b id="rs-mill-live" style="color:#fff">—</b>' +
+    '      <span class="rs-muted" id="rs-mill-liveh"></span></div>' +
+    '     <div class="rs-row"><span class="rs-muted">Ноль программы:</span><span id="rs-mill-zero">—</span><span style="flex:1"></span>' +
+    '      <button class="rs-b small" data-cmd="mill_zero_here" id="rs-mill-zh" title="кончик инструмента сейчас = X0 Y0 Z0 программы">Ноль здесь</button>' +
+    '      <button class="rs-b small" data-cmd="mill_zero_reset" id="rs-mill-zr">Ноль = точка 1</button></div>' +
+    '     <div class="rs-row"><input class="rs-inp" id="rs-mill-uname" placeholder="Имя, напр. «Стол 1»" maxlength="40">' +
+    '      <button class="rs-b small" id="rs-mill-usave">Сохранить UCS</button></div>' +
+    '     <div class="rs-row"><select class="rs-inp" id="rs-mill-ulist"><option value="">— сохранённые UCS —</option></select>' +
+    '      <button class="rs-b small" id="rs-mill-uload">Загрузить</button><button class="rs-b small" id="rs-mill-udel">Удалить</button></div>' +
+    '    </details>' +
+    '    <div class="rs-row" style="margin-top:10px"><button class="rs-b warn" data-cmd="mill_check" id="rs-mill-check" ' +
+    '      title="вся траектория через кинематику контроллера: сингулярности, недосягаемость, пределы суставов. Рука не двигается">Проверить</button>' +
+    '     <button class="rs-b small" data-cmd="mill_check_cancel" id="rs-mill-ccancel" style="display:none">Остановить</button>' +
+    '     <button class="rs-b primary" disabled title="следующий шаг">Старт</button><span class="rs-muted" id="rs-mill-cwhy"></span></div>' +
+    '    <div id="rs-mill-cres" style="font-size:13px"></div></div></div>' +
     '   <div class="rs-step" id="rs-proc-card" style="display:none"><div class="h"><span class="n">2</span>' +
     '    <span class="t" id="rs-proc-title">Процесс</span><span class="rs-tag info">в разработке</span></div>' +
     '    <div class="in" id="rs-proc-in"></div></div>' +
@@ -1073,6 +1096,7 @@
     var mill = !!(cur && cur.name === "milling");
     $("rs-mill-card").style.display = mill ? "" : "none";
     if (mill && !millListed) { millListed = true; loadMillList(); }
+    if (mill) renderMill(s, busy);
     $("rs-proc-card").style.display = wall || obj || mill ? "none" : "";
     if (!wall && !obj && !mill) {
       $("rs-proc-title").textContent = cur.title;
@@ -1118,6 +1142,7 @@
       tag(tg, "err", "ошибка");
       return;
     }
+    send("mill_program", { program: d.name }, true);
     var st = d.stats || {}, b = d.cut_bounds || d.bounds;
     tag(tg, d.ok ? "ok" : "err", d.ok ? "программа годится" : "есть ошибки");
     guard($("rs-mill-sum")).innerHTML = "<div><b style=\"color:#fff\">" + esc(d.name) + "</b> · строк " + d.lines +
@@ -1135,10 +1160,72 @@
     loadGcode3d().then(function () {
       if (millView) millView.dispose();
       millView = RawshanGcode3D.mount($("rs-mill-view"), d, { height: 360, background: 0xf4f6f8 });
+      millShown = d.name; millMarksKey = "";
       millView.showRapids($("rs-mill-rap").checked);
       $("rs-mill-ctl").style.display = "";
     })["catch"](function () { guard($("rs-mill-view")).innerHTML = '<div class="rs-err">Не удалось открыть 3D</div>'; });
   }
+  var millShown = "", millMarksKey = "", millUcsKey = "";
+  function xyz(v, d) { return v ? v.map(function (c) { return c.toFixed(d == null ? 1 : d); }).join(", ") : "—"; }
+  function renderMill(s, busy) {
+    var m = s.milling || {}, rd = ready_(s), free = rd && !busy && !s.scan, chk = m.checking;
+    $("rs-mill-lencur").textContent = "сейчас " + (m.tool_len_mm || 0) + " мм";
+    if (document.activeElement !== $("rs-mill-len") && $("rs-mill-len").value === "") $("rs-mill-len").value = m.tool_len_mm || 0;
+    [1, 2, 3].forEach(function (n) {
+      var p = (m.points || [])[n - 1], u = (m.ucs_points || [])[n - 1], b = page.querySelector('[data-mpt="' + n + '"]');
+      b.disabled = !free;
+      b.className = "rs-b" + (p ? " success" : "");
+      $("rs-mpt" + n).textContent = !p ? "не задана" : u ? "UCS: " + xyz(u) : "база: " + xyz(p, 0);
+    });
+    $("rs-mill-calc").disabled = !(m.points && m.points.every(Boolean));
+    guard($("rs-mill-ucs")).innerHTML = m.ucs ? '<span class="rs-tag ok">UCS установлен' + (m.ucs_name ? ": " + esc(m.ucs_name) : "") +
+      "</span> начало " + xyz(m.ucs.slice(0, 3), 0) + " мм, углы " + xyz(m.ucs.slice(3), 1) + "°" : "UCS не задан";
+    var lv = m.live;
+    $("rs-mill-live").textContent = lv && lv.ucs ? "X " + lv.ucs[0].toFixed(1) + "  Y " + lv.ucs[1].toFixed(1) + "  Z " + lv.ucs[2].toFixed(1) : "—";
+    $("rs-mill-liveh").textContent = lv && lv.prog ? "от нуля программы: " + xyz(lv.prog) : lv && lv.base ? "база: " + xyz(lv.base) : "";
+    $("rs-mill-zero").textContent = m.ucs ? "X " + m.zero[0].toFixed(1) + "  Y " + m.zero[1].toFixed(1) + "  Z " + m.zero[2].toFixed(1) + " мм в UCS" : "—";
+    $("rs-mill-zh").disabled = !free || !m.ucs;
+    $("rs-mill-zr").disabled = !m.ucs;
+    $("rs-mill-usave").disabled = !m.ucs;
+    var key = (m.saved || []).map(function (u) { return u.name; }).join("|");
+    if (key !== millUcsKey) {
+      millUcsKey = key;
+      $("rs-mill-ulist").innerHTML = '<option value="">— сохранённые UCS —</option>' + (m.saved || []).map(function (u) {
+        return '<option value="' + esc(u.name) + '">' + esc(u.name) + " · " + esc(u.created) + "</option>";
+      }).join("");
+    }
+    // check
+    var why = !rd ? "подключите робота" : !m.ucs ? "задайте UCS" : !m.program ? "откройте программу" : busy || s.scan ? "рука занята" : "";
+    $("rs-mill-check").disabled = !!why || !!chk;
+    $("rs-mill-cwhy").textContent = chk ? "" : why;
+    $("rs-mill-ccancel").style.display = chk ? "" : "none";
+    var c = m.check, h = "";
+    if (chk) h = '<div class="rs-muted">Проверяю «' + esc(chk.program) + "»… " + chk.pct + "%</div>" + bar(chk.pct);
+    else if (c && c.program === m.program) {
+      var col = c.worst === "ok" ? C.green : c.worst === "warn" ? C.orange : C.red;
+      h = '<div style="color:' + col + '">' + (c.worst === "ok" ? "Проверка: вся траектория в порядке ✓" :
+        "Проверка: красных " + c.counts.bad + ", жёлтых " + c.counts.warn + (c.worst === "bad" ? " — запускать нельзя" : "")) +
+        '</div><div class="rs-muted">' + c.calls + " расчётов кинематики за " + c.seconds + " с. На просмотре: красные точки — нельзя, " +
+        "жёлтые — близко к пределу.</div>" + (c.issues || []).map(function (it) {
+          return '<div style="color:' + (it[0] === "bad" ? C.red : C.orange) + '">' + esc(it[1]) + "</div>";
+        }).join("") + (c.n_issues > (c.issues || []).length ? '<div class="rs-muted">… и ещё ' + (c.n_issues - c.issues.length) + "</div>" : "");
+    }
+    guard($("rs-mill-cres")).innerHTML = h;
+    var mk = c && c.program === millShown ? c.program + "/" + c.seconds + "/" + c.marks.length : "";
+    if (millView && mk !== millMarksKey) { millMarksKey = mk; millView.setMarks(mk ? c.marks : null); }
+  }
+  root.addEventListener("click", function (e) {
+    var b = e.target.closest("[data-mpt]");
+    if (b && !b.disabled) send("mill_ucs_point", { n: +b.getAttribute("data-mpt") });
+    if (e.target.closest("#rs-mill-lenset")) send("mill_tool", { length: +$("rs-mill-len").value || 0 });
+    if (e.target.closest("#rs-mill-usave")) {
+      var nm = $("rs-mill-uname").value.trim();
+      if (nm) { send("mill_ucs_save", { ucs: nm }); $("rs-mill-uname").value = ""; }
+    }
+    if (e.target.closest("#rs-mill-uload") && $("rs-mill-ulist").value) send("mill_ucs_load", { ucs: $("rs-mill-ulist").value });
+    if (e.target.closest("#rs-mill-udel") && $("rs-mill-ulist").value &&
+        window.confirm("Удалить UCS «" + $("rs-mill-ulist").value + "» из списка?")) send("mill_ucs_delete", { ucs: $("rs-mill-ulist").value });
+  });
   $("rs-mill-file").addEventListener("change", function (e) {
     var f = e.target.files && e.target.files[0];
     e.target.value = "";

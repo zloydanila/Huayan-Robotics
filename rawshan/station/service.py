@@ -612,7 +612,7 @@ class RawshanService:
         if r is None:
             if self._area is not None:
                 self._area_tick()
-            else:
+            elif not self._process_idle_tick():
                 self._live_tick()
             return
         if r["plan"] is not self._plan:
@@ -635,6 +635,14 @@ class RawshanService:
         except ElfinError as e:   # a failed calculation is not a robot fault: the arm is not moving for it
             self._reach = None
             self._msg(f"Проверка досягаемости прервана: {e}", "warn")
+
+    def _process_idle_tick(self) -> bool:
+        """The active process's own calculation (Process.idle_tick); an error there never stops the loop."""
+        try:
+            return bool(self.process.idle_tick())
+        except Exception:
+            log.exception("process %s idle_tick failed", self.process.name)
+            return False
 
     def _live_tick(self):
         if self.wall_cal.x is None or self.wall_cal.y is None or self.arm is None:

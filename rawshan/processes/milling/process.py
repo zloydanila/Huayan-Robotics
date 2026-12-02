@@ -1,19 +1,285 @@
 """Milling as a station process: the arm as a 3-axis mill running G-code (README.md -- the plan by steps).
 
-So far no arm commands: the panel's «Фрезеровка» section loads a G-code program and shows it in 3D through
-the web routes (apps/web/routes/milling.py -> programs.py / gcode.py), which need no robot. Next: the UCS
-of the part (ucs.py), the kinematics check of the whole path, the run itself.
+Now: the UCS of the part from three touched points (ucs.py), the program zero in it, the tool length, and
+«Проверить» -- the loaded program (programs.py) as an arm route through the controller's inverse
+kinematics (check.py + rawshan/motion/arm_route.route_check), run in small portions from the control loop
+(idle_tick: the arm stands still, the controller connection belongs to that thread). Loading and the 3D
+preview are web routes (apps/web/routes/milling.py) and need no robot. Next: the run itself.
 
 What the station already gives it as is: connection, camera, jog, distance / axis calibration,
 QuickLink + tool pick-up from a taught slot (the spindle is a tool), "point the camera at", safety.
 """
+import json
+import os
+import re
+import time
+
+import numpy as np
+
+from rawshan.core import paths as _paths
 from rawshan.processes.base import Process
+from rawshan.processes.milling import check as C
+from rawshan.processes.milling import gcode as G
+from rawshan.processes.milling import programs as P
+from rawshan.processes.milling import ucs as U
+
+CHECK_CALLS_PER_TICK = 20
+MAX_MARKS = 3000                     # flagged points sent to the panel's 3D view
+_UCS_NAME = re.compile(r"^[\w\- .Ѐ-ӿ]{1,40}$")
+
+
+def store_file():
+    return _paths.calib_file("milling.json")      # learnt at this robot place: not in git
 
 
 class MillingProcess(Process):
     name = "milling"
     title = "Фрезеровка"
-    summary = "3 оси по G-code: загрузка и просмотр программы (есть) → UCS, проверка, запуск (в разработке)"
+    summary = "3 оси по G-code: программа и просмотр, UCS детали, проверка траектории (есть) → запуск (в разработке)"
     ready = False
     uses_wall_scan = False
-    commands = {}
+    commands = {
+        "mill_tool": {"length"},             # tool length along the flange Z, mm (0 = the flange itself)
+        "mill_ucs_point": {"n"},              # 1, 2, 3: the tool tip here is point n
+        "mill_ucs_compute": set(),
+        "mill_ucs_save": {"ucs"},             # (not "name": the station's command() takes that itself)
+        "mill_ucs_load": {"ucs"},
+        "mill_ucs_delete": {"ucs"},
+        "mill_zero_here": set(),              # program zero = the tool tip here (in the UCS)
+        "mill_zero_reset": set(),             # program zero = the UCS origin (point 1)
+        "mill_program": {"program"},          # the program to check / run
+        "mill_check": set(),
+        "mill_check_cancel": set(),
+    }
+
+    def __init__(self, station):
+        super().__init__(station)
+        self.points = [None, None, None]      # tool tip, base mm
+        self.ucs = None                       # [x, y, z, rx, ry, rz]
+        self.ucs_name = ""
+        self.zero = [0.0, 0.0, 0.0]           # program zero in the UCS
+        self.program = ""
+        self._job = None                      # the running check
+        self.check = None                     # the last check's report
+        self._store = self._load_store()
+
+    # --- stored: tool length + named UCS ------------------------------------------------------------
+
+    def _load_store(self):
+        try:
+            with open(store_file(), encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            d = {}
+        d.setdefault("tool_len_mm", 0.0)
+        d.setdefault("ucs", {})
+        return d
+
+    def _save_store(self):
+        os.makedirs(os.path.dirname(store_file()), exist_ok=True)
+        with open(store_file(), "w", encoding="utf-8") as f:
+            json.dump(self._store, f, ensure_ascii=False, indent=1)
+
+    @property
+    def tool_len(self):
+        return float(self._store["tool_len_mm"])
+
+    def _tcp(self):
+        return (0.0, 0.0, self.tool_len, 0.0, 0.0, 0.0)
+
+    def _tip(self, pose):
+        """Tool tip (base mm) for a flange pose."""
+        return (np.asarray(pose[:3], float) + U.rot(*pose[3:6]) @ [0.0, 0.0, self.tool_len]).tolist()
+
+    def _need_arm(self):
+        self.st._require_ready()
+        if self.st._arm_moving():
+            raise RuntimeError("рука в движении -- сначала остановите её")
+
+    def _changed(self):
+        """UCS / zero / tool / program changed: the last check no longer holds."""
+        self.cmd_mill_check_cancel(quiet=True)
+        self.check = None
+
+    # --- commands -------------------------------------------------------------------------------------
+
+    def cmd_mill_tool(self, length=0.0):
+        length = float(length)
+        if not 0.0 <= length <= 400.0:
+            raise RuntimeError("длина инструмента: 0…400 мм")
+        self._store["tool_len_mm"] = round(length, 2)
+        self._save_store()
+        self._changed()
+        self.st._msg(f"Фрезеровка: длина инструмента {length:.1f} мм" +
+                     (" -- точки UCS снимите заново" if any(self.points) else ""))
+
+    def cmd_mill_ucs_point(self, n=1):
+        n = int(n)
+        if n not in (1, 2, 3):
+            raise RuntimeError("точка 1, 2 или 3")
+        self._need_arm()
+        tip = self._tip(self.st.arm.read_tcp_pose().as_tuple())
+        self.points[n - 1] = [round(v, 3) for v in tip]
+        self.st._msg(f"UCS: точка {n} = ({tip[0]:.1f}, {tip[1]:.1f}, {tip[2]:.1f}) мм")
+
+    def cmd_mill_ucs_compute(self):
+        if any(p is None for p in self.points):
+            raise RuntimeError("нужны все три точки")
+        try:
+            u = U.from_3_points(*self.points)
+        except U.UcsError as e:
+            raise RuntimeError(str(e))
+        self.ucs, self.ucs_name, self.zero = [round(v, 4) for v in u], "", [0.0, 0.0, 0.0]
+        self._changed()
+        p2, p3 = U.to_ucs(u, self.points[1]), U.to_ucs(u, self.points[2])
+        self.st._msg(f"UCS установлен: начало в точке 1, X вдоль 1→2 ({p2[0]:.1f} мм), точка 3 на Y {p3[1]:.1f} мм. "
+                     "Ноль программы — в точке 1")
+
+    def cmd_mill_ucs_save(self, ucs=""):
+        name = str(ucs).strip()
+        if not _UCS_NAME.match(name):
+            raise RuntimeError("имя UCS: буквы, цифры, пробел, _ - (до 40)")
+        if self.ucs is None:
+            raise RuntimeError("UCS не задан")
+        self._store["ucs"][name] = dict(pose=self.ucs, points=self.points, zero=self.zero,
+                                        created=time.strftime("%Y-%m-%d %H:%M"))
+        self._save_store()
+        self.ucs_name = name
+        self.st._msg(f"UCS «{name}» сохранён")
+
+    def cmd_mill_ucs_load(self, ucs=""):
+        name = str(ucs)
+        d = self._store["ucs"].get(name)
+        if d is None:
+            raise RuntimeError(f"нет UCS «{name}»")
+        self.ucs, self.ucs_name = list(d["pose"]), str(name)
+        self.points = [list(p) if p else None for p in d.get("points", [None] * 3)]
+        self.zero = list(d.get("zero", [0.0, 0.0, 0.0]))
+        self._changed()
+        self.st._msg(f"UCS «{name}» загружен (от {d.get('created', '?')}). Проверьте: поводите руку -- "
+                     "координаты в UCS должны совпасть с деталью")
+
+    def cmd_mill_ucs_delete(self, ucs=""):
+        name = str(ucs)
+        if self._store["ucs"].pop(name, None) is None:
+            raise RuntimeError(f"нет UCS «{name}»")
+        self._save_store()
+        if self.ucs_name == name:
+            self.ucs_name = ""
+        self.st._msg(f"UCS «{name}» удалён из списка")
+
+    def cmd_mill_zero_here(self):
+        if self.ucs is None:
+            raise RuntimeError("сначала UCS")
+        self._need_arm()
+        self.zero = [round(v, 3) for v in U.to_ucs(self.ucs, self._tip(self.st.arm.read_tcp_pose().as_tuple()))]
+        self._changed()
+        self.st._msg("Ноль программы: X {:.1f}, Y {:.1f}, Z {:.1f} мм в UCS".format(*self.zero))
+
+    def cmd_mill_zero_reset(self):
+        self.zero = [0.0, 0.0, 0.0]
+        self._changed()
+        self.st._msg("Ноль программы — начало UCS (точка 1)")
+
+    def cmd_mill_program(self, program=""):
+        name = str(program)
+        if name:
+            try:
+                P.clean_name(name)
+            except P.ProgramError as e:
+                raise RuntimeError(str(e))
+        if name != self.program:
+            self.program = name
+            self._changed()
+
+    def cmd_mill_check(self):
+        from rawshan.motion.arm_route import route_check
+        if self.ucs is None:
+            raise RuntimeError("сначала задайте UCS детали")
+        if not self.program:
+            raise RuntimeError("откройте программу")
+        self._need_arm()
+        try:
+            prog = G.parse(P.load_text(self.program))
+        except P.ProgramError as e:
+            raise RuntimeError(str(e))
+        if not prog.ok:
+            raise RuntimeError(f"в программе ошибки ({len(prog.errors)}), первая -- строка {prog.errors[0][0]}: "
+                               f"{prog.errors[0][1]}")
+        if not prog.moves:
+            raise RuntimeError("в программе нет перемещений")
+        arm = self.st.arm
+        pose = arm.read_tcp_pose().as_tuple()
+        rpy = C.tool_rpy(self.ucs, pose[3:6])
+        route, marks, step = C.program_route(prog, self.ucs, self.zero, rpy)
+        tcp = self._tcp()
+        start = (*self._tip(pose), *pose[3:6])
+        job = route_check(route, lambda p, seed: arm.inverse_kin(p, seed, tcp), start, arm.read_joint_pose(),
+                          self.st._joint_limits, self.st._joint_vmax, self.st._space, step_mm=step)
+        self._job = dict(job=job, marks=marks, done=0, total=0, t0=time.monotonic(), program=self.program,
+                         points=len(route))
+        self.check = None
+        self.st._msg(f"Проверяю «{self.program}»: {len(route)} точек, шаг {step:.0f} мм, через кинематику "
+                     "контроллера (рука не двигается)")
+
+    def cmd_mill_check_cancel(self, quiet=False):
+        if self._job is not None:
+            self._job = None
+            if not quiet:
+                self.st._msg("Проверка остановлена")
+
+    # --- station hooks ----------------------------------------------------------------------------------
+
+    def on_deselect(self):
+        self._job = None
+
+    def idle_tick(self) -> bool:
+        j = self._job
+        if j is None:
+            return False
+        try:
+            for _ in range(CHECK_CALLS_PER_TICK):
+                j["done"], j["total"] = next(j["job"])
+        except StopIteration as stop:
+            self._job = None
+            self._finish(j, stop.value)
+        except Exception as e:   # a failed calculation is not a robot fault: the arm is not moving for it
+            self._job = None
+            self.st._msg(f"Проверка прервана: {e}", "warn")
+        return True
+
+    def _finish(self, j, rep):
+        sts = rep.get("statuses", [])
+        counts = dict(ok=0, warn=0, bad=0)
+        marks = []
+        for (line, p), (st, why) in zip(j["marks"], sts):
+            counts[st] = counts.get(st, 0) + 1
+            if st != "ok" and len(marks) < MAX_MARKS:
+                marks.append([*p, st, line])
+        unchecked = len(j["marks"]) - len(sts)
+        self.check = dict(program=j["program"], worst=rep["worst"], counts=counts, issues=rep["issues"][:12],
+                          n_issues=len(rep["issues"]), marks=marks, calls=rep.get("calls", 0),
+                          seconds=round(time.monotonic() - j["t0"], 1), unchecked=max(0, unchecked))
+        text = {"ok": "все точки в порядке", "warn": f"жёлтых {counts['warn']} (близко к пределу)",
+                "bad": f"красных {counts['bad']}, жёлтых {counts['warn']} -- запускать нельзя"}[rep["worst"]]
+        self.st._msg(f"Проверка «{j['program']}»: {text}", "info" if rep["worst"] == "ok" else "warn")
+        for st, t in rep["issues"][:5]:
+            self.st._msg(("Красное: " if st == "bad" else "Жёлтое: ") + t, "warn")
+
+    def snapshot(self) -> dict:
+        live = None
+        pose = getattr(self.st, "_last_pose", None)
+        if pose is not None:
+            tip = self._tip(pose)
+            live = dict(base=[round(v, 2) for v in tip])
+            if self.ucs is not None:
+                u = U.to_ucs(self.ucs, tip)
+                live.update(ucs=[round(v, 2) for v in u], prog=[round(a - b, 2) for a, b in zip(u, self.zero)])
+        j = self._job
+        return dict(milling=dict(
+            tool_len_mm=self.tool_len, points=self.points, ucs=self.ucs, ucs_name=self.ucs_name, zero=self.zero,
+            ucs_points=[U.to_ucs(self.ucs, p) if (self.ucs and p) else None for p in self.points],
+            saved=[dict(name=k, created=v.get("created", "")) for k, v in sorted(self._store["ucs"].items())],
+            program=self.program, live=live, check=self.check,
+            checking=None if j is None else dict(program=j["program"], done=j["done"], total=j["total"],
+                                                 pct=round(100 * j["done"] / j["total"]) if j["total"] else 0)))

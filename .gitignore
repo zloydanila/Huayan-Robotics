@@ -25,6 +25,7 @@ calib/saved_calibration.json
 calib/aim_correction.json
 calib/point_checks.json
 calib/tool_slots.json
+calib/milling.json
 calib/hand_eye_*.json
 
 # Old layout (before 2026-12-02) -- rawshan.core.migrate moves it to data/ and calib/

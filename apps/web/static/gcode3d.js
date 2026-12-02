@@ -4,7 +4,7 @@
      {paths: [{kind: "cut"|"rapid", line, pts: [[x,y,z],...]}], bounds, cut_bounds: [[x,y,z],[x,y,z]], ...}
    Program coordinates, mm, Z up; (0,0,0) = the program zero.
    Use: var v = RawshanGcode3D.mount(div, data, {height: 420});
-        v.showRapids(false); v.highlightLine(12); v.resetView(); v.dispose(); */
+        v.showRapids(false); v.highlightLine(12); v.setMarks([[x,y,z,"bad"|"warn",line],...]); v.resetView(); v.dispose(); */
 (function () {
   "use strict";
   var CUT = 0x1f6fd6, CUT_HI = 0xff7a00, RAPID = 0xd23c3c, BOX = 0x9aa3ad;
@@ -90,7 +90,28 @@
     }
     window.addEventListener("resize", onResize);
 
+    // check result: flagged points (red = cannot, yellow = close to a limit) on top of the path
+    var marks = null;
+    function setMarks(list) {
+      if (marks) { scene.remove(marks); marks.geometry.dispose(); marks.material.dispose(); marks = null; }
+      if (!list || !list.length) return;
+      var pos = [], col = [], red = new THREE.Color(0xe0182d), yel = new THREE.Color(0xf0a000);
+      list.forEach(function (m) {
+        pos.push(m[0], m[1], m[2]);
+        var c = m[3] === "bad" ? red : yel;
+        col.push(c.r, c.g, c.b);
+      });
+      var g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+      g.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
+      marks = new THREE.Points(g, new THREE.PointsMaterial({ size: 7, sizeAttenuation: false, vertexColors: true,
+                                                              depthTest: false }));
+      marks.renderOrder = 10;
+      scene.add(marks);
+    }
+
     return {
+      setMarks: setMarks,
       showRapids: function (on) { rapidLines.visible = !!on; },
       highlightLine: function (line) { paintCuts(line); },
       resetView: resetView,

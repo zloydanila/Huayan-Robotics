@@ -1,0 +1,109 @@
+"""Milling on the station (fake arm + camera): UCS from three points, program zero, tool length, and
+«Проверить» -- the program through the (fake) inverse kinematics from the control loop (~10 s)."""
+import os
+import tempfile
+import time
+import unittest
+
+import fakes
+from rawshan.core import paths
+from rawshan.processes.milling import process as MP
+from rawshan.processes.milling import programs as P
+
+SQUARE = "G21 G90\nG0 Z5\nG0 X0 Y0\nG1 Z-1 F600\nG1 X50\nY30\nX0\nY0\nG0 Z5\nM30\n"
+
+
+class MillingOnStation(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self._old = paths.MILLING_DIR, MP.store_file
+        paths.MILLING_DIR = os.path.join(tmp, "milling")          # never the robot's own data / calib
+        MP.store_file = lambda: os.path.join(tmp, "milling.json")
+        self.svc, self.arm = fakes.make_service(calibrated=True)
+        self.run_cmd("select_process", process="milling")
+        P.save("sq.nc", SQUARE)
+
+    def tearDown(self):
+        self.svc.shutdown()
+        paths.MILLING_DIR, MP.store_file = self._old
+
+    def run_cmd(self, _cmd, **kw):
+        self.svc.command(_cmd, **kw)
+        time.sleep(0.3)
+
+    def msgs(self, n=4):
+        return " | ".join(fakes.last_messages(self.svc, n))
+
+    def mill(self):
+        return self.svc.snapshot()["milling"]
+
+    def touch(self, n, xyz):
+        self.arm.p[:3] = xyz
+        self.arm.p[3:] = 0.0
+        self.run_cmd("mill_ucs_point", n=n)
+
+    def teach(self, origin_x=50.0):
+        self.touch(1, (origin_x, 0, 0))
+        self.touch(2, (origin_x + 100, 0, 0))
+        self.touch(3, (origin_x, 100, 0))
+        self.run_cmd("mill_ucs_compute")
+
+    def test_ucs_zero_save_load(self):
+        self.teach()
+        m = self.mill()
+        self.assertIn("UCS установлен", self.msgs())
+        self.assertAlmostEqual(m["ucs_points"][1][0], 100.0, places=3)
+        self.arm.p[:3] = (60, 20, 5)
+        time.sleep(0.3)
+        self.assertEqual([round(v) for v in self.mill()["live"]["ucs"]], [10, 20, 5])
+        self.run_cmd("mill_zero_here")
+        self.assertEqual([round(v) for v in self.mill()["zero"]], [10, 20, 5])
+        self.run_cmd("mill_ucs_save", ucs="стол 1")
+        self.run_cmd("mill_zero_reset")
+        self.run_cmd("mill_ucs_load", ucs="стол 1")
+        m = self.mill()
+        self.assertEqual(m["ucs_name"], "стол 1")
+        self.assertEqual([round(v) for v in m["zero"]], [10, 20, 5])
+        self.assertEqual([s["name"] for s in m["saved"]], ["стол 1"])
+
+    def test_tool_length_moves_the_tip(self):
+        self.run_cmd("mill_tool", length=100)
+        self.arm.p[:3] = (50, 0, 0)
+        self.arm.p[3:] = (180.0, 0, 0)          # flange Z pointing down
+        self.run_cmd("mill_ucs_point", n=1)
+        self.assertAlmostEqual(self.mill()["points"][0][2], -100.0, places=3)
+
+    def test_check_green_then_red(self):
+        self.teach()
+        self.run_cmd("mill_program", program="sq.nc")
+        self.run_cmd("mill_check")
+        self.assertTrue(fakes.wait_for(lambda: self.mill()["check"] is not None, 20, self.svc), self.msgs())
+        c = self.mill()["check"]
+        self.assertEqual(c["worst"], "ok", c["issues"])
+        self.assertIn("все точки в порядке", self.msgs())
+        # far out: the square's X50 leaves the fake arm's 1500 mm reach
+        self.teach(origin_x=1470.0)
+        self.assertIsNone(self.mill()["check"])                         # a new UCS drops the old result
+        self.run_cmd("mill_check")
+        self.assertTrue(fakes.wait_for(lambda: self.mill()["check"] is not None, 20, self.svc), self.msgs())
+        c = self.mill()["check"]
+        self.assertEqual(c["worst"], "bad")
+        self.assertTrue(any(mk[3] == "bad" for mk in c["marks"]))
+        self.assertIn("запускать нельзя", self.msgs(8))
+
+    def test_refusals(self):
+        self.run_cmd("mill_check")
+        self.assertIn("сначала задайте UCS", self.msgs())
+        self.teach()
+        self.run_cmd("mill_check")
+        self.assertIn("откройте программу", self.msgs())
+        P.save("bad.nc", "G1 X10\n")
+        self.run_cmd("mill_program", program="bad.nc")
+        self.run_cmd("mill_check")
+        self.assertIn("в программе ошибки", self.msgs())
+        self.run_cmd("mill_ucs_point", n=7)
+        self.assertIn("точка 1, 2 или 3", self.msgs())
+
+
+if __name__ == "__main__":
+    unittest.main()

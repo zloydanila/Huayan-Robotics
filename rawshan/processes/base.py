@@ -56,6 +56,13 @@ class Process:
     def draw_overlay(self, color_bgr):
         """Draw on the colour preview (in place). Errors are caught and logged by the station."""
 
+    def idle_tick(self) -> bool:
+        """From the control loop while no arm job and no station calculation runs (the arm stands still):
+        advance a calculation of the process by a little -- e.g. a few inverse-kinematics calls of a path
+        check (the controller connection belongs to this thread). True = busy now (the station then skips
+        its own live probe this tick)."""
+        return False
+
     def before_route_step(self, job: dict) -> bool:
         """Before each point of a route job: True = wait (e.g. a check of the process is running)."""
         return False
