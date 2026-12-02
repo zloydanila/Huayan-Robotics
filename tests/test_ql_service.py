@@ -29,6 +29,11 @@ class FakeQL:
             raise ElfinError("unlock failed and coil state did not change (still True): code=40062")
         self.locked = self.powered = False
 
+    def is_locked(self):
+        if self.fail_read:
+            raise ElfinError("Modbus read_coil failed: code=40063")
+        return self.locked
+
     def read_status(self):
         if self.fail_read:
             raise ElfinError("Modbus read_coil failed: code=40063")

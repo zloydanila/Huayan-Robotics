@@ -270,7 +270,14 @@
     '   <div class="rs-box"><div class="h">Инструмент (QuickLink)</div><div class="in"><div class="rs-row" style="margin:0">' +
     '    <span class="rs-tag info" id="rs-ql-lock">—</span><span class="rs-muted" id="rs-ql-info"></span><span style="flex:1"></span>' +
     '    <button class="rs-b small" data-ql="lock" id="rs-ql-take">Взять</button>' +
-    '    <button class="rs-b small" data-ql="unlock" id="rs-ql-drop">Отпустить</button></div></div></div>' +
+    '    <button class="rs-b small" data-ql="unlock" id="rs-ql-drop">Отпустить</button></div>' +
+    '    <div class="rs-row" style="margin:8px 0 0"><span class="rs-muted">Гнездо</span><span class="rs-seg" id="rs-tool-slot">' +
+    '     <button data-tslot="1">1</button><button data-tslot="2">2</button><button data-tslot="3">3</button></span>' +
+    '     <button class="rs-b small" data-tteach="0" id="rs-tool-ta">Запомнить подход</button>' +
+    '     <button class="rs-b small" data-tteach="1" id="rs-tool-td">Запомнить стыковку</button></div>' +
+    '    <div class="rs-row" style="margin:6px 0 0"><button class="rs-b small primary" data-tool="pick" id="rs-tool-pick">Взять инструмент</button>' +
+    '     <button class="rs-b small" data-tool="place" id="rs-tool-place">Вернуть инструмент</button>' +
+    '     <span class="rs-muted" id="rs-tool-info"></span></div></div></div>' +
     '   <div class="rs-box"><div class="h">Сообщения</div><div class="in" id="rs-msgs"></div></div>' +
     '  </div>' +
     '  <div class="rs-col">' +
@@ -643,6 +650,37 @@
     var opt = { method: "POST" };
     if (args) { opt.headers = { "Content-Type": "application/json" }; opt.body = JSON.stringify(args); }
     return fetch(API + "/cmd/" + cmd, opt).then(function () { if (!quiet) poll(); })["catch"](function () {});
+  }
+
+  // tool pick-up / return at a taught slot (service: tools)
+  var toolSlot = 1;
+  var TOOL_ASK = {
+    pick: "Взять инструмент из гнезда {n}?\nРука поедет к точке подхода, медленно опустится в стыковку и закроет замок. Путь свободен?",
+    place: "Вернуть инструмент в гнездо {n}?\nРука поедет к гнезду, медленно опустится, откроет замок и отъедет. Место свободно?" };
+  root.addEventListener("click", function (e) {
+    var ts = e.target.closest("[data-tslot]");
+    if (ts) { toolSlot = +ts.getAttribute("data-tslot"); render(); return; }
+    var tt = e.target.closest("[data-tteach]");
+    if (tt && !tt.disabled) { send("tool_teach", { slot: toolSlot, which: +tt.getAttribute("data-tteach") }); return; }
+    var to = e.target.closest("[data-tool]");
+    if (to && !to.disabled) {
+      var op = to.getAttribute("data-tool");
+      if (window.confirm(TOOL_ASK[op].replace("{n}", toolSlot))) send(op === "pick" ? "tool_pick" : "tool_place", { slot: toolSlot });
+    }
+  });
+  function renderTools(s, busy) {
+    var tl = s.tools, sl = tl ? tl.filter(function (t) { return t.n === toolSlot; })[0] : null, q = s.quicklink;
+    page.querySelectorAll("[data-tslot]").forEach(function (b) { b.classList.toggle("on", +b.getAttribute("data-tslot") === toolSlot); });
+    var off = !ready_(s) || busy || !!s.scan;
+    $("rs-tool-ta").disabled = $("rs-tool-td").disabled = off;
+    $("rs-tool-ta").classList.toggle("success", !!(sl && sl.approach));
+    $("rs-tool-td").classList.toggle("success", !!(sl && sl.dock));
+    var usable = sl && !sl.problem, locked = !!(q && !q.error && q.locked);
+    $("rs-tool-pick").disabled = off || !usable || locked;
+    $("rs-tool-place").disabled = off || !usable || !(q && !q.error && q.locked);
+    var info = !sl ? "" : sl.problem ? sl.problem : "готово: подход в " + (sl.dist_mm / 10).toFixed(1) + " см от стыковки";
+    if (s.scan && s.scan.kind === "tool") info = s.scan.phase_ru + " (" + s.scan.done + "/" + s.scan.total + ")";
+    guard($("rs-tool-info")).innerHTML = esc(info);
   }
 
   // QuickLink: both directions ask first (unlock drops whatever the arm is holding)
@@ -1506,6 +1544,7 @@
       '<span style="flex:1"></span><button class="rs-b small primary" data-tab="results">Результаты &rarr;</button></div>' : "";
     renderResult(s);
     renderQuickLink(s, busy);
+    renderTools(s, busy);
     guard($("rs-msgs")).innerHTML = (s.messages || []).slice(-8).reverse().map(function (m) {
       return '<div class="rs-msg ' + m.level + '">' + m.t + "  " + String(m.text).replace(/</g, "&lt;") + "</div>";
     }).join("") || '<span class="rs-muted">—</span>';

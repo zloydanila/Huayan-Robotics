@@ -42,6 +42,7 @@ from ferret_camera import FerretCamera  # noqa: E402
 from elfin_arm import ElfinArm, ElfinError  # noqa: E402
 from modbus_bridge import ModbusBridge  # noqa: E402
 from quicklink import QuickLink  # noqa: E402
+import tool_station as TS  # noqa: E402
 from standoff_safety import (  # noqa: E402
     center_distance_mm, check_protrusion, SafetyMonitor, StandoffController, Calibration, AXIS_NAMES,
     STATE_IDLE, STATE_CALIBRATING, STATE_READY, STATE_RUNNING, STATE_RECOVERING, STATE_AVOIDING, STATE_FAULT,
@@ -116,6 +117,7 @@ SCAN_PHASE_RU = {
     "reloc_move": "привязка: сдвиг вдоль стены",
     "reloc_wait": "привязка: ищу себя на карте скана (~15 с)",
     "trajdry": "прогон траектории",
+    "tool": "смена инструмента",
     "ac_measure": "измерение", "ac_measure1": "измерение", "ac_move": "сдвиг на 15 мм", "ac_back": "возврат",
     "to_start": "едем в угол 1", "dry": "сухой прогон", "approach": "подъезд к стене",
     PHASE_CAPTURE: "снимок", PHASE_MOVING_X: "движение вдоль ряда", PHASE_MOVING_Y: "переход на новый ряд",
@@ -292,8 +294,8 @@ class RawshanService:
         if self._scan is not None:
             # A scan owns the arm: no free distance hold / calibration sampling meanwhile.
             ahead = self._scan_guard_tick(frame, dist_mm)
-            if prot is not None and prot.is_protruding:
-                self._abort_scan(protrusion_text)
+            if prot is not None and prot.is_protruding and self._scan["kind"] != "tool":
+                self._abort_scan(protrusion_text)   # (docking a tool: the table / tool is near the camera by design)
             elif ahead is not None:
                 kind = self._scan["kind"]
                 can_accept = ahead["kind"] == "near" and ahead["mm"] + 5.0 <= GUARD_ACCEPT_MAX_MM + 1e-6
@@ -408,6 +410,7 @@ class RawshanService:
             aim=self._aim_info_cached(),
             live_reach=self._live_info(),
             area=self._area_info(pose),
+            tools=self._tools_info(),
             guard=dict(cm=round(self._guard_mm() / 10, 1), raised=bool(getattr(self, "_guard_accepted_mm", None)),
                        offer_cm=(None if getattr(self, "_guard_offer", None) is None else
                                  round(min(GUARD_ACCEPT_MAX_MM, self._guard_offer["mm"] + GUARD_ACCEPT_MARGIN_MM) / 10))),
@@ -493,6 +496,10 @@ class RawshanService:
             done, total = s.get("idx", 0), len(s.get("points", []))
         if s["phase"] == "trajdry":
             done, total = s.get("idx", 0), len(s.get("route", []))
+        if s["kind"] == "tool":
+            done, total = s.get("idx", 0), len(s.get("steps", []))
+            st = s["steps"][min(s["idx"], len(s["steps"]) - 1)] if s.get("steps") else None
+            phase = st[2] if st else phase
         if s["kind"] == "reloc":
             done, total = s.get("step", 0) + (1 if s["phase"] == "reloc_wait" else 0), 4
         if s["kind"] == "autocal":
@@ -1526,6 +1533,9 @@ class RawshanService:
             if s["kind"] == "reloc":
                 self._reloc_tick(s)
                 return
+            if s["kind"] == "tool":
+                self._tool_tick(s)
+                return
             if s["phase"] == "trajdry":
                 if s["idx"] >= len(s["route"]):
                     self._scan = None
@@ -2211,6 +2221,138 @@ class RawshanService:
                     rect=rect(res["rect"]), rect_warn=rect(res["rect_warn"]), stale=self._area_stale(pose),
                     budget=self._budget_info(res), budget_running=a is not None,
                     calls=m["calls"])
+
+    # --- tool pick-up / return at a taught spot (tool_station.py) -----------------------
+
+    def _tool_slots(self):
+        return TS.load()
+
+    def _tools_info(self):
+        try:
+            slots = self._tool_slots()
+        except Exception:
+            return None
+        out = []
+        for n, sl in slots.items():
+            a, d = sl.get("approach"), sl.get("dock")
+            out.append(dict(n=n, name=sl.get("name"), approach=a is not None, dock=d is not None,
+                            dist_mm=None if a is None or d is None else round(math.dist(a[:3], d[:3])),
+                            problem=TS.check_slot(sl)))
+        return out
+
+    def _cmd_tool_teach(self, slot: float = 1, which: float = 0):
+        """Remember the current flange pose as slot's approach (which=0) or dock (which=1) point."""
+        self._require_ready()
+        if self._arm_moving():
+            raise RuntimeError("рука в движении -- сначала остановите её")
+        n, w = int(slot), ("approach" if int(which) == 0 else "dock")
+        slots = self._tool_slots()
+        try:
+            TS.teach(slots, n, w, self.arm.read_tcp_pose().as_tuple())
+        except TS.TeachError as e:
+            raise RuntimeError(str(e))
+        TS.save(slots)
+        problem = TS.check_slot(slots[n])
+        if problem and "не обучено" in problem:
+            problem = "теперь запомните " + ("стыковку" if slots[n].get("dock") is None else "подход")
+        self._msg(f"Гнездо {n}: запомнил {'подход' if w == 'approach' else 'стыковку'}"
+                  + (f" -- {problem}" if problem else " -- гнездо готово: можно «Взять» / «Вернуть»"),
+                  "warn" if problem and not problem.startswith("теперь") else "info")
+
+    def _cmd_tool_pick(self, slot: float = 1):
+        self._tool_start(int(slot), "pick")
+
+    def _cmd_tool_place(self, slot: float = 1):
+        self._tool_start(int(slot), "place")
+
+    def _tool_start(self, n: int, op: str):
+        import path_follow as PF
+        self._require_ready()
+        if self._scan is not None or self._arm_moving():
+            raise RuntimeError("рука занята -- сначала остановите её")
+        if self._ql is None:
+            raise RuntimeError("QuickLink не создан -- переподключитесь")
+        slots = self._tool_slots()
+        if n not in slots:
+            raise RuntimeError(f"нет гнезда {n}")
+        try:
+            steps = TS.steps(slots[n], op)
+        except TS.TeachError as e:
+            raise RuntimeError(f"гнездо {n}: {e}")
+        locked = self._ql.is_locked()
+        if op == "pick" and locked:
+            raise RuntimeError("замок уже закрыт -- на руке инструмент? Сначала «Вернуть» его")
+        if op == "place" and not locked:
+            raise RuntimeError("замок открыт -- на руке нет инструмента")
+        route = [(arg[0], arg[1], label) for kind, arg, label in steps if kind == "move"]
+        red = False
+        if hasattr(self.arm, "inverse_kin"):
+            try:
+                job = PF.route_check(route, self._ik(), self.arm.read_tcp_pose().as_tuple(), self.arm.read_joint_pose(),
+                                     self._joint_limits, self._joint_vmax, self._space,
+                                     start_speed=TS.APPROACH_SPEED_MM_S, step_mm=5.0)
+                while True:
+                    next(job)
+            except StopIteration as stop:
+                rep_ = stop.value
+                for st_, text in rep_["issues"][:3]:
+                    self._msg(("Красное: " if st_ == "bad" else "Жёлтое: ") + text, "warn")
+                red = rep_["worst"] == "bad"
+            except ElfinError as e:
+                raise RuntimeError(f"проверка маршрута не удалась: {e}")
+        if red:
+            raise RuntimeError(f"гнездо {n}: маршрут через сингулярность / недостижим -- переучите точки")
+        if not self._long_move_ok("tool", route[0][0], "к инструменту"):
+            return
+        self.heartbeat()
+        self.arm.stop()
+        self.controller.state = STATE_READY
+        self._scan = dict(kind="tool", phase="tool", op=op, slot=n, steps=steps, idx=0, sent=False,
+                          t0=time.monotonic(), recovering=False)
+        self._msg(f"{'Беру инструмент из' if op == 'pick' else 'Возвращаю инструмент в'} гнездо {n}: "
+                  "подход -> медленно в стыковку -> " + ("замок" if op == "pick" else "открыть") + " -> назад")
+
+    def _tool_tick(self, s):
+        if s["idx"] >= len(s["steps"]):
+            self._scan = None
+            self._ql_read()
+            if s["recovering"]:
+                self._msg(s.get("fail_text", "Смена инструмента не удалась"), "error")
+            else:
+                self._msg(f"Готово: инструмент {'взят из' if s['op'] == 'pick' else 'возвращён в'} гнездо {s['slot']}")
+            return
+        kind, arg, label = s["steps"][s["idx"]]
+        if kind == "move":
+            if self._move_step(s, arg[0], arg[1]):
+                s["idx"] += 1
+            return
+        if kind in ("lock", "unlock"):
+            try:
+                self._ql.lock() if kind == "lock" else self._ql.unlock()
+            except ElfinError as e:
+                self._msg(f"{label}: {e}", "warn")       # judged by the next 'expect' (the coil itself)
+            s["idx"] += 1
+            return
+        if kind == "expect":
+            try:
+                ok = self._ql.is_locked() == arg
+            except ElfinError as e:
+                ok, e_text = False, str(e)
+            else:
+                e_text = ""
+            if ok:
+                s["idx"] += 1
+                return
+            if s["recovering"]:          # the recovery's own check failed: stop where we are
+                raise RuntimeError(f"замок не в нужном состоянии и после повтора {e_text}".strip())
+            slot = self._tool_slots()[s["slot"]]
+            s.update(steps=TS.recovery(slot, s["op"]), idx=0, recovering=True,
+                     fail_text=("Замок не закрылся на инструменте -- открыл обратно и отъехал пустым. Инструмент лежит "
+                                "на месте? Штифты вошли? Переучите «стыковку»" if s["op"] == "pick" else
+                                "Замок не открылся -- отъехал с инструментом на руке. Проверьте замок (кнопки QuickLink)"))
+            self._msg(s["fail_text"], "warn")
+            return
+        raise RuntimeError(f"неизвестный шаг {kind}")
 
     # --- QuickLink tool changer ------------------------------------------------------
 
