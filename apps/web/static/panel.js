@@ -1175,10 +1175,15 @@
       $("rs-mill-ctl").style.display = "";
     })["catch"](function () { guard($("rs-mill-view")).innerHTML = '<div class="rs-err">Не удалось открыть 3D</div>'; });
   }
-  var millShown = "", millMarksKey = "", millUcsKey = "";
+  var millShown = "", millMarksKey = "", millUcsKey = "", millResync = 0;
   function xyz(v, d) { return v ? v.map(function (c) { return c.toFixed(d == null ? 1 : d); }).join(", ") : "—"; }
   function renderMill(s, busy) {
     var m = s.milling || {}, rd = ready_(s), free = rd && !busy && !s.scan, chk = m.checking;
+    // the server forgets the open program on restart; the page still shows it -> tell it again
+    if (millShown && m.program !== millShown && Date.now() - millResync > 3000) {
+      millResync = Date.now();
+      send("mill_program", { program: millShown });
+    }
     var tc = m.tcp_mm || [0, 0, m.tool_len_mm || 0];
     $("rs-mill-lencur").textContent = m.tcp_at ? "TCP откалиброван " + m.tcp_at.slice(5) + ": X " + tc[0].toFixed(2) +
       " Y " + tc[1].toFixed(2) + " Z " + tc[2].toFixed(2) + " мм (±" + m.tcp_rms_mm + ")" : "сейчас " + (m.tool_len_mm || 0) + " мм";
