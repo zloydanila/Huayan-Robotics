@@ -6,6 +6,8 @@ depth = the Ferret depth camera (optical frame: +z forward, +x image right, +y i
     T_base_depth = T_base_flange @ T_flange_depth,   T_flange_depth = hand_eye @ color_depth
 (rawshan/calib/to_base.calibration()).
 """
+import math
+
 import numpy as np
 
 from rawshan.calib.collect import pose_to_T
@@ -33,19 +35,25 @@ def look_at(cam_pos, target, x_hint=None) -> np.ndarray:
     """T_base_depth with the camera at cam_pos and its optical axis through target. The roll (image x) is the
     one closest to x_hint (e.g. the current camera's x: the smallest turn of the wrist); without a hint or
     when it is along the axis, image x is kept horizontal."""
-    p, t = np.asarray(cam_pos, dtype=float), np.asarray(target, dtype=float)
-    z = t - p
-    z /= np.linalg.norm(z)
-    cands = [] if x_hint is None else [np.asarray(x_hint, dtype=float)]
-    cands += [np.cross(z, [0.0, 0.0, 1.0]), np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])]
-    for x in cands:
-        x = x - z * float(x @ z)
-        if np.linalg.norm(x) > 0.2:
+    # plain floats: called thousands of times per planning step, np.cross on 3-vectors is ~20x slower
+    px, py, pz = (float(v) for v in cam_pos)
+    zx, zy, zz = float(target[0]) - px, float(target[1]) - py, float(target[2]) - pz
+    n = math.sqrt(zx * zx + zy * zy + zz * zz)
+    zx, zy, zz = zx / n, zy / n, zz / n
+    cands = [] if x_hint is None else [tuple(float(v) for v in x_hint)]
+    cands += [(zy, -zx, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]          # z x up, then the base axes
+    for hx, hy, hz in cands:
+        k = hx * zx + hy * zy + hz * zz
+        xx, xy, xz = hx - zx * k, hy - zy * k, hz - zz * k
+        n = math.sqrt(xx * xx + xy * xy + xz * xz)
+        if n > 0.2:
             break
-    x /= np.linalg.norm(x)
-    y = np.cross(z, x)
+    xx, xy, xz = xx / n, xy / n, xz / n
     T = np.eye(4)
-    T[:3, 0], T[:3, 1], T[:3, 2], T[:3, 3] = x, y, z, p
+    T[:3, 0] = (xx, xy, xz)
+    T[:3, 1] = (zy * xz - zz * xy, zz * xx - zx * xz, zx * xy - zy * xx)      # z x x
+    T[:3, 2] = (zx, zy, zz)
+    T[:3, 3] = (px, py, pz)
     return T
 
 

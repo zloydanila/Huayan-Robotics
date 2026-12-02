@@ -156,6 +156,58 @@ class Exploration(unittest.TestCase):
         self.assertEqual(self.job.result["shots"], self.job.shots)
 
 
+class Phantoms(unittest.TestCase):
+    """2026-12-02, the first real scans: above a part the table is out of the Ferret's range and the camera
+    invents surfaces there -- blobs 10-15 cm from the camera that move from frame to frame. They became
+    "part" and the robot spent 60 views chasing them."""
+
+    def test_blobs_seen_once_are_not_the_part(self):
+        from rawshan.scan.object.job import ObjectScanJob
+        from rawshan.scan.object.planner import Settings
+        from rawshan.scan.object.sim import SimWorld, SimIO
+
+        class PhantomIO(SimIO):
+            rng = np.random.default_rng(3)
+
+            def capture(self):
+                cap = super().capture()
+                d = cap["depth_mm"]
+                for _ in range(3):                     # solid blobs where nothing is in range
+                    v, u = int(self.rng.integers(0, d.shape[0] - 30)), int(self.rng.integers(0, d.shape[1] - 40))
+                    win = d[v:v + 30, u:u + 40]
+                    win[win == 0] = float(self.rng.uniform(200.0, 240.0))
+                return cap
+
+        world = SimWorld.box_on_table(size=(300.0, 200.0, 100.0))
+        io = PhantomIO(world, start_cam_pos=(550.0, 40.0, 380.0), look_at_pt=(550.0, 0.0, 100.0))
+        job = _run(ObjectScanJob(io, world.table, io.T_flange_depth, tempfile.mkdtemp(prefix="rawshan_obj_"),
+                                 Settings(max_views=25)))
+        p = job.model.part_pts()
+        self.assertGreater(len(p), 5000)
+        lo, hi = np.array([400.0, -100.0, 0.0]), np.array([700.0, 100.0, 100.0])
+        dist = np.maximum(np.maximum(lo - p, p - hi), 0.0).max(axis=1)
+        # a blob right at the part (within the 4 voxels the part grows through what one frame saw) stays until
+        # it is looked at again; nothing farther
+        self.assertLess((dist > 25.0).mean(), 0.02, f"{(dist > 25.0).sum()} of {len(p)} part points are phantoms")
+        self.assertEqual(int((dist > 60.0).sum()), 0)
+        self.assertGreater(job.model.others, 0, "the phantoms were seen (and kept apart)")
+
+    def test_the_frame_filter_drops_holey_blobs(self):
+        from rawshan.scan.object.cloud import object_cloud_job
+        from rawshan.scan.object.sim import SIM_INTR
+        d = np.zeros((200, 320), np.float32)
+        d[20:120, 20:150] = 250.0                          # a solid surface
+        rng = np.random.default_rng(1)
+        blob = rng.random((60, 80)) < 0.35                  # a holey phantom
+        d[100:160, 200:280][blob] = 220.0
+        d[150:160, 20:40] = 330.0                           # beyond the believed range
+        pts, _ = object_cloud_job(d, None, None, dict(SIM_INTR), max_range_mm=310.0)
+        z = pts[:, 2] * 1000.0
+        self.assertGreater(int((np.abs(z - 250.0) < 1).sum()), 0.8 * 100 * 130 / 4)
+        self.assertLess(int((np.abs(z - 220.0) < 1).sum()), 0.1 * blob.sum() / 4)
+        self.assertEqual(int((z > 310.0).sum()), 0)
+
+
 class Search(unittest.TestCase):
     def test_the_part_not_in_the_first_frame_is_found_over_the_table(self):
         from rawshan.scan.object.job import ObjectScanJob
@@ -211,15 +263,13 @@ class StationRunsIt(unittest.TestCase):
         from rawshan.scan.object.planner import Settings
         from rawshan.scan.object.sim import SimWorld, SimIO, SIM_T_FLANGE_DEPTH
         self.fakes = fakes
-        from rawshan.station import service as SVC
-        from rawshan.scan.object.sim import sim_process_job
-        self._saved = (OT.TABLE_FILE, TB.calibration, J.MOVE_SPEED_MM_S, J.Settings, store.OBJECTS_DIR, SVC._process_job)
-        SVC._process_job = sim_process_job        # simulated frames have no IR speckle for the real denoise
+        self._saved = (OT.TABLE_FILE, TB.calibration, J.MOVE_SPEED_MM_S, J.TRANSIT_SPEED_MM_S, J.Settings,
+                       store.OBJECTS_DIR)
         tmp = tempfile.mkdtemp(prefix="rawshan_obj_")
         OT.TABLE_FILE = os.path.join(tmp, "object_table.json")        # never the robot's own file
         store.OBJECTS_DIR = os.path.join(tmp, "objects")
         TB.calibration = lambda: (SIM_T_FLANGE_DEPTH, np.eye(4))
-        J.MOVE_SPEED_MM_S = 400.0
+        J.MOVE_SPEED_MM_S = J.TRANSIT_SPEED_MM_S = 400.0
         J.Settings = functools.partial(Settings, max_views=3)
         self.world = SimWorld.box_on_table(size=(300.0, 200.0, 80.0))
         self.svc, self.arm = fakes.make_service(calibrated=True)
@@ -230,10 +280,10 @@ class StationRunsIt(unittest.TestCase):
     def tearDown(self):
         from rawshan.calib import to_base as TB
         from rawshan.scan.object import job as J, store
-        from rawshan.station import service as SVC
         self.svc.shutdown()
         self.pool.shutdown(wait=False, cancel_futures=True)
-        OT.TABLE_FILE, TB.calibration, J.MOVE_SPEED_MM_S, J.Settings, store.OBJECTS_DIR, SVC._process_job = self._saved
+        (OT.TABLE_FILE, TB.calibration, J.MOVE_SPEED_MM_S, J.TRANSIT_SPEED_MM_S, J.Settings,
+         store.OBJECTS_DIR) = self._saved
 
     def msgs(self, n=4):
         return " | ".join(self.fakes.last_messages(self.svc, n))

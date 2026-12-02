@@ -35,6 +35,7 @@ class Safety:
         self.reach = float(np.linalg.norm(self.body.pts, axis=1).max() + self.body.r_max)   # for the step of a turn
         self.work_center = None
         self.grid = self._forbidden = self._column = None
+        self.solid_top = 0.0                  # height of the highest solid voxel above the table (transit height)
 
     # --- what to keep off ---------------------------------------------------------------------
 
@@ -43,13 +44,18 @@ class Safety:
         c = np.asarray(cam_pos, dtype=float)
         self.work_center = c - np.asarray(self.table["n"], dtype=float) * TBL.height(self.table, c)
 
-    def set_part(self, grid):
-        """The part as seen so far (after the model changed)."""
+    def set_part(self, grid, solid=None):
+        """What was seen so far (after the model changed): every PART voxel is kept part_gap_mm off; the column
+        under a surface only under `solid` (THE part + other confirmed pieces; None = every PART voxel) -- a
+        phantom seen once must not close the space under it."""
         g, s = grid, self.s
         part = g.s == PART
         r = int(math.ceil((s.part_gap_mm + self.body.r_max) / g.res))
         self.grid = g
         self._forbidden = dilate_box(part, r)
+        part = part if solid is None else solid
+        top = TBL.height(self.table, g.center(np.argwhere(part))) if part.any() else np.zeros(0)
+        self.solid_top = float(top.max()) if len(top) else 0.0
         # the column: per XY cell, the highest part voxel there (spread r cells around), as a base Z
         nz = part.shape[2]
         top_k = np.where(part.any(axis=2), nz - 1 - np.argmax(part[:, :, ::-1], axis=2), -1)

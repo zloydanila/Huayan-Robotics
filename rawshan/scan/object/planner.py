@@ -31,8 +31,11 @@ from rawshan.scan.object.voxels import PART
 @dataclass
 class Settings:
     standoff_mm: float = 260.0        # camera -> the surface it looks at
+    min_standoff_mm: float = 200.0    # ... nearer only to keep the table in range:
+    table_view_mm: float = 300.0      # looking down, the table on the camera axis no farther than this (beyond the
+                                      # range the Ferret invents surfaces: 02.12) -- when the standoff allows
     min_range_mm: float = 170.0       # Ferret depth: nothing closer ...
-    max_range_mm: float = 330.0       # ... nor farther (at the precision the scan uses)
+    max_range_mm: float = 310.0       # ... nor farther than is believed (31-34 cm: islands 1-3 cm off, 02.12)
     cluster_mm: float = 60.0          # frontier patches
     rays: tuple = (16, 10)            # rays per candidate for the score
     table_gap_mm: float = 60.0        # air between anything on the flange (camera body, bracket, wrist) and the table
@@ -76,7 +79,7 @@ class Planner:
 
     def refresh(self):
         """The model changed: what the things on the flange must keep off."""
-        self.safety.set_part(self.m.grid)
+        self.safety.set_part(self.m.grid, self.m.solid_mask)
 
     def unsafe(self, T_cam) -> str:
         return self.safety.cam_pose_unsafe(T_cam)
@@ -99,7 +102,7 @@ class Planner:
         _, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
         inv = inv.reshape(-1)
         out = []
-        part = np.argwhere(g.s == PART)
+        part = np.argwhere(self.m.main_mask if self.m.main_mask is not None else g.s == PART)
         part_c = g.center(part) if len(part) else np.zeros((0, 3))
         for k in np.argsort(-cnt)[:60]:
             ctr = c[inv == k].mean(axis=0)
@@ -120,7 +123,11 @@ class Planner:
             for d in _DIRS:
                 if float(d @ o) < -0.2:                       # look at a patch from its open side
                     continue
-                pos = ctr + d * s.standoff_mm
+                off = s.standoff_mm
+                if d[2] > 0.5:                                # from above: keep the table in range if it can be
+                    off = float(np.clip(s.table_view_mm - TBL.height(self.m.table, ctr) / d[2],
+                                        s.min_standoff_mm, s.standoff_mm))
+                pos = ctr + d * off
                 T = self._safe_roll(pos, ctr, x_hint)
                 if T is None or self._visited(T) or self._blocked(T):
                     continue
@@ -178,7 +185,7 @@ class Planner:
             return [flange_pose_for(Tb, self.X)]
         n = np.asarray(self.m.table["n"], dtype=float)
         safe_h = max(TBL.height(self.m.table, np.asarray(Ta)[:3, 3]), TBL.height(self.m.table, np.asarray(Tb)[:3, 3]),
-                     self.m.top_height() + self.s.standoff_mm)
+                     self.safety.solid_top + self.s.standoff_mm)
         up_a, up_b = np.array(Ta, dtype=float), np.array(Tb, dtype=float)
         up_a[:3, 3] += n * (safe_h - TBL.height(self.m.table, up_a[:3, 3]))
         up_b[:3, 3] += n * (safe_h - TBL.height(self.m.table, up_b[:3, 3]))
@@ -188,4 +195,9 @@ class Planner:
         return [flange_pose_for(T, self.X) for T in (up_a, up_b, Tb)]
 
     def frontier(self):
-        return self.m.grid.frontier()
+        """Unknown space at THE part + its voxels seen only once (one more look: real or a phantom)."""
+        g = self.m.grid
+        f = g.frontier(part=self.m.main_mask)
+        if self.m.tentative_mask is not None:
+            f |= self.m.tentative_mask & (g.tries < 1)          # one more look is enough to confirm
+        return f

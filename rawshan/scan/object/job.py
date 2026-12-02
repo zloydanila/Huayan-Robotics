@@ -27,10 +27,12 @@ from rawshan.scan.object.geometry import camera_T, flange_pose_for, look_at
 from rawshan.scan.object.model import ObjectModel
 from rawshan.scan.object.planner import Planner, Settings
 from rawshan.scan.object.safety import Safety
-from rawshan.scan.object.voxels import EMPTY
+from rawshan.scan.object.voxels import EMPTY, PART
+from rawshan.scan.object.model import CONFIRM_FRAMES
 
-MOVE_SPEED_MM_S = 30.0
-SETTLE_S = 0.4
+MOVE_SPEED_MM_S = 50.0          # to a view / straight moves (near the part)
+TRANSIT_SPEED_MM_S = 80.0       # up and over at the safe height (the legs before the last of a transit)
+SETTLE_S = 0.25                 # after arriving, before the capture (the capture drops 0.2 s of frames more)
 SEARCH_HEIGHTS_MM = (560.0, 500.0, 440.0, 380.0, 330.0)   # camera over the table spot, coming down
 MIN_PART_POINTS = 800
 MAX_REPLANS = 4            # all offered views unreachable: plan again without them, this many times in a row
@@ -60,6 +62,8 @@ class ObjectScanJob:
         self.camera_path = []             # camera positions of every shot (tests: never in a forbidden place)
         self.replans = 0
         self._exec = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="object-scan")
+        self.timing = dict(capture=0.0, cloud=0.0, think=0.0, choose=0.0, move=0.0, settle=0.0)
+        self._t_phase = time.monotonic()
 
     # --- for the station / panel ----------------------------------------------------------------
 
@@ -71,7 +75,13 @@ class ObjectScanJob:
     def tick(self):
         if self.done:
             return
-        getattr(self, "_" + self.phase)()
+        was = self.phase
+        getattr(self, "_" + was)()
+        if self.phase != was:                         # where the time goes (result.json "timing")
+            now = time.monotonic()
+            if was in self.timing:
+                self.timing[was] += now - self._t_phase
+            self._t_phase = now
 
     def abort(self, reason: str):
         """Stopped from outside (STOP, fault, obstacle): keep what was scanned. Saving runs in the job's own
@@ -126,7 +136,8 @@ class ObjectScanJob:
                          "остального робота нужно переставить", need_stand=True)
             return
         v = self.cands.pop(0)
-        route = [(p, MOVE_SPEED_MM_S, "к следующему виду") for p in v.route]
+        route = [(p, TRANSIT_SPEED_MM_S if k < len(v.route) - 1 else MOVE_SPEED_MM_S, "к следующему виду")
+                 for k, p in enumerate(v.route)]
         ok, text = self.io.route_ok(route)
         if not ok:
             self.planner.blocked.append(v.T_cam)
@@ -169,7 +180,7 @@ class ObjectScanJob:
         if self.search_i == 0:                         # first up (where the camera is), then over: never across
             up = np.array(self.cur_T)
             up[:3, 3] += n * max(0.0, SEARCH_HEIGHTS_MM[0] - TBL.height(self.table, up[:3, 3]))
-            route.insert(0, (flange_pose_for(up, self.X), MOVE_SPEED_MM_S, "вверх"))
+            route.insert(0, (flange_pose_for(up, self.X), TRANSIT_SPEED_MM_S, "вверх"))
         why = self.safety.route_unsafe(self.io.pose(), [p for p, _, _ in route])
         if why:
             self._finish(f"поиск детали: на пути {why} -- проверьте запомненный стол", error=True)
@@ -196,7 +207,8 @@ class ObjectScanJob:
         g = self.model.grid
         if self.view is not None and len(self.view.targets):          # aimed at, still unknown -> tried once more
             flat = self.view.targets
-            still = g.s.reshape(-1)[flat] <= EMPTY                       # still unknown / nothing came back
+            st, hit = g.s.reshape(-1)[flat], g.hit.reshape(-1)[flat]
+            still = (st <= EMPTY) | ((st == PART) & (hit < CONFIRM_FRAMES))   # unknown / nothing / not confirmed
             t = g.tries.reshape(-1)
             t[flat[still]] = np.minimum(t[flat[still]] + 1, 255)
         if self.shots >= self.s.max_views:
@@ -226,8 +238,10 @@ class ObjectScanJob:
         lo_hi = self.model.part_box()
         size = None if lo_hi is None else [round(float(v)) for v in (lo_hi[1] - lo_hi[0])]
         self.result = dict(name=self.folder.replace("\\", "/").rsplit("/", 1)[-1], shots=self.shots,
-                           seconds=round(time.monotonic() - self.t0), points=int(len(self.model.pts)),
-                           size_mm=size, height_mm=round(self.model.top_height(), 1), frontier=self.frontier_n,
+                           seconds=round(time.monotonic() - self.t0), points=int(self.model.part_sel().sum()),
+                           size_mm=size, height_mm=round(self.model.top_height(part_only=True), 1),
+                           frontier=self.frontier_n, other_voxels=self.model.others,
+                           timing={k: round(v, 1) for k, v in self.timing.items()},
                            why=self.reason, need_stand=bool(getattr(self, "need_stand", False)),
                            icp_used=sum(1 for i in self.model.icp if i["used"]), frames=self.model.frames)
         store.save_result(self.folder, self.model, self.result)

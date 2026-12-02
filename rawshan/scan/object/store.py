@@ -59,13 +59,15 @@ def save_preview(path: str, pts_mm: np.ndarray, table: dict):
 def save_result(folder: str, model, result: dict):
     import open3d as o3d
     name = os.path.basename(folder)
-    if len(model.pts):
+    part = model.part_pts()
+    if len(part):
         o3d.io.write_point_cloud(os.path.join(folder, "model.ply"), model.cloud())
-        save_preview(os.path.join(folder, "preview.png"), model.pts, model.table)
+        save_preview(os.path.join(folder, "preview.png"), part, model.table)
         result["preview"] = f"/rawshan/objects/{name}/preview.png"
         result["model"] = f"/rawshan/objects/{name}/model.ply"
     if model.grid is not None:
-        np.savez_compressed(os.path.join(folder, "grid.npz"), s=model.grid.s, lo=model.grid.lo, res=model.grid.res)
+        np.savez_compressed(os.path.join(folder, "grid.npz"), s=model.grid.s, lo=model.grid.lo, res=model.grid.res,
+                            part=model.main_mask if model.main_mask is not None else np.zeros(0, bool))
     with open(os.path.join(folder, "result.json"), "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2, ensure_ascii=False)
 

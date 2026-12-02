@@ -31,24 +31,34 @@ def _shift(m, d):
     return out
 
 
-def dilate26(m):
+def _grow1(m, axis: int):
+    """m | m shifted +-1 along one axis (in slices, no temporaries of the whole grid beyond one copy)."""
     out = m.copy()
-    for d in _N26:
-        out |= _shift(m, d)
+    n = m.shape[axis]
+    if n > 1:
+        a = [slice(None)] * m.ndim
+        b = [slice(None)] * m.ndim
+        a[axis], b[axis] = slice(1, n), slice(0, n - 1)
+        out[tuple(a)] |= m[tuple(b)]
+        out[tuple(b)] |= m[tuple(a)]
+    return out
+
+
+def dilate26(m):
+    """Every voxel and its 26 neighbours: the 3x3x3 cube, separably (3 passes, not 26 shifts)."""
+    out = m
+    for axis in range(m.ndim):
+        out = _grow1(out, axis)
     return out
 
 
 def dilate_box(m, r: int):
     """Dilation by a (2r+1)^n box (cube / square): r steps of +-1 along every axis."""
-    out = m.copy()
+    out = m
     for axis in range(m.ndim):
         for _ in range(r):
-            d = [0] * m.ndim
-            d[axis] = 1
-            a = _shift(out, d)
-            d[axis] = -1
-            out = out | a | _shift(out, d)
-    return out
+            out = _grow1(out, axis)
+    return out if out is not m else m.copy()
 
 
 class VoxelGrid:
@@ -58,6 +68,8 @@ class VoxelGrid:
         shape = np.maximum(1, np.ceil((np.asarray(hi, dtype=float) - self.lo) / self.res).astype(int))
         self.s = np.zeros(tuple(shape), dtype=np.uint8)
         self.tries = np.zeros(tuple(shape), dtype=np.uint8)   # views that aimed at an unknown voxel and got nothing
+        self.hit = np.zeros(tuple(shape), dtype=np.uint8)     # frames that saw a PART surface in the voxel
+        self.miss = np.zeros(tuple(shape), dtype=np.uint8)    # frames whose rays went through it (PART)
 
     @property
     def hi(self):
@@ -90,10 +102,12 @@ class VoxelGrid:
             return False
         shape = np.ceil((hi - lo) / self.res).astype(int)
         off = np.round((self.lo - lo) / self.res).astype(int)
-        s, t = np.zeros(tuple(shape), np.uint8), np.zeros(tuple(shape), np.uint8)
         sl = tuple(slice(o, o + n) for o, n in zip(off, self.s.shape))
-        s[sl], t[sl] = self.s, self.tries
-        self.lo, self.s, self.tries = lo, s, t
+        for name in ("s", "tries", "hit", "miss"):
+            a = np.zeros(tuple(shape), np.uint8)
+            a[sl] = getattr(self, name)
+            setattr(self, name, a)
+        self.lo = lo
         return True
 
     # --- what a frame tells ---------------------------------------------------------------------
@@ -111,7 +125,8 @@ class VoxelGrid:
 
     def mark_free(self, origin, ends, keep_mm: float = None):
         """Rays from origin to the measured points: everything up to keep_mm before the point is FREE (a
-        PART / TABLE voxel crossed by noise is not cleared)."""
+        PART / TABLE voxel crossed is not cleared: rays grazing a wall would wipe it -- tried 02.12; a PART
+        voxel only counts a "miss"). Phantoms are told apart by how many frames saw them (model.py)."""
         if len(ends) == 0:
             return
         keep = 2.0 * self.res if keep_mm is None else keep_mm
@@ -127,6 +142,10 @@ class VoxelGrid:
         cur = self.s[q[:, 0], q[:, 1], q[:, 2]]
         sel = cur <= FREE
         self.s[q[sel, 0], q[sel, 1], q[sel, 2]] = FREE
+        through = np.unique(q[cur == PART], axis=0)
+        if len(through):
+            i, j, k = through[:, 0], through[:, 1], through[:, 2]
+            self.miss[i, j, k] = np.minimum(self.miss[i, j, k].astype(int) + 1, 255)
 
     def mark_empty(self, origin, dirs, t0: float, t1: float):
         """Rays that returned nothing in [t0, t1]: unknown voxels along them become EMPTY (coverage only)."""
@@ -140,16 +159,22 @@ class VoxelGrid:
         self.s[q[sel, 0], q[sel, 1], q[sel, 2]] = EMPTY
 
     def mark_surface(self, pts, state: int):
+        """One frame's surface points: those voxels are `state`; PART voxels count one more frame that saw them."""
         ijk, inside = self.index(pts)
         q = ijk[inside]
+        if state == PART and len(q):
+            q = np.unique(q, axis=0)
+            i, j, k = q[:, 0], q[:, 1], q[:, 2]
+            self.hit[i, j, k] = np.minimum(self.hit[i, j, k].astype(int) + 1, 255)
         self.s[q[:, 0], q[:, 1], q[:, 2]] = state
 
     # --- what is left to see ------------------------------------------------------------------
 
-    def frontier(self, max_tries: int = 2):
-        """Unknown / empty voxels touching the part and touching looked-at space, not given up on (bool grid)."""
+    def frontier(self, max_tries: int = 2, part=None):
+        """Unknown / empty voxels touching the part (all PART voxels, or the mask `part`: THE part) and touching
+        looked-at space, not given up on (bool grid)."""
         unk = (self.s == UNKNOWN) | (self.s == EMPTY)
-        near_part = dilate26(self.s == PART)
+        near_part = dilate26(self.s == PART if part is None else part)
         near_seen = dilate26((self.s == FREE) | (self.s == EMPTY))
         return unk & near_part & near_seen & (self.tries < max_tries)
 

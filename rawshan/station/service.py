@@ -1375,11 +1375,11 @@ class RawshanService:
         self._scan = None
         self._msg(f"Скан остановлен: {reason}", "error")
 
-    def _move_step(self, s: dict, target, speed: float) -> bool:
+    def _move_step(self, s: dict, target, speed: float, acc: float = 50.0) -> bool:
         """Non-blocking MoveL with completion polling; True once arrived."""
         if not s["sent"]:
             self.arm.wait_until_ready()
-            self.arm.move_to_pose(target, speed_mm_s=speed, acc_mm_s2=50.0)
+            self.arm.move_to_pose(target, speed_mm_s=speed, acc_mm_s2=acc)
             cur = self.arm.read_tcp_pose().as_tuple()
             d = float(np.linalg.norm(np.subtract(target[:3], cur[:3])))
             s.update(sent=True, t_sent=time.monotonic(), deadline=time.monotonic() + d / speed + 15.0)
@@ -2481,8 +2481,8 @@ class RawshanService:
         self._object_result = None
         self._scan = dict(kind="object", phase="object", job=job, t0=time.monotonic(), sent=False,
                           run_dir=job.folder)
-        self._msg("Скан детали: робот сам выбирает виды -- сверху, потом по краям и с боков. Скорость 30 мм/с, "
-                  "СТОП под рукой. Стол вокруг детали должен быть пустым")
+        self._msg("Скан детали: робот сам выбирает виды -- сверху, потом по краям и с боков. Скорость до 80 мм/с "
+                  "(у детали 50), СТОП под рукой. Стол вокруг детали должен быть пустым")
 
     def _object_tick(self, s):
         job = s["job"]
@@ -2499,8 +2499,12 @@ class RawshanService:
             self._object_result = job.result
             r = job.result or {}
             if r:
+                tm = r.get("timing") or {}
+                spent = ", ".join(f"{name} {tm.get(k, 0):.0f} с" for k, name in (
+                    ("capture", "съёмка"), ("cloud", "обработка"), ("think", "расчёт"), ("choose", "проверка пути"),
+                    ("move", "езда"), ("settle", "успокоение")))
                 self._msg(f"Скан детали: {r['shots']} снимков за {r['seconds']} с, {r['points']} точек, размер "
-                          f"{r.get('size_mm')} мм. {r['why']}")
+                          f"{r.get('size_mm')} мм. {r['why']}. Время: {spent}")
 
     def _cmd_select_process(self, process: str = ""):
         """The process picked on the website. Only while the arm stands still and no job runs: a job of one
@@ -2654,6 +2658,10 @@ class RawshanService:
 
 
 
+OBJECT_CAPTURE_FRAMES = 6       # the object scan merges many frames on a 10 mm grid: 6 averaged are enough (0.2 s)
+OBJECT_MOVE_ACC_MM_S2 = 150.0   # its moves are short and many: 50 mm/s^2 made every one of them crawl
+
+
 class _StationObjectIO:
     """ObjectScanJob's view of the station (see rawshan/scan/object/job.py): the station's camera, worker
     pool, non-blocking moves and the route check through the controller's IK."""
@@ -2670,14 +2678,15 @@ class _StationObjectIO:
         st.arm.wait_until_ready()
         ci = st.cam.intrinsics
         intr = dict(width=ci.width, height=ci.height, fx=ci.fx, fy=ci.fy, cx=ci.cx, cy=ci.cy)
-        depth, color, ir = grab_frames(st.cam, CAPTURE_FRAMES, CAPTURE_FLUSH_S)
+        depth, color, ir = grab_frames(st.cam, OBJECT_CAPTURE_FRAMES, CAPTURE_FLUSH_S)
         return dict(depth_mm=depth, color_bgr=color, ir_gray=ir, intr=intr)
 
     def to_cloud(self, cap):
-        return self.st._pool.submit(_process_job, cap["depth_mm"], cap["color_bgr"], cap["ir_gray"], cap["intr"], 0.6)
+        from rawshan.scan.object.cloud import object_cloud_job
+        return self.st._pool.submit(object_cloud_job, cap["depth_mm"], cap["color_bgr"], cap["ir_gray"], cap["intr"])
 
     def move_step(self, pose, speed) -> bool:
-        return self.st._move_step(self._mv, tuple(pose), speed)
+        return self.st._move_step(self._mv, tuple(pose), speed, OBJECT_MOVE_ACC_MM_S2)
 
     def route_ok(self, route):
         from rawshan.motion import arm_route as AR
