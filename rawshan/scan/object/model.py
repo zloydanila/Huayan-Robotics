@@ -59,6 +59,7 @@ class ObjectModel:
         self.others = 0                      # voxels of other pieces (not the part) -- for the operator
         self.frames = 0
         self.icp = []                        # per frame: dict(used, shift_mm, turn_deg, fitness)
+        self.placements = []                 # per frame: its final T_base_depth (mm), ICP included (mesh.py)
 
     # --- the part's size -------------------------------------------------------------------------
 
@@ -131,6 +132,7 @@ class ObjectModel:
             pts = transform(C, pts)
             part, tab, is_part = self.split(pts)
         self.icp.append(info)
+        self.placements.append(T)
         self._grow(part)
         if self.grid is None:
             return dict(part_points=0, table_points=len(tab), icp=info, T=T)

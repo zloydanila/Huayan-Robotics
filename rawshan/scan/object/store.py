@@ -1,6 +1,7 @@
 """Files of an object scan: data/objects/<YYYYmmdd_HHMMSS>/
     shot_NN/        depth_mm.npy, color.png, ir.png, meta.json (flange pose, T_base_depth, intrinsics) -- raw
     model.ply       the object, merged, robot base, METRES (the result)
+    mesh.ply / .bin the object as a triangle mesh (mesh.py: the frames fused in a TSDF); .bin for the panel
     preview.png     three views of it for the panel
     grid.npz        the voxel grid at the end (what was seen / not)
     result.json     numbers + why the scan stopped
@@ -65,6 +66,13 @@ def save_result(folder: str, model, result: dict):
         save_preview(os.path.join(folder, "preview.png"), part, model.table)
         result["preview"] = f"/rawshan/objects/{name}/preview.png"
         result["model"] = f"/rawshan/objects/{name}/model.ply"
+        from rawshan.scan.object import mesh as M
+        t0 = time.monotonic()
+        try:
+            result.update(M.build_and_save(folder, model))
+        except Exception as e:                       # the cloud is the result; a mesh that failed is not fatal
+            result["mesh_error"] = str(e)[:200]
+        result["mesh_s"] = round(time.monotonic() - t0, 1)
     if model.grid is not None:
         np.savez_compressed(os.path.join(folder, "grid.npz"), s=model.grid.s, lo=model.grid.lo, res=model.grid.res,
                             part=model.main_mask if model.main_mask is not None else np.zeros(0, bool))

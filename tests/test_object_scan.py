@@ -150,6 +150,30 @@ class Exploration(unittest.TestCase):
         self.assertGreater(d, 50.0)           # air from the camera body / bracket / wrist to the part
         self.assertGreater(z, 55.0)           # ... and to the table (table_gap_mm = 60)
 
+    def test_mesh_lies_on_the_part(self):
+        """mesh.ply / mesh.bin (TSDF of the frames, cut to the part): on the real box, covering it."""
+        import struct
+        import open3d as o3d
+        r = self.job.result
+        self.assertIn("mesh", r, r.get("mesh_error"))
+        with open(os.path.join(self.folder, "mesh.bin"), "rb") as f:
+            buf = f.read()
+        self.assertEqual(buf[:4], b"RSM1")
+        nv, nt = struct.unpack("<II", buf[4:12])
+        self.assertEqual(len(buf), 12 + nv * 12 + nt * 12)
+        v = np.frombuffer(buf, "<f4", nv * 3, 12).reshape(-1, 3).astype(float)
+        sc = o3d.t.geometry.RaycastingScene()
+        for m, is_part in self.world.meshes:
+            if is_part:
+                sc.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(m))
+        d = sc.compute_distance(o3d.core.Tensor(v.astype(np.float32))).numpy()
+        self.assertGreater((d < 3.0).mean(), 0.95, f"mesh off the part: p95 {np.percentile(d, 95):.1f} mm")
+        truth = self.world.part_surface_points(20000)
+        dm = np.asarray(o3d.geometry.PointCloud(o3d.utility.Vector3dVector(truth)).compute_point_cloud_distance(
+            o3d.geometry.PointCloud(o3d.utility.Vector3dVector(v))))
+        self.assertGreater((dm < 5.0).mean(), 0.85, "the mesh covers the part")
+        self.assertTrue(os.path.isfile(os.path.join(self.folder, "mesh.ply")))
+
     def test_files(self):
         for f in ("model.ply", "preview.png", "result.json", "grid.npz", os.path.join("shot_01", "meta.json")):
             self.assertTrue(os.path.isfile(os.path.join(self.folder, f)), f)
