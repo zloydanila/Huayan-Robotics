@@ -129,11 +129,19 @@ class MillingProcess(Process):
             u = U.from_3_points(*self.points)
         except U.UcsError as e:
             raise RuntimeError(str(e))
+        flipped = False
+        pose = getattr(self.st, "_last_pose", None)
+        if pose is not None:          # Z out of the material, towards the tool (the flange's Z points into it)
+            u, flipped = U.face_tool(u, U.rot(*pose[3:6])[:, 2])
         self.ucs, self.ucs_name, self.zero = [round(v, 4) for v in u], "", [0.0, 0.0, 0.0]
         self._changed()
         p2, p3 = U.to_ucs(u, self.points[1]), U.to_ucs(u, self.points[2])
-        self.st._msg(f"UCS установлен: начало в точке 1, X вдоль 1→2 ({p2[0]:.1f} мм), точка 3 на Y {p3[1]:.1f} мм. "
-                     "Ноль программы — в точке 1")
+        self.st._msg(f"UCS установлен: начало в точке 1, X вдоль 1→2 ({p2[0]:.1f} мм), точка 3 на Y {p3[1]:.1f} мм, "
+                     "Z — из детали к инструменту. Ноль программы — в точке 1")
+        if flipped:
+            self.st._msg("Точка 3 была справа от края 1→2 (если смотреть со стороны инструмента): чтобы Z смотрел "
+                         "из детали, ось Y развёрнута -- +Y программы идёт ОТ точки 3. Хотите наоборот -- снимите "
+                         "точку 3 по другую сторону края", "warn")
 
     def cmd_mill_ucs_save(self, ucs=""):
         name = str(ucs).strip()

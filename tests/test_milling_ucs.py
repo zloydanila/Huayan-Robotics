@@ -29,6 +29,21 @@ class Ucs(unittest.TestCase):
         self.assertTrue(np.allclose(p, o + r @ [100, 50, -2]))
         self.assertTrue(np.allclose(U.to_ucs(u, p), (100, 50, -2)))
 
+    def test_face_tool(self):
+        # taken "the wrong way": X along -X base, point 3 on +Y -> Z points down into the table
+        u = U.from_3_points((0, 0, 0), (-100, 0, 0), (-10, 60, 0))
+        self.assertLess(U.rot(*u[3:])[2, 2], -0.99)
+        down = (0, 0, -1)                                       # the tool points down
+        f, flipped = U.face_tool(u, down)
+        self.assertTrue(flipped)
+        r = U.rot(*f[3:])
+        self.assertTrue(np.allclose(r[:, 2], (0, 0, 1), atol=1e-9))          # Z up, out of the part
+        self.assertTrue(np.allclose(r[:, 0], U.rot(*u[3:])[:, 0], atol=1e-9))  # X still along 1 -> 2
+        self.assertAlmostEqual(U.to_ucs(f, (-10, 60, 0))[1], -60)            # point 3 now on -Y
+        same, flipped = U.face_tool(f, down)
+        self.assertFalse(flipped)
+        self.assertEqual(same, f)
+
     def test_bad_points(self):
         with self.assertRaises(U.UcsError):
             U.from_3_points((0, 0, 0), (10, 0, 0), (0, 100, 0))      # 1-2 too close

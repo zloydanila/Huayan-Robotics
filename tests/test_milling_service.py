@@ -39,7 +39,7 @@ class MillingOnStation(unittest.TestCase):
 
     def touch(self, n, xyz):
         self.arm.p[:3] = xyz
-        self.arm.p[3:] = 0.0
+        self.arm.p[3:] = (180.0, 0, 0)                          # flange Z down, like on the robot
         self.run_cmd("mill_ucs_point", n=n)
 
     def teach(self, origin_x=50.0):
@@ -65,6 +65,16 @@ class MillingOnStation(unittest.TestCase):
         self.assertEqual(m["ucs_name"], "стол 1")
         self.assertEqual([round(v) for v in m["zero"]], [10, 20, 5])
         self.assertEqual([s["name"] for s in m["saved"]], ["стол 1"])
+
+    def test_ucs_z_faces_the_tool(self):
+        self.arm.p[3:] = (180.0, 0, 0)                          # flange Z pointing down, at all three points
+        for n, xyz in ((1, (50, 0, 0)), (2, (-50, 0, 0)), (3, (40, 60, 0))):   # 1 -> 2 along -X, 3 on +Y: Z down
+            self.arm.p[:3] = xyz
+            self.run_cmd("mill_ucs_point", n=n)
+        self.run_cmd("mill_ucs_compute")
+        from rawshan.processes.milling import ucs as U
+        self.assertGreater(U.rot(*self.mill()["ucs"][3:])[2, 2], 0.99)       # Z up anyway
+        self.assertIn("ось Y развёрнута", self.msgs())
 
     def test_tool_length_moves_the_tip(self):
         self.run_cmd("mill_tool", length=100)
