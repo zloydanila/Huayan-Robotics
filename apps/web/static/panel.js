@@ -311,7 +311,7 @@
       '  <button class="rs-b small" data-cmd="stop">Стоп</button>' +
       '  <button class="rs-b small" data-cmd="reset_fault" id="rs-reset">Сбросить ошибку</button></div>' +
       ' <div class="rs-muted">Рука сама держит 26 см. Без связи со страницей > 3 с рука встаёт.</div>' +
-      '</details>') +
+      '</details>', " data-wallscan") +
     step(2, "rs-s2", "Область скана",
       '<div class="rs-muted" style="margin-bottom:8px">Джогом наведите жёлтый крестик на угол области и нажмите кнопку угла. Затем — на противоположный угол.</div>' +
       '<div class="rs-cbtn"><button class="rs-b" data-corner="1" id="rs-c1">Угол 1<small id="rs-c1s">не задан</small></button>' +
@@ -340,15 +340,17 @@
       '<div class="rs-row" id="rs-resume-row" style="display:none"><button class="rs-b warn wide" data-cmd="scan_resume" id="rs-resume">Продолжить скан</button></div>' +
       '<div id="rs-progress" class="rs-muted">Сухой прогон проезжает точки медленно, без съёмки — для проверки маршрута.</div>' +
       '<div id="rs-last"></div>', " data-wallscan") +
-    '   <div class="rs-step" id="rs-obj-card" style="display:none"><div class="h"><span class="n">2</span>' +
+    '   <div class="rs-step" id="rs-obj-card" style="display:none"><div class="h"><span class="n">1</span>' +
     '    <span class="t">Скан детали</span><span id="rs-obj-tag"></span></div><div class="in">' +
-    '    <div class="rs-muted" style="margin-bottom:8px">Один раз: камера ~26 см над пустым местом стола — «Запомнить стол». ' +
-    '     Потом деталь на это место, стол вокруг пустой, — «Скан детали»: робот сам найдёт деталь и обойдёт её сверху и с боков.</div>' +
+    '    <div class="rs-muted" style="margin-bottom:8px">Калибровка стены здесь не нужна — камера на руке уже откалибрована (hand-eye). ' +
+    '     Один раз: камеру вниз над пустым местом стола (джог Z−: пока стол не виден, рука ползёт медленно, увидев — встаёт в 17 см), ' +
+    '     ~26 см над столом — «Запомнить стол». Потом деталь на это место, стол вокруг пустой, — «Скан детали»: робот сам найдёт ' +
+    '     деталь и обойдёт её сверху и с боков; корпус камеры и запястье держатся от стола не ближе 6 см.</div>' +
     '    <div class="rs-row"><span class="rs-tag info" id="rs-obj-table">—</span><span style="flex:1"></span>' +
     '     <button class="rs-b small" data-cmd="object_table" id="rs-obj-tbtn">Запомнить стол</button></div>' +
     '    <div class="rs-row"><button class="rs-b primary wide" data-cmd="object_scan" id="rs-obj-go">Скан детали</button></div>' +
     '    <div id="rs-obj-prog" class="rs-muted"></div><div id="rs-obj-last"></div><div id="rs-obj-hist"></div></div></div>' +
-    '   <div class="rs-step" id="rs-mill-card" style="display:none"><div class="h"><span class="n">2</span>' +
+    '   <div class="rs-step" id="rs-mill-card" style="display:none"><div class="h"><span class="n">1</span>' +
     '    <span class="t">Фрезеровка — программа G-code</span><span id="rs-mill-tag"></span></div><div class="in">' +
     '    <div class="rs-row" style="margin-top:0"><span class="rs-muted">Режим</span><span class="rs-seg">' +
     '     <button class="on">3-осевой</button><button disabled title="этап 2">5-осевой</button>' +
@@ -882,7 +884,11 @@
     if (wallJog(s)) return d;
     return { up: "z+", down: "z-", left: "x-", right: "x+", toward: "y+", away: "y-" }[d];
   }
-  function wallJog(s) { return !!(s.distance_cal && s.wall_x && s.wall_y); }
+  function wallJog(s) {      // wall directions only in a process that scans walls (a table / a part: base axes)
+    var cur = null;
+    (s.processes || []).forEach(function (p) { if (p.name === s.process) cur = p; });
+    return !!(s.distance_cal && s.wall_x && s.wall_y) && (!cur || cur.uses_wall_scan);
+  }
   function startJog(btn) {
     stopJog();
     var dir = jogDir(btn);
@@ -1102,7 +1108,7 @@
       $("rs-proc-title").textContent = cur.title;
       guard($("rs-proc-in")).innerHTML = "<div>" + esc(cur.summary) + "</div>" +
         '<div class="rs-muted" style="margin-top:6px">Своих операций у процесса пока нет. Уже работает общее для всех процессов: ' +
-        "подключение, калибровка, джог, инструмент (QuickLink, взять / вернуть). Скан, план и траектории для него появятся позже.</div>";
+        "подключение, джог, инструмент (QuickLink, взять / вернуть). Скан, план и траектории для него появятся позже.</div>";
     }
   }
 

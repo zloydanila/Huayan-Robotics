@@ -70,6 +70,9 @@ from rawshan.scan.capture import (  # noqa: E402
 )
 from rawshan.motion.arm_route import MOVE_TO_START_SPEED_MM_S, CONFIRM_WINDOW_S  # noqa: E402
 from rawshan.processes import registry as _processes  # noqa: E402
+from rawshan.calib.collect import pose_to_T  # noqa: E402
+
+_UNSET = object()
 
 RUNS_DIR = _paths.RUNS_DIR
 WALLS_DIR = _paths.WALLS_DIR
@@ -113,6 +116,17 @@ JOG_STOP_MM = 170.0      # also the nearest distance the camera still measures r
 JOG_SLOW_PER_MM = 1.0     # mm/s of allowed speed per mm of gap beyond JOG_STOP_MM
 JOG_NEAR_SPEED = 5.0
 JOG_SLOW_FROM_MM = 230.0  # before calibration (direction unknown): crawl when closer than this
+# With the hand-eye calibration the jog knows where the camera looks (no wall calibration needed: a table
+# looked at from above works the same). Nothing in range ahead (the Ferret sees 17-34 cm) is then either
+# "far" or "too close": told apart by where the nearest thing was last seen and how the camera moved since.
+JOG_CAM_COS = 0.3            # a base-axis jog with this much along the camera's axis = "towards what it sees"
+JOG_BLIND_SPEED = 20.0       # towards, nothing in range, last seen far: at most this (mm/s)
+JOG_BLIND_UNKNOWN_SPEED = 10.0   # towards, nothing in range, nothing seen from about here yet
+JOG_BLIND_STOP_MM = 200.0    # towards, nothing in range, but it was last seen closer than this: too close -> no
+JOG_SEEN_SIDE_MM = 100.0     # the last sighting counts while the camera stayed within this sideways ...
+JOG_SEEN_TURN_COS = 0.94     # ... and turned less than ~20 degrees
+JOG_TABLE_GAP_MM = 60.0      # object processes, table taught: anything on the flange (camera body, bracket,
+                             # wrist -- hw/camera/body.py) never closer than this to the table by jog
 AUTOCAL_STEP_MM = 15.0
 AUTOCAL_SPEED_MM_S = 10.0
 AUTOCAL_SAMPLES = 12
@@ -193,6 +207,10 @@ class RawshanService:
         self._jog: Optional[dict] = None       # live jog (axis, sign, towards, until)
         self._jog_warned = 0.0
         self._jog_blocked = None               # (axis, sign) found to close on the wall before calibration
+        self._ahead_mm: Optional[float] = None # nearest thing anywhere in the frame (or the wall gap), jog guard
+        self._seen = None                      # last time something was in range: dict(mm, pos, z) camera, base
+        self._jog_X = _UNSET                   # T_flange_depth for the jog (hand-eye), None = not calibrated
+        self._jog_table_cache = (0.0, None)    # (time, Safety over the taught table) for object processes
         self._shift = [0.0, 0.0]               # total "shift area" since the corners were marked (mm)
         self._confirm = None                   # pending long first move: dict(kind, dist_mm, until)
         self._resumable = None                 # interrupted scan that can be continued: dict(cp, run_dir, t0, plan)
@@ -321,8 +339,9 @@ class RawshanService:
         # nearest thing ahead of the camera: wall centre or an obstacle in frame
         self._gap_mm = None if dist_mm is None else (
             min(dist_mm, prot.closest_mm) if prot is not None and prot.is_protruding and prot.closest_mm else dist_mm)
+        self._update_ahead(frame.depth_mm, pose)
         if self._scan is None:
-            self._jog_guard_tick(self._gap_mm)
+            self._jog_guard_tick(self._ahead_mm, pose)
 
         if self._scan is not None:
             # A scan owns the arm: no free distance hold / calibration sampling meanwhile.
@@ -1561,15 +1580,92 @@ class RawshanService:
             raise RuntimeError("для этого направления нужна калибровка")
         return wall[direction]
 
-    def _jog_towards_wall(self, axis: int, sign: int):
-        """True = this move brings the camera closer to the wall, False = away /
-        along the wall, None = unknown (no distance calibration yet)."""
+    def _jog_towards_wall(self, axis: int, sign: int, pose=None):
+        """True = this move brings the camera closer to what it looks at (the wall by the distance calibration,
+        or -- with the hand-eye -- anything along the camera's axis: a table from above), False = away / along,
+        None = unknown (neither calibration)."""
         c = self.controller.calibration
-        if c is None:
+        wall = None if c is None else (axis == c.axis and sign * c.sign < 0)  # c.sign: +1 = axis up = farther
+        z = self._camera_axis(pose)
+        cam = None if z is None else bool(sign * z[axis] > JOG_CAM_COS)
+        if cam is None:
+            return wall
+        return cam if wall is None else (wall or cam)
+
+    # --- what the jog knows about the camera (hand-eye) and what is ahead of it ---------------
+
+    def _jog_hand_eye(self):
+        if self._jog_X is _UNSET:
+            try:
+                from rawshan.calib import to_base as TB
+                from rawshan.scan.object.geometry import flange_depth
+                calib = TB.calibration()
+                self._jog_X = None if calib is None else flange_depth(calib)
+            except Exception:
+                log.exception("hand-eye for the jog")
+                self._jog_X = None
+        return self._jog_X
+
+    def _camera_T(self, pose):
+        X = self._jog_hand_eye()
+        if X is None or pose is None:
             return None
-        if axis != c.axis:
-            return False
-        return sign * c.sign < 0  # c.sign: +1 = increasing the axis increases the distance
+        return pose_to_T(pose) @ X
+
+    def _camera_axis(self, pose):
+        T = self._camera_T(pose if pose is not None else self._last_pose)
+        return None if T is None else T[:3, 2]
+
+    def _update_ahead(self, depth_mm, pose):
+        """The nearest thing in front of the camera: the wall gap, or the nearest bit anywhere in the frame (a
+        part on a table may be off the image centre); remember where it was last seen."""
+        d = np.asarray(depth_mm)[::8, ::8]
+        v = d[(d > 0) & (d < 2000)]
+        near = float(np.percentile(v, 2)) if v.size >= 0.005 * d.size else None
+        vals = [x for x in (self._gap_mm, near) if x is not None]
+        self._ahead_mm = min(vals) if vals else None
+        if self._ahead_mm is not None:
+            T = self._camera_T(pose)
+            self._seen = None if T is None else dict(mm=self._ahead_mm, pos=T[:3, 3].copy(), z=T[:3, 2].copy())
+
+    def _blind_ahead(self, pose):
+        """Nothing in range ahead: how far the nearest thing probably is (mm), from where it was last seen and
+        how the camera moved since; None = no idea (never seen from about here, or no hand-eye)."""
+        sn, T = self._seen, self._camera_T(pose)
+        if sn is None or T is None or float(T[:3, 2] @ sn["z"]) < JOG_SEEN_TURN_COS:
+            return None
+        dp = T[:3, 3] - sn["pos"]
+        along = float(dp @ sn["z"])
+        if np.linalg.norm(dp - along * sn["z"]) > JOG_SEEN_SIDE_MM:
+            return None
+        return sn["mm"] - along
+
+    def _jog_table(self):
+        """Object processes with the table taught: scan/object Safety over it (camera body vs table); else None."""
+        t, sf = self._jog_table_cache
+        if time.monotonic() - t < 2.0:
+            return sf
+        sf = None
+        if getattr(self.process, "uses_object_scan", False) and self._jog_hand_eye() is not None:
+            try:
+                from rawshan.scan.object import table as OT
+                from rawshan.scan.object.planner import Settings
+                from rawshan.scan.object.safety import Safety
+                tb = OT.load()
+                if tb is not None:
+                    sf = Safety(tb, self._jog_hand_eye(), Settings())
+            except Exception:
+                log.exception("table guard for the jog")
+        self._jog_table_cache = (time.monotonic(), sf)
+        return sf
+
+    def _table_gap_now(self, pose):
+        """(air between the lowest thing on the flange and the taught table mm, what it is, table normal) or None."""
+        sf = self._jog_table()
+        if sf is None or pose is None:
+            return None
+        gap, name = sf.table_gap(pose_to_T(pose))
+        return gap, name, np.asarray(sf.table["n"], dtype=float)
 
     def _cmd_jog(self, dir: str = "", speed: float = 20.0):
         """One 'still pressed' tick of a hold-to-move jog button. The panel
@@ -1586,16 +1682,38 @@ class RawshanService:
             raise RuntimeError("сначала остановите удержание дистанции")
         axis, sign = self._jog_axis(str(dir))
         v = min(JOG_MAX_SPEED, max(JOG_MIN_SPEED, float(speed)))
-        towards = self._jog_towards_wall(axis, sign)
-        gap = self._gap_mm
-        if towards:
-            if gap is None:
-                self._jog_refused("камера не видит стену -- к стене джогом нельзя (слишком близко или стены нет)")
+        pose = self._last_pose                              # read by the control loop every frame
+        towards = self._jog_towards_wall(axis, sign, pose)
+        gap = self._ahead_mm
+        tg = self._table_gap_now(pose)
+        down = 0.0 if tg is None else -sign * float(tg[2][axis])    # > 0: this move goes towards the table
+        if down > 0.1:                                               # object process, table taught: camera body
+            if tg[0] <= JOG_TABLE_GAP_MM:
+                self._jog_refused(f"{tg[1]}: до стола {tg[0] / 10:.1f} см -- ближе {JOG_TABLE_GAP_MM / 10:.0f} см "
+                                  "джогом нельзя")
                 return
-            if gap <= JOG_STOP_MM:
+            v = min(v, max(JOG_NEAR_SPEED, (tg[0] - JOG_TABLE_GAP_MM) * JOG_SLOW_PER_MM / down))
+        if towards:
+            hand_eye = self._jog_hand_eye() is not None
+            if gap is None:
+                est = self._blind_ahead(pose) if hand_eye else 0.0
+                if est is not None and est < JOG_BLIND_STOP_MM:
+                    self._jog_refused(
+                        f"камера перестала видеть то, что было в {est / 10:.0f} см впереди -- ближе "
+                        f"{JOG_STOP_MM / 10:.0f} см она не меряет, отъедьте" if hand_eye else
+                        "камера не видит стену -- к стене джогом нельзя (слишком близко или стены нет)")
+                    return
+                blind = JOG_BLIND_SPEED if est is not None else JOG_BLIND_UNKNOWN_SPEED
+                if v > blind and time.monotonic() - self._jog_warned > 5.0:
+                    self._jog_warned = time.monotonic()
+                    self._msg(f"Впереди в кадре пусто (дальше 34 см) -- к поверхности медленно, {blind:.0f} мм/с; "
+                              f"когда камера её увидит, остановится в {JOG_STOP_MM / 10:.0f} см")
+                v = min(v, blind)
+            elif gap <= JOG_STOP_MM:
                 self._jog_refused(f"до стены {gap / 10:.1f} см -- ближе {JOG_STOP_MM / 10:.0f} см джогом нельзя")
                 return
-            v = min(v, max(JOG_NEAR_SPEED, (gap - JOG_STOP_MM) * JOG_SLOW_PER_MM))
+            else:
+                v = min(v, max(JOG_NEAR_SPEED, (gap - JOG_STOP_MM) * JOG_SLOW_PER_MM))
         elif towards is None:
             if self._jog_blocked == (axis, sign) and (gap is None or gap <= JOG_STOP_MM + 10.0):
                 self._jog_refused(f"это направление ведёт к стене -- ближе {JOG_STOP_MM / 10:.0f} см нельзя, отъедьте")
@@ -1606,7 +1724,8 @@ class RawshanService:
         prev = self._jog
         if prev is not None and prev["axis"] == axis and prev["sign"] == sign and prev["gap0"] is not None:
             gap = prev["gap0"]  # same held button: compare against the gap when it was first pressed
-        self._jog = dict(axis=axis, sign=sign, towards=towards, gap0=gap, until=time.monotonic() + JOG_WATCHDOG_S + 0.1)
+        self._jog = dict(axis=axis, sign=sign, towards=towards, gap0=gap, until=time.monotonic() + JOG_WATCHDOG_S + 0.1,
+                         table=down > 0.1)
         try:
             self.arm.set_speed_along_axis(axis, sign * v, runtime_s=JOG_WATCHDOG_S)
         except ElfinError as e:
@@ -1625,16 +1744,27 @@ class RawshanService:
             self._jog_warned = time.monotonic()
             self._msg(text, "warn")
 
-    def _jog_guard_tick(self, gap):
-        """Every camera frame while a jog is live: stop if it closes on the wall too far."""
+    def _jog_guard_tick(self, gap, pose=None):
+        """Every camera frame while a jog is live: stop if it closes on the wall too far (or, object processes,
+        brings anything on the flange too close to the taught table)."""
         j = self._jog
         if j is None:
             return
         if time.monotonic() > j["until"]:
             self._jog = None
             return
+        if j.get("table"):
+            tg = self._table_gap_now(pose)
+            if tg is not None and tg[0] <= JOG_TABLE_GAP_MM:
+                self._jog_refused(f"Стоп: {tg[1]} в {tg[0] / 10:.1f} см от стола -- ближе "
+                                  f"{JOG_TABLE_GAP_MM / 10:.0f} см джогом нельзя")
+                return
         if j["towards"] is False:
             return
+        if j["towards"] and gap is None and self._jog_hand_eye() is not None:
+            est = self._blind_ahead(pose)                  # nothing in range: far (go on) or too close (stop)
+            if est is None or est >= JOG_BLIND_STOP_MM:
+                return
         closing = j["towards"] or (gap is not None and j["gap0"] is not None and gap < j["gap0"] - 1.0)
         if closing and (gap is None or gap <= JOG_STOP_MM):
             if j["towards"] is None:

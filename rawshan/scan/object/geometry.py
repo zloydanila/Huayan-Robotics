@@ -77,3 +77,38 @@ def transform(T, pts) -> np.ndarray:
 def rotation_deg(Ra, Rb) -> float:
     c = (np.trace(np.asarray(Ra).T @ np.asarray(Rb)) - 1.0) / 2.0
     return float(np.degrees(np.arccos(np.clip(c, -1.0, 1.0))))
+
+
+def rot_exp(v) -> np.ndarray:
+    """Rotation vector (rad) -> rotation matrix (Rodrigues)."""
+    v = np.asarray(v, dtype=float)
+    th = float(np.linalg.norm(v))
+    if th < 1e-12:
+        return np.eye(3)
+    k = v / th
+    K = np.array([[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]])
+    return np.eye(3) + np.sin(th) * K + (1.0 - np.cos(th)) * K @ K
+
+
+def rot_log(R) -> np.ndarray:
+    """Rotation matrix -> rotation vector (rad), the shortest way (angle <= pi)."""
+    R = np.asarray(R, dtype=float)
+    th = float(np.arccos(np.clip((np.trace(R) - 1.0) / 2.0, -1.0, 1.0)))
+    if th < 1e-9:
+        return np.zeros(3)
+    if np.pi - th < 1e-6:                               # half a turn: the axis from (R + I) / 2 = k k^T
+        M = (R + np.eye(3)) / 2.0
+        i = int(np.argmax(np.diag(M)))
+        return M[:, i] / np.sqrt(M[i, i]) * th
+    w = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]]) / (2.0 * np.sin(th))
+    return w * th
+
+
+def interp_T(Ta, Tb, t: float) -> np.ndarray:
+    """The pose a straight move (MoveL) passes at fraction t: position along the line, orientation along the
+    shortest turn. Interpolate the FLANGE (the controller moves the TCP = flange), not the camera."""
+    Ta, Tb = np.asarray(Ta, dtype=float), np.asarray(Tb, dtype=float)
+    T = np.eye(4)
+    T[:3, :3] = Ta[:3, :3] @ rot_exp(t * rot_log(Ta[:3, :3].T @ Tb[:3, :3]))
+    T[:3, 3] = Ta[:3, 3] + (Tb[:3, 3] - Ta[:3, 3]) * t
+    return T

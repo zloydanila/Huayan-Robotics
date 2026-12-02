@@ -20,12 +20,14 @@ data/
 # Calibration learnt on THIS robot place (calib/): standoff + wall axes, aim correction from point
 # checks, taught tool slots, dated hand-eye backups. The camera / hand-eye calibration itself
 # (color_intrinsics.json, hand_eye.json, color_depth.json, camera_color.json, depth_pattern.npz)
-# IS in git: every machine at this robot needs it.
+# IS in git: every machine at this robot needs it. So is camera_body.json (what hangs on the flange,
+# measured -- rawshan/hw/camera/body.py): it belongs to the camera mount, like hand_eye.json.
 calib/saved_calibration.json
 calib/aim_correction.json
 calib/point_checks.json
 calib/tool_slots.json
 calib/milling.json
+calib/object_table.json
 calib/hand_eye_*.json
 
 # Old layout (before 2026-12-02) -- rawshan.core.migrate moves it to data/ and calib/

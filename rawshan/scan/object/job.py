@@ -26,6 +26,7 @@ from rawshan.scan.object import store, table as TBL
 from rawshan.scan.object.geometry import camera_T, flange_pose_for, look_at
 from rawshan.scan.object.model import ObjectModel
 from rawshan.scan.object.planner import Planner, Settings
+from rawshan.scan.object.safety import Safety
 from rawshan.scan.object.voxels import EMPTY
 
 MOVE_SPEED_MM_S = 30.0
@@ -40,9 +41,10 @@ PHASE_RU = {"capture": "снимок", "cloud": "обработка кадра",
 
 
 class ObjectScanJob:
-    def __init__(self, io, table: dict, T_flange_depth, folder: str = None, settings: Settings = None):
+    def __init__(self, io, table: dict, T_flange_depth, folder: str = None, settings: Settings = None, body=None):
         self.io, self.table, self.X = io, table, np.asarray(T_flange_depth, dtype=float)
         self.s = settings or Settings()
+        self.safety = Safety(table, self.X, self.s, body)     # body: rawshan/hw/camera/body.py (None = this robot's)
         self.folder = folder or store.new_folder()
         self.model = ObjectModel(table, self.s.min_range_mm, self.s.max_range_mm)
         self.planner = None
@@ -168,8 +170,9 @@ class ObjectScanJob:
             up = np.array(self.cur_T)
             up[:3, 3] += n * max(0.0, SEARCH_HEIGHTS_MM[0] - TBL.height(self.table, up[:3, 3]))
             route.insert(0, (flange_pose_for(up, self.X), MOVE_SPEED_MM_S, "вверх"))
-        if any(TBL.height(self.table, np.asarray(p[:3])) < self.s.table_clear_mm + self.s.capsule_r_mm for p, _, _ in route):
-            self._finish("поиск детали: путь ниже стола + запас -- проверьте запомненный стол", error=True)
+        why = self.safety.route_unsafe(self.io.pose(), [p for p, _, _ in route])
+        if why:
+            self._finish(f"поиск детали: на пути {why} -- проверьте запомненный стол", error=True)
             return
         ok, text = self.io.route_ok(route)
         if not ok:
@@ -186,7 +189,7 @@ class ObjectScanJob:
         if len(self.model.pts) < MIN_PART_POINTS:
             return dict(kind="search")
         if self.planner is None:
-            self.planner = Planner(self.model, self.X, cap["intr"], T, self.s)
+            self.planner = Planner(self.model, self.X, cap["intr"], T, self.s, self.safety)
             self.search_i = None
         self.planner.visited.append(np.asarray(r["T"]))
         self.planner.refresh()

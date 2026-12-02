@@ -98,24 +98,26 @@ def _coverage(world, model_pts, tol=5.0):
 
 
 def _clearance(world, io, start_pose):
-    """Min distance from the REAL part of the flange -> camera axis over every move, and min height."""
+    """Air between the REAL part / the table and anything on the flange (camera body, bracket, wrist: body.py
+    spheres) over every move, the moves driven like a MoveL (flange straight, orientation the shortest turn)."""
     import open3d as o3d
+    from rawshan.calib.collect import pose_to_T
+    from rawshan.hw.camera.body import Body, default
     sc = o3d.t.geometry.RaycastingScene()
     for m, is_part in world.meshes:
         if is_part:
             sc.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(m))
-    pts, prev = [], None
+    body = Body(default(io.T_flange_depth))
     poses = [start_pose] + [p for route in io.routes for p, _, _ in route]
-    for pose in poses:
-        T = G.camera_T(pose, io.T_flange_depth)
-        cur = (np.asarray(pose[:3], dtype=float), T[:3, 3])
-        if prev is not None:
-            for t in np.linspace(0, 1, 30):
-                a, b = prev[0] + (cur[0] - prev[0]) * t, prev[1] + (cur[1] - prev[1]) * t
-                pts += [a + (b - a) * k for k in np.linspace(0, 1, 5)]
-        prev = cur
-    P = np.array(pts, dtype=np.float32)
-    return float(sc.compute_distance(o3d.core.Tensor(P)).numpy().min()), float(P[:, 2].min())
+    pts, r = [], []
+    for pa, pb in zip(poses[:-1], poses[1:]):
+        Ta, Tb = pose_to_T(pa), pose_to_T(pb)
+        for t in np.linspace(0, 1, 40):
+            pts.append(body.in_base(G.interp_T(Ta, Tb, t)))
+            r.append(body.r)
+    P, R = np.vstack(pts).astype(np.float32), np.concatenate(r)
+    d = sc.compute_distance(o3d.core.Tensor(P)).numpy() - R
+    return float(d.min()), float((P[:, 2] - R).min())
 
 
 class Exploration(unittest.TestCase):
@@ -145,8 +147,8 @@ class Exploration(unittest.TestCase):
 
     def test_never_near_the_real_part_nor_the_table(self):
         d, z = _clearance(self.world, self.io, self.start)
-        self.assertGreater(d, 120.0)          # the camera + flange capsule is 70 mm: >= 50 mm air
-        self.assertGreater(z, 140.0)
+        self.assertGreater(d, 50.0)           # air from the camera body / bracket / wrist to the part
+        self.assertGreater(z, 55.0)           # ... and to the table (table_gap_mm = 60)
 
     def test_files(self):
         for f in ("model.ply", "preview.png", "result.json", "grid.npz", os.path.join("shot_01", "meta.json")):
