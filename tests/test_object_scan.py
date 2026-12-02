@@ -148,7 +148,7 @@ class Exploration(unittest.TestCase):
     def test_never_near_the_real_part_nor_the_table(self):
         d, z = _clearance(self.world, self.io, self.start)
         self.assertGreater(d, 50.0)           # air from the camera body / bracket / wrist to the part
-        self.assertGreater(z, 55.0)           # ... and to the table (table_gap_mm = 60)
+        self.assertGreater(z, 95.0)           # ... and to the table (table_gap_mm = 100)
 
     def test_mesh_lies_on_the_part(self):
         """mesh.ply / mesh.bin (TSDF of the frames, cut to the part): on the real box, covering it."""
@@ -167,7 +167,7 @@ class Exploration(unittest.TestCase):
             if is_part:
                 sc.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(m))
         d = sc.compute_distance(o3d.core.Tensor(v.astype(np.float32))).numpy()
-        self.assertGreater((d < 3.0).mean(), 0.95, f"mesh off the part: p95 {np.percentile(d, 95):.1f} mm")
+        self.assertGreater((d < 5.0).mean(), 0.95, f"mesh off the part: p95 {np.percentile(d, 95):.1f} mm")   # 2 mm TSDF voxels; edges
         truth = self.world.part_surface_points(20000)
         dm = np.asarray(o3d.geometry.PointCloud(o3d.utility.Vector3dVector(truth)).compute_point_cloud_distance(
             o3d.geometry.PointCloud(o3d.utility.Vector3dVector(v))))

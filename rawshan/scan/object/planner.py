@@ -38,7 +38,8 @@ class Settings:
     max_range_mm: float = 310.0       # ... nor farther than is believed (31-34 cm: islands 1-3 cm off, 02.12)
     cluster_mm: float = 60.0          # frontier patches
     rays: tuple = (16, 10)            # rays per candidate for the score
-    table_gap_mm: float = 60.0        # air between anything on the flange (camera body, bracket, wrist) and the table
+    table_gap_mm: float = 100.0       # air between anything on the flange (camera body, bracket, wrist) and the table
+                                      # (60 -> 100 on 02.12: the robot's CV camera under ours is not in the body model)
     part_gap_mm: float = 60.0         # ... and the part as seen so far
     work_half_mm: float = 600.0       # work volume: this far around the scan's start, horizontally
     work_top_mm: float = 900.0        # ... and up to this high above the table
@@ -50,6 +51,8 @@ class Settings:
     revisit_mm: float = 40.0          # a view this close to a shot already taken ...
     revisit_deg: float = 10.0         # ... and turned less than this is not taken again
 
+
+ROLL_KEEP_MM = 15.0     # the smallest wrist turn is kept unless another turn is this much farther from the table
 
 # view directions (from the patch towards the camera): the 26 neighbours of a cube, not from below
 _DIRS = [np.array(d, dtype=float) / np.linalg.norm(d) for d in itertools.product((-1, 0, 1), repeat=3)
@@ -72,6 +75,8 @@ class Planner:
         self.s = settings or Settings()
         self.safety = safety or Safety(model.table, self.X, self.s)
         self.safety.set_work_center(np.asarray(start_cam_T)[:3, 3])
+        f = np.linalg.inv(self.X)[:3, 3]                 # where the flange is, seen from the camera
+        self._flange_dir = float(np.arctan2(f[1], f[0]))  # ... its direction in the image plane
         self.visited = []                 # camera poses of the shots taken (no second shot from the same place)
         self.blocked = []                 # camera poses the arm cannot reach (IK said no) -- not offered again
 
@@ -128,40 +133,61 @@ class Planner:
                     off = float(np.clip(s.table_view_mm - TBL.height(self.m.table, ctr) / d[2],
                                         s.min_standoff_mm, s.standoff_mm))
                 pos = ctr + d * off
-                T = self._safe_roll(pos, ctr, x_hint)
-                if T is None or self._visited(T) or self._blocked(T):
+                rolls = self._safe_rolls(pos, ctr, x_hint)
+                if not rolls or self._visited(rolls[0]) or self._blocked(rolls[0]):
                     continue
-                tg = g.visible(T, rays, s.min_range_mm, s.max_range_mm, frontier)
+                tg = g.visible(rolls[0], rays, s.min_range_mm, s.max_range_mm, frontier)
                 if len(tg) < s.min_gain:
                     continue
                 move = float(np.linalg.norm(pos - cur_c))
-                turn = rotation_deg(np.asarray(cur_T_cam)[:3, :3], T[:3, :3])
-                score = len(tg) / (1.0 + move / s.move_mm_cost + turn / s.turn_deg_cost)
-                views.append(View(T, flange_pose_for(T, self.X), len(tg), score, tg))
-        views.sort(key=lambda v: -v.score)
+                score = len(tg) / (1.0 + move / s.move_mm_cost)
+                views.append((score, len(tg), tg, rolls))
+        views.sort(key=lambda v: -v[0])
         out = []
-        for v in views:
-            route = self.transit(cur_T_cam, v.T_cam)
-            if route is None:
-                continue
-            v.route = route
-            out.append(v)
+        for score, gain, tg, rolls in views:
+            for T in rolls:                                  # farthest from the table first; the first with a way
+                if self._blocked(T):
+                    continue
+                route = self.transit(cur_T_cam, T)
+                if route is None:
+                    continue
+                turn = rotation_deg(np.asarray(cur_T_cam)[:3, :3], T[:3, :3])
+                v = View(T, flange_pose_for(T, self.X), gain, score / (1.0 + turn / s.turn_deg_cost), tg)
+                v.route = route
+                out.append(v)
+                break
             if len(out) >= s.max_candidates:
                 break
         return out
 
-    def _safe_roll(self, pos, target, x_hint):
-        """The camera at pos looking at target, turned about its axis the first safe way of: the smallest wrist
-        turn from now, the long side of the camera level (two ways: bracket above / below it). None: none is."""
+    def _safe_rolls(self, pos, target, x_hint) -> list:
+        """The camera at pos looking at target, turned about its axis: the smallest wrist turn from now, the
+        long side of the camera level (two ways), the flange side of the camera up -- the safe ones, farthest
+        from the table first (the smallest turn first if it is within ROLL_KEEP_MM of the best). The caller
+        takes the first one it has a safe way to (a turn of the wrist near the part may not be).
+        Why farthest (2026-12-02, an emergency stop on the robot): looking down at 45 deg with the flange side
+        of the camera towards the table, what hangs there (the bracket, the robot's own CV camera -- not in the
+        body model) came down to the table; the turn that keeps the flange side up keeps all of it up."""
         z = np.asarray(target, dtype=float) - pos
         z /= np.linalg.norm(z)
+        hints = [x_hint]
         level = np.cross(z, [0.0, 0.0, 1.0])
-        hints = [x_hint] + ([level, -level] if np.linalg.norm(level) > 0.2 else [])
-        for h in hints:
+        if np.linalg.norm(level) > 0.2:
+            hints += [level, -level]
+        up = np.array([0.0, 0.0, 1.0]) - z * z[2]
+        if np.linalg.norm(up) > 0.2:                      # the flange side (in the image plane) straight up
+            e1 = up / np.linalg.norm(up)
+            e2 = np.cross(z, e1)
+            hints.append(np.cos(self._flange_dir) * e1 - np.sin(self._flange_dir) * e2)
+        safe = []
+        for k, h in enumerate(hints):
             T = look_at(pos, target, h)
-            if not self.unsafe(T):
-                return T
-        return None
+            if self.unsafe(T):
+                continue
+            gap = self.safety.table_gap(self.safety.flange_of(T))[0]
+            safe.append((gap + (ROLL_KEEP_MM if k == 0 else 0.0), T))
+        safe.sort(key=lambda r: -r[0])
+        return [T for _, T in safe]
 
     def _near(self, T, poses) -> bool:
         """Same place, looking the same way -- the turn about the camera's own axis does not change the view."""

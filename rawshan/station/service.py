@@ -125,7 +125,7 @@ JOG_BLIND_UNKNOWN_SPEED = 10.0   # towards, nothing in range, nothing seen from 
 JOG_BLIND_STOP_MM = 200.0    # towards, nothing in range, but it was last seen closer than this: too close -> no
 JOG_SEEN_SIDE_MM = 100.0     # the last sighting counts while the camera stayed within this sideways ...
 JOG_SEEN_TURN_COS = 0.94     # ... and turned less than ~20 degrees
-JOG_TABLE_GAP_MM = 60.0      # object processes, table taught: anything on the flange (camera body, bracket,
+JOG_TABLE_GAP_MM = 100.0     # object processes, table taught: anything on the flange (camera body, bracket,
                              # wrist -- hw/camera/body.py) never closer than this to the table by jog
 AUTOCAL_STEP_MM = 15.0
 AUTOCAL_SPEED_MM_S = 10.0
