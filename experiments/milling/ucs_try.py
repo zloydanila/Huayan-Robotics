@@ -148,7 +148,19 @@ def save_local(points, ours, ctl):
 
 
 def main():
-    print("connect:", cps.HRIF_Connect(BOX, HOST, 10003))
+    n = cps.HRIF_Connect(BOX, HOST, 10003)
+    try:
+        ok = n == 0 and cps.HRIF_IsConnected(BOX) and len(call(cps.HRIF_ReadCurFSM, BOX, RBT, what="ReadCurFSM")) > 0
+    except Exception:            # noqa: BLE001 -- the SDK throws all sorts on a dead socket
+        ok = False
+    if not ok:
+        print(f"\nНЕТ СВЯЗИ с контроллером {HOST}:10003 (connect={n}). Проверьте:\n"
+              "  1) сервер Rawshan закрыт (он держит своё подключение): Get-Process python | Stop-Process\n"
+              f"  2) ping {HOST} отвечает (TTL=63); если нет -- на маке sudo ~/rawshan-nat.sh, адаптер en8 на месте\n"
+              "  3) на пульте робот включён, нет аварийного стопа")
+        cps.HRIF_DisConnect(BOX)
+        return
+    print("связь с контроллером есть")
     points, u = [None, None, None], None
     try:
         tcp = info()
