@@ -53,7 +53,7 @@ ALLOWED_COMMANDS = {"connect", "disconnect", "stop", "cal_distance_start", "cal_
                     "jog", "jog_stop", "auto_calibrate", "shift_area", "scan_resume",
                     "ql_lock", "ql_unlock", "traj_dry", "point_at", "point_miss", "aim_apply", "aim_reset", "relocalize",
                     "area_map", "area_apply", "goto_scan_end", "guard_accept",
-                    "tool_teach", "tool_pick", "tool_place"}
+                    "tool_teach", "tool_pick", "tool_place", "tool_continue"}
 # Arguments a command may carry in its JSON body (anything else is dropped).
 COMMAND_ARGS = {"corner": {"n"}, "set_overlap": {"value"}, "jog": {"dir", "speed"}, "shift_area": {"dx", "dy"},
                 "traj_dry": {"run", "layer", "width", "pass_mm", "plumb"}, "point_at": {"run", "u", "v"}, "point_miss": {"x", "y"}, "relocalize": {"run", "test"}, "area_apply": {"warn"}, "area_map": {"sx", "sy"}, "goto_scan_end": {"run"},

@@ -26,6 +26,7 @@ APPROACH_SPEED_MM_S = 30.0     # free air to / from the approach pose
 DOCK_SPEED_MM_S = 10.0         # the last straight bit into the plate and out of it
 MIN_DOCK_MM = 20.0             # approach must be at least this far from dock (room to come in straight)
 MAX_DOCK_MM = 200.0            # ... and not farther (the straight bit is slow and blind)
+PAUSE_TEXT = "стою над инструментом -- проверьте и нажмите «Продолжить»"
 MAX_TEACH_ROT_DEG = 2.0        # approach and dock: the same tool orientation (a straight move in)
 
 
@@ -99,19 +100,22 @@ def teach(slots: dict, n: int, which: str, pose) -> dict:
 def steps(slot: dict, op: str):
     """The sequence for op 'pick' / 'place': list of (kind, arg, label):
     ('move', (pose, speed), text) | ('lock', None, text) | ('unlock', None, text)
-    | ('expect', True/False, text) -- the lock must read locked / open here."""
+    | ('expect', True/False, text) -- the lock must read locked / open here
+    | ('pause', None, text) -- stand still until the operator presses «Продолжить»."""
     why = check_slot(slot)
     if why:
         raise TeachError(why)
     a, d = tuple(slot["approach"]), tuple(slot["dock"])
     if op == "pick":
         return [("move", (a, APPROACH_SPEED_MM_S), "к точке подхода"),
+                ("pause", None, PAUSE_TEXT),
                 ("move", (d, DOCK_SPEED_MM_S), "медленно в стыковку"),
                 ("lock", None, "закрываю замок"),
                 ("expect", True, "проверка: замок закрыт"),
                 ("move", (a, DOCK_SPEED_MM_S), "медленно назад с инструментом")]
     if op == "place":
         return [("move", (a, APPROACH_SPEED_MM_S), "к точке подхода"),
+                ("pause", None, PAUSE_TEXT),
                 ("move", (d, DOCK_SPEED_MM_S), "медленно в стыковку"),
                 ("unlock", None, "открываю замок"),
                 ("expect", False, "проверка: замок открыт"),

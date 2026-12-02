@@ -277,6 +277,7 @@
     '     <button class="rs-b small" data-tteach="1" id="rs-tool-td">Запомнить стыковку</button></div>' +
     '    <div class="rs-row" style="margin:6px 0 0"><button class="rs-b small primary" data-tool="pick" id="rs-tool-pick">Взять инструмент</button>' +
     '     <button class="rs-b small" data-tool="place" id="rs-tool-place">Вернуть инструмент</button>' +
+    '     <button class="rs-b small warn" data-cmd="tool_continue" id="rs-tool-go" style="display:none">Продолжить: вниз в стыковку</button>' +
     '     <span class="rs-muted" id="rs-tool-info"></span></div></div></div>' +
     '   <div class="rs-box"><div class="h">Сообщения</div><div class="in" id="rs-msgs"></div></div>' +
     '  </div>' +
@@ -680,6 +681,8 @@
     $("rs-tool-place").disabled = off || !usable || !(q && !q.error && q.locked);
     var info = !sl ? "" : sl.problem ? sl.problem : "готово: подход в " + (sl.dist_mm / 10).toFixed(1) + " см от стыковки";
     if (s.scan && s.scan.kind === "tool") info = s.scan.phase_ru + " (" + s.scan.done + "/" + s.scan.total + ")";
+    var waiting = !!(s.scan && s.scan.kind === "tool" && s.scan.waiting);
+    $("rs-tool-go").style.display = waiting ? "" : "none";
     guard($("rs-tool-info")).innerHTML = esc(info);
   }
 

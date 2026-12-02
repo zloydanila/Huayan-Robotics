@@ -60,15 +60,15 @@ class Teach(unittest.TestCase):
 class Steps(unittest.TestCase):
     def test_pick(self):
         st = TS.steps(taught()[1], "pick")
-        self.assertEqual([k for k, _, _ in st], ["move", "move", "lock", "expect", "move"])
-        self.assertEqual(st[1][1], (DOCK, TS.DOCK_SPEED_MM_S))       # slow into the plate
-        self.assertEqual(st[3][1], True)
-        self.assertEqual(st[4][1], (APPROACH, TS.DOCK_SPEED_MM_S))   # slow out with the tool
+        self.assertEqual([k for k, _, _ in st], ["move", "pause", "move", "lock", "expect", "move"])
+        self.assertEqual(st[2][1], (DOCK, TS.DOCK_SPEED_MM_S))       # slow into the plate, only after «Продолжить»
+        self.assertEqual(st[4][1], True)
+        self.assertEqual(st[5][1], (APPROACH, TS.DOCK_SPEED_MM_S))   # slow out with the tool
 
     def test_place(self):
         st = TS.steps(taught()[1], "place")
-        self.assertEqual([k for k, _, _ in st], ["move", "move", "unlock", "expect", "move"])
-        self.assertEqual(st[3][1], False)
+        self.assertEqual([k for k, _, _ in st], ["move", "pause", "move", "unlock", "expect", "move"])
+        self.assertEqual(st[4][1], False)
 
     def test_untaught_slot_refused(self):
         with self.assertRaises(TS.TeachError):
