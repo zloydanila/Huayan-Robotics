@@ -47,6 +47,25 @@ HTTP_PORT = 8000
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 INJECT_TAG = '<script src="/rawshan/static/panel.js" defer></script>'
 
+
+def inject_tag() -> str:
+    """The panel's script tag with the file's version (mtime): a new panel.js after `git pull` is fetched at
+    once instead of the browser's cached one (2026-12-02: Edge kept the old panel even after Ctrl+F5)."""
+    try:
+        v = int(os.path.getmtime(os.path.join(STATIC_DIR, "panel.js")))
+    except OSError:
+        v = 0
+    return f'<script src="/rawshan/static/panel.js?v={v}" defer></script>'
+
+
+class _RevalidatedStatic(StaticFiles):
+    """Our own files (panel, 3D views): the browser must ask every time (a cheap 304 if unchanged)."""
+
+    async def get_response(self, path, scope):
+        resp = await super().get_response(path, scope)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
 # Commands the panel may send to the robot service (anything else -> 404): the station's own ...
 STATION_COMMANDS = {"connect", "disconnect", "stop", "cal_distance_start", "cal_x_start", "cal_y_start",
                     "cal_confirm", "cal_cancel", "save_calibration", "load_calibration", "hold_start", "reset_fault",
@@ -141,7 +160,7 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
         await app.state.client.aclose()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.mount("/rawshan/static", StaticFiles(directory=STATIC_DIR), name="rawshan-static")
+    app.mount("/rawshan/static", _RevalidatedStatic(directory=STATIC_DIR), name="rawshan-static")
     os.makedirs(RUNS_DIR, exist_ok=True)
     app.mount("/rawshan/runs", StaticFiles(directory=RUNS_DIR), name="rawshan-runs")  # scan results (heightmap.png, ...)
     os.makedirs(WALLS_DIR, exist_ok=True)
@@ -331,8 +350,9 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
             return HTMLResponse(f"<h3>Rawshan: контроллер {controller} недоступен ({e.__class__.__name__})</h3>",
                                 status_code=502)
         html = r.text
-        if INJECT_TAG not in html:
-            html = html.replace("</body>", INJECT_TAG + "\n</body>", 1) if "</body>" in html else html + INJECT_TAG
+        if "/rawshan/static/panel.js" not in html:
+            tag = inject_tag()
+            html = html.replace("</body>", tag + "\n</body>", 1) if "</body>" in html else html + tag
         return HTMLResponse(html, status_code=r.status_code, headers={"Cache-Control": "no-store"})
 
     @app.api_route("/ui/{path:path}", methods=["GET", "HEAD"])
