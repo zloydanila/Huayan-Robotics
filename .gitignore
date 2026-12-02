@@ -48,3 +48,4 @@ modules/hand_eye/point_checks.json
 
 # taught tool slots of this robot place (QuickLink pick-up / return)
 modules/elfin/tool_slots.json
+modules/cnc/tests/ucs_try_last.json
