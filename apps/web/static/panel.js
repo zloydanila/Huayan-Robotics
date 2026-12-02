@@ -388,8 +388,18 @@
     '    <div class="rs-row" style="margin-top:10px"><button class="rs-b warn" data-cmd="mill_check" id="rs-mill-check" ' +
     '      title="вся траектория через кинематику контроллера: сингулярности, недосягаемость, пределы суставов. Рука не двигается">Проверить</button>' +
     '     <button class="rs-b small" data-cmd="mill_check_cancel" id="rs-mill-ccancel" style="display:none">Остановить</button>' +
-    '     <button class="rs-b primary" disabled title="следующий шаг">Старт</button><span class="rs-muted" id="rs-mill-cwhy"></span></div>' +
-    '    <div id="rs-mill-cres" style="font-size:13px"></div></div></div>' +
+    '     <span class="rs-muted" id="rs-mill-cwhy"></span></div>' +
+    '    <div id="rs-mill-cres" style="font-size:13px"></div>' +
+    '    <div class="rs-row" style="margin-top:10px"><button class="rs-b" id="rs-mill-air" ' +
+    '      title="та же траектория, поднятая над деталью: шпиндель выключен, проверка движения">Прогон в воздухе</button>' +
+    '     <span class="rs-muted">выше на</span><input class="rs-inp" id="rs-mill-lift" type="number" min="1" step="1" value="10" style="width:64px"><span class="rs-muted">мм</span>' +
+    '     <button class="rs-b primary" id="rs-mill-start" title="резка по программе: перед M3 рука остановится и попросит включить шпиндель">Старт</button>' +
+    '     <button class="rs-b warn" id="rs-mill-pause" style="display:none">Пауза</button>' +
+    '     <button class="rs-b primary" data-cmd="mill_continue" id="rs-mill-cont" style="display:none">Продолжить</button>' +
+    '     <span class="rs-muted" id="rs-mill-rwhy"></span></div>' +
+    '    <div class="rs-row"><span class="rs-muted">Скорость</span><input type="range" id="rs-mill-spd" min="1" max="100" value="30" style="flex:1">' +
+    '     <b id="rs-mill-spdv">30%</b></div>' +
+    '    <div id="rs-mill-run" style="font-size:13px"></div></div></div>' +
     '   <div class="rs-step" id="rs-proc-card" style="display:none"><div class="h"><span class="n">2</span>' +
     '    <span class="t" id="rs-proc-title">Процесс</span><span class="rs-tag info">в разработке</span></div>' +
     '    <div class="in" id="rs-proc-in"></div></div>' +
@@ -1107,7 +1117,7 @@
   }
 
   // milling: load a G-code program, see it in 3D (apps/web/routes/milling.py; gcode3d.js). Needs no robot.
-  var millView = null, millLoading = null, millListed = false;
+  var millView = null, millLoading = null, millListed = false, millRunLine = 0;
   function loadGcode3d() {
     if (window.RawshanGcode3D && window.THREE && THREE.OrbitControls) return Promise.resolve();
     if (millLoading) return millLoading;
@@ -1213,12 +1223,33 @@
         }).join("") + (c.n_issues > (c.issues || []).length ? '<div class="rs-muted">… и ещё ' + (c.n_issues - c.issues.length) + "</div>" : "");
     }
     guard($("rs-mill-cres")).innerHTML = h;
+    // run
+    var r = m.run, ok = c && c.program === m.program && c.worst !== "bad";
+    var rwhy = r ? "" : why || (chk ? "идёт проверка" : !c || c.program !== m.program ? "сначала «Проверить»" : c.worst === "bad" ? "в проверке есть красные точки" : "");
+    $("rs-mill-air").disabled = $("rs-mill-start").disabled = !!rwhy || !ok || !!r;
+    $("rs-mill-rwhy").textContent = rwhy;
+    $("rs-mill-pause").style.display = r && !r.paused ? "" : "none";
+    $("rs-mill-cont").style.display = r && r.paused ? "" : "none";
+    if (document.activeElement !== $("rs-mill-spd") && m.speed_pct) { $("rs-mill-spd").value = m.speed_pct; $("rs-mill-spdv").textContent = m.speed_pct + "%"; }
+    var rh = "";
+    if (r) {
+      var pct = r.total ? Math.round(100 * r.done / r.total) : 0;
+      rh = '<div>' + (r.lift ? "Прогон в воздухе (+" + r.lift + " мм)" : "Резка") + " «" + esc(r.program) + "»: " + r.done + " / " + r.total +
+        (r.line ? ", строка " + r.line : "") + ", " + Math.round(r.elapsed_s || 0) + " с" + (r.paused ? " — <b>пауза</b>" : "") + "</div>" + bar(pct) +
+        (r.prompt ? '<div style="color:' + C.orange + '">' + esc(r.prompt) + "</div>" : "");
+      if (millView && r.line && r.line !== millRunLine) { millRunLine = r.line; millView.highlightLine(r.line); $("rs-mill-ln").value = r.line; }
+    } else millRunLine = 0;
+    guard($("rs-mill-run")).innerHTML = rh;
     var mk = c && c.program === millShown ? c.program + "/" + c.seconds + "/" + c.marks.length : "";
     if (millView && mk !== millMarksKey) { millMarksKey = mk; millView.setMarks(mk ? c.marks : null); }
   }
   root.addEventListener("click", function (e) {
     var b = e.target.closest("[data-mpt]");
     if (b && !b.disabled) send("mill_ucs_point", { n: +b.getAttribute("data-mpt") });
+    if (e.target.closest("#rs-mill-air")) send("mill_run", { lift: Math.max(1, +$("rs-mill-lift").value || 10) });
+    if (e.target.closest("#rs-mill-start") && window.confirm("Старт резки: рука пойдёт по программе на детали.\n" +
+        "Шпиндель включите, когда панель попросит (перед M3). Держите руку на «СТОП». Начать?")) send("mill_run", { lift: 0 });
+    if (e.target.closest("#rs-mill-pause")) send("mill_pause");
     if (e.target.closest("#rs-mill-lenset")) send("mill_tool", { length: +$("rs-mill-len").value || 0 });
     if (e.target.closest("#rs-mill-usave")) {
       var nm = $("rs-mill-uname").value.trim();
@@ -1249,6 +1280,8 @@
     millBusy("Открываю " + n + "…");
     api("GET", "/milling/program?name=" + encodeURIComponent(n)).then(showMill)["catch"](function () { showMill(null); });
   });
+  $("rs-mill-spd").addEventListener("input", function (e) { $("rs-mill-spdv").textContent = e.target.value + "%"; });
+  $("rs-mill-spd").addEventListener("change", function (e) { send("mill_speed", { pct: +e.target.value }); });
   $("rs-mill-rap").addEventListener("change", function (e) { if (millView) millView.showRapids(e.target.checked); });
   $("rs-mill-ln").addEventListener("input", function (e) { if (millView) millView.highlightLine(+e.target.value); });
   $("rs-mill-reset").addEventListener("click", function () { if (millView) millView.resetView(); });

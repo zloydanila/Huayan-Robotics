@@ -50,6 +50,10 @@ class MillingProcess(Process):
         "mill_program": {"program"},          # the program to check / run
         "mill_check": set(),
         "mill_check_cancel": set(),
+        "mill_run": {"lift"},                  # lift > 0: the air run, the whole program that many mm higher
+        "mill_pause": set(),
+        "mill_continue": set(),                # after a pause / a spindle prompt
+        "mill_speed": {"pct"},                 # the controller's speed override, 1..100 %
     }
 
     def __init__(self, station):
@@ -245,6 +249,97 @@ class MillingProcess(Process):
             if not quiet:
                 self.st._msg("Проверка остановлена")
 
+    # --- the run: the station's route job (STOP, heartbeat, faults apply) ---------------------------------
+
+    def _run_job(self):
+        s = self.st._scan
+        return s if s is not None and s.get("kind") == "mill" else None
+
+    def cmd_mill_run(self, lift=0.0):
+        lift = float(lift)
+        if not 0.0 <= lift <= 100.0:
+            raise RuntimeError("подъём для прогона в воздухе: 0…100 мм")
+        if self.ucs is None:
+            raise RuntimeError("сначала задайте UCS детали")
+        if not self.program:
+            raise RuntimeError("откройте программу")
+        c = self.check
+        if c is None or c.get("program") != self.program:
+            raise RuntimeError("сначала «Проверить» (после любой смены UCS, нуля, инструмента или программы)")
+        if c["worst"] == "bad":
+            raise RuntimeError("проверка нашла красные точки -- запускать нельзя")
+        self._need_arm()
+        if self.st._scan is not None:
+            raise RuntimeError("рука занята")
+        prog = G.parse(P.load_text(self.program))
+        if not prog.ok:
+            raise RuntimeError("в программе ошибки")
+        pose = self.st.arm.read_tcp_pose().as_tuple()
+        rpy = C.tool_rpy(self.ucs, pose[3:6])
+        route, lines, pauses = C.run_route(prog, self.ucs, self.zero, rpy, self.tcp_offset, self._tip(pose), lift)
+        if not route:
+            raise RuntimeError("в программе нет перемещений")
+        if not self.st._long_move_ok("mill", route[1][0], "к началу программы"):
+            return
+        self.st.heartbeat()
+        self.st.arm.stop()
+        self._set_override(self._speed_pct)
+        self.st._scan = dict(kind="mill", phase="trajdry", route=route, idx=0, sent=False, t0=time.monotonic(),
+                             first_speed=C.RUN_RAPID_MM_S, lines=lines, pauses=pauses, paused=False, prompt="",
+                             asked=set(), program=self.program, lift=lift)
+        what = f"Прогон в воздухе (+{lift:.0f} мм)" if lift else "Фрезеровка"
+        self.st._msg(f"{what}: «{self.program}», {len(route)} точек, скорость {self._speed_pct}%. СТОП -- красная "
+                     "кнопка. Сначала подъём над деталью и подход к первой точке")
+
+    def cmd_mill_pause(self):
+        s = self._run_job()
+        if s is None:
+            raise RuntimeError("программа не идёт")
+        s.update(paused=True, prompt="пауза -- «Продолжить»", sent=False)
+        self.st.arm.stop()                        # the current MoveL is sent again on «Продолжить»
+        self.st._msg("Пауза: рука остановлена")
+
+    def cmd_mill_continue(self):
+        s = self._run_job()
+        if s is None:
+            raise RuntimeError("программа не идёт")
+        self.st.heartbeat()
+        if s["idx"] in s["pauses"]:
+            s["asked"].add(s["idx"])
+        s.update(paused=False, prompt="")
+
+    _speed_pct = 30
+
+    def cmd_mill_speed(self, pct=30):
+        pct = int(max(1, min(100, float(pct))))
+        self._speed_pct = pct
+        self._set_override(pct)
+
+    def _set_override(self, pct):
+        arm = self.st.arm
+        if arm is not None and hasattr(arm, "cps"):
+            n = arm.cps.HRIF_SetOverride(arm.box_id, arm.rbt_id, pct / 100.0)
+            if n != 0:
+                self.st._msg(f"скорость {pct}% не применилась (код {n})", "warn")
+
+    def before_route_step(self, job: dict) -> bool:
+        if job.get("kind") != "mill":
+            return False
+        if job["paused"]:
+            return True
+        k = job["idx"]
+        if k in job["pauses"] and k not in job["asked"] and not job["sent"]:
+            job.update(paused=True, prompt=job["pauses"][k])
+            self.st._msg(job["pauses"][k], "warn")
+            return True
+        return False
+
+    def route_done_text(self, job: dict) -> str:
+        if job.get("kind") != "mill":
+            return super().route_done_text(job)
+        return ("Прогон в воздухе завершён" if job.get("lift") else "Программа выполнена") + \
+            f": «{job.get('program')}» за {time.monotonic() - job['t0']:.0f} с. Выключите шпиндель"
+
     # --- station hooks ----------------------------------------------------------------------------------
 
     def on_deselect(self):
@@ -293,7 +388,12 @@ class MillingProcess(Process):
                 u = U.to_ucs(self.ucs, tip)
                 live.update(ucs=[round(v, 2) for v in u], prog=[round(a - b, 2) for a, b in zip(u, self.zero)])
         j = self._job
-        return dict(milling=dict(
+        r = self._run_job()
+        run = None if r is None else dict(
+            program=r["program"], lift=r["lift"], done=r["idx"], total=len(r["route"]), paused=r["paused"],
+            prompt=r["prompt"], line=r["lines"][min(r["idx"], len(r["lines"]) - 1)] if r["lines"] else 0,
+            elapsed_s=round(time.monotonic() - r["t0"]))
+        return dict(milling=dict(run=run, speed_pct=self._speed_pct,
             tool_len_mm=self.tool_len, tcp_mm=self.tcp_offset, tcp_at=self._store.get("tcp_at"),
             tcp_rms_mm=self._store.get("tcp_rms_mm"), points=self.points, ucs=self.ucs, ucs_name=self.ucs_name, zero=self.zero,
             ucs_points=[U.to_ucs(self.ucs, p) if (self.ucs and p) else None for p in self.points],

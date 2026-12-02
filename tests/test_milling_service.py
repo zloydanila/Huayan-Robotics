@@ -11,6 +11,7 @@ from rawshan.processes.milling import process as MP
 from rawshan.processes.milling import programs as P
 
 SQUARE = "G21 G90\nG0 Z5\nG0 X0 Y0\nG1 Z-1 F600\nG1 X50\nY30\nX0\nY0\nG0 Z5\nM30\n"
+SPINDLE = "G21 G90\nG0 Z5\nM3 S12000\nG0 X0 Y0\nG1 Z-1 F1200\nG1 X20\nG0 Z5\nM5\nM30\n"
 
 
 class MillingOnStation(unittest.TestCase):
@@ -114,6 +115,57 @@ class MillingOnStation(unittest.TestCase):
         self.run_cmd("mill_tool", length=80)                           # typing a length replaces the calibration
         self.assertEqual(self.mill()["tcp_mm"], [0.0, 0.0, 80.0])
         self.assertIsNone(self.mill()["tcp_at"])
+
+    def checked(self, program):
+        P.save(program, SQUARE if program == "sq.nc" else SPINDLE)
+        self.teach()
+        self.run_cmd("mill_program", program=program)
+        self.run_cmd("mill_check")
+        self.assertTrue(fakes.wait_for(lambda: self.mill()["check"] is not None, 20, self.svc), self.msgs())
+        self.arm.p[:3] = (60, 10, 30)                    # above the part (UCS Z up = base Z up here)
+        self.arm.p[3:] = (180.0, 0, 0)
+
+    def wait_run_done(self, timeout=40):
+        return fakes.wait_for(lambda: self.mill()["run"] is None, timeout, self.svc)
+
+    def test_air_run_follows_the_program_lifted(self):
+        self.checked("sq.nc")
+        self.run_cmd("mill_run", lift=10)
+        self.assertIsNotNone(self.mill()["run"], self.msgs())
+        lowest = [1e9]
+
+        def low():
+            lowest[0] = min(lowest[0], float(self.arm.p[2]))
+            return self.mill()["run"] is None
+        self.assertTrue(fakes.wait_for(low, 60, self.svc, step=0.05), self.msgs())
+        self.assertIn("Прогон в воздухе завершён", self.msgs(6))
+        # the program's deepest point Z-1 at +10 mm: tip at 9 mm above the UCS origin (flange = tip, TCP 0)
+        self.assertGreater(lowest[0], 8.0)
+        self.assertLess(lowest[0], 10.5)
+        self.assertEqual([round(v) for v in self.arm.p[:3]], [50, 0, 15])   # G0 Z5 at X0 Y0 (+10) ... last point
+
+    def test_spindle_prompt_pause_and_continue(self):
+        self.checked("sp.nc")
+        self.run_cmd("mill_run", lift=0)
+        self.assertTrue(fakes.wait_for(lambda: (self.mill()["run"] or {}).get("paused"), 30, self.svc), self.msgs())
+        self.assertIn("включите шпиндель", self.mill()["run"]["prompt"])
+        self.run_cmd("mill_continue")
+        self.run_cmd("mill_pause")
+        self.assertTrue(self.mill()["run"]["paused"])
+        self.run_cmd("mill_continue")
+        self.assertTrue(self.wait_run_done(), self.msgs())
+        self.assertIn("Программа выполнена", self.msgs(6))
+
+    def test_run_needs_a_check_and_stop_stops_it(self):
+        self.teach()
+        self.run_cmd("mill_program", program="sq.nc")
+        self.run_cmd("mill_run", lift=10)
+        self.assertIn("сначала «Проверить»", self.msgs())
+        self.checked("sq.nc")
+        self.run_cmd("mill_run", lift=10)
+        self.assertIsNotNone(self.mill()["run"])
+        self.run_cmd("stop")
+        self.assertIsNone(self.mill()["run"])
 
     def test_refusals(self):
         self.run_cmd("mill_check")

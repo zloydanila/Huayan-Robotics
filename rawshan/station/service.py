@@ -327,7 +327,7 @@ class RawshanService:
         if self._scan is not None:
             # A scan owns the arm: no free distance hold / calibration sampling meanwhile.
             ahead = self._scan_guard_tick(frame, dist_mm)
-            if prot is not None and prot.is_protruding and self._scan["kind"] not in ("tool", "object"):
+            if prot is not None and prot.is_protruding and self._scan["kind"] not in ("tool", "object", "mill"):
                 self._abort_scan(protrusion_text)   # (docking a tool: the table / tool is near the camera by design)
             elif ahead is not None:
                 kind = self._scan["kind"]

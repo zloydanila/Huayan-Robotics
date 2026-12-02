@@ -88,3 +88,33 @@ class Check(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Run(unittest.TestCase):
+    PROG = "G21 G90\nG0 Z5\nM3 S10000\nG0 X10 Y0\nG1 Z-1 F600\nG1 X40\nG0 Z5\nM0\nG0 X0\nM30\n"
+
+    def setUp(self):
+        self.ucs = (100.0, 50.0, 20.0, 0.0, 0.0, 0.0)
+        self.prog = G.parse(self.PROG)
+        self.rpy = (180.0, 0.0, 0.0)
+
+    def test_approach_goes_up_then_over_then_down(self):
+        route, lines, pauses = C.run_route(self.prog, self.ucs, (0, 0, 0), self.rpy, (0, 0, 0), (300, 50, 25))
+        a, b = route[0][0], route[1][0]
+        self.assertAlmostEqual(a[0], 300); self.assertAlmostEqual(a[2], 30)   # straight up to the safe Z (5+5 above UCS)
+        self.assertAlmostEqual(b[0], 100); self.assertAlmostEqual(b[2], 30)   # over the first point (G0 Z5 at X0 Y0)
+        self.assertEqual(lines[:2], [0, 0])
+        self.assertTrue(all(v <= C.RUN_RAPID_MM_S for _, v, _ in route))
+        self.assertEqual(sorted(pauses.values())[0].split(":")[0] in ("строка 3", "строка 8"), True)
+        self.assertEqual(len(pauses), 2)                                        # M3 and M0
+
+    def test_air_run_is_lifted_and_has_no_spindle_prompt(self):
+        route, _, pauses = C.run_route(self.prog, self.ucs, (0, 0, 0), self.rpy, (0, 0, 0), (110, 50, 25), lift_mm=10)
+        self.assertAlmostEqual(min(p[2] for p, _, _ in route), 20 - 1 + 10)
+        self.assertEqual(len(pauses), 1)
+        self.assertIn("M0", list(pauses.values())[0])
+
+    def test_flange_pose_accounts_for_the_tcp(self):
+        tip = (100.0, 0.0, 50.0, 180.0, 0.0, 0.0)                 # tool pointing down
+        f = C.flange_pose(tip, (0, 0, 40))
+        self.assertAlmostEqual(f[2], 90.0)                          # flange 40 mm above the tip
