@@ -88,6 +88,35 @@ RUNS_DIR = _paths.RUNS_DIR
 WALLS_DIR = _paths.WALLS_DIR
 RUN_NAME_RE = _paths.RUN_NAME_RE
 
+# Names a process keeps itself (a G-code file, a saved UCS): a plain short name, never a path.
+_NAME_ARGS = {"program", "ucs"}
+
+
+def command_args(name: str, body) -> dict:
+    """The arguments of a command from its JSON body: only the ones COMMAND_ARGS lists, each checked."""
+    args = {}
+    if name not in COMMAND_ARGS or not isinstance(body, dict):
+        return args
+    for k, v in body.items():
+        if k not in COMMAND_ARGS[name]:
+            continue
+        if k == "dir":
+            if v in JOG_DIRECTIONS:
+                args[k] = v
+        elif k == "run":            # a scan folder name, nothing else (no paths)
+            if isinstance(v, str) and RUN_NAME_RE.match(v):
+                args[k] = v
+        elif k == "process":        # a process id from the registry, nothing else
+            if v in _processes.names():
+                args[k] = v
+        elif k in _NAME_ARGS:       # the process checks the name itself; here only: short, no path
+            if isinstance(v, str) and len(v) <= 120 and not any(c in v for c in "/\\\0") and v.strip() not in (".", ".."):
+                args[k] = v.strip()
+        elif isinstance(v, (int, float)) and not isinstance(v, bool):
+            args[k] = v
+    return args
+
+
 # Hop-by-hop headers (RFC 7230) and ones httpx/uvicorn recompute -- never copied through.
 _SKIP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
                  "transfer-encoding", "upgrade", "content-length", "content-encoding", "host"}
@@ -283,27 +312,13 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
             return JSONResponse({"ok": False, "error": f"unknown command {name}"}, status_code=404)
         if svc is None:
             return JSONResponse({"ok": False, "error": "no robot service"}, status_code=503)
-        args = {}
+        body = {}
         if name in COMMAND_ARGS:
             try:
                 body = await request.json()
             except Exception:
                 body = {}
-            if isinstance(body, dict):
-                for k, v in body.items():
-                    if k not in COMMAND_ARGS[name]:
-                        continue
-                    if k == "dir":
-                        if v in JOG_DIRECTIONS:
-                            args[k] = v
-                    elif k == "run":            # a scan folder name, nothing else (no paths)
-                        if isinstance(v, str) and RUN_NAME_RE.match(v):
-                            args[k] = v
-                    elif k == "process":        # a process id from the registry, nothing else
-                        if v in _processes.names():
-                            args[k] = v
-                    elif isinstance(v, (int, float)) and not isinstance(v, bool):
-                        args[k] = v
+        args = command_args(name, body)
         svc.heartbeat()
         svc.command(name, **args)
         return {"ok": True}
