@@ -34,6 +34,18 @@
         <button class="rs-b small" id="tool-set">Задать</button>
       </div>
       <div class="rs-muted" id="tool-info"></div>
+      <div class="rs-row">
+        <span class="rs-muted" title="A -- наклон вокруг оси X детали, B -- вокруг оси Y детали; 0 и 0 -- фреза перпендикулярно детали">Угол к детали</span>
+        <span class="rs-muted">A</span><input class="rs-inp num" id="tilt-a" type="number" min="-45" max="45" step="0.5">
+        <span class="rs-muted">B</span><input class="rs-inp num" id="tilt-b" type="number" min="-45" max="45" step="0.5">
+        <span class="rs-muted">°</span>
+        <button class="rs-b small" id="tilt-set">Задать</button>
+      </div>
+      <div class="rs-row">
+        <button class="rs-b small" data-cmd="tilt_here" id="tilt-here" title="угол, под которым фреза стоит сейчас (повернули на пульте)">Взять текущий</button>
+        <button class="rs-b small primary" id="tilt-go" title="фреза медленно поворачивается вокруг кончика, кончик стоит на месте">Поставить под угол</button>
+      </div>
+      <div class="rs-muted" id="tilt-info"></div>
     </div></div>
 
     <div class="rs-box"><div class="h">UCS детали — по трём точкам</div><div class="in">

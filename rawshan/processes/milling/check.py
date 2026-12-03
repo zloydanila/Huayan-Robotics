@@ -16,13 +16,59 @@ RAPID_MM_S = 50.0        # the arm's speed on G0 (for the joint-speed check and 
 MAX_CHECK_POINTS = 6000  # IK calls budget: denser programs are checked at a coarser step
 
 
-def tool_rpy(ucs, current_rpy=(180.0, 0.0, 0.0)):
-    """Flange angles for the whole program: tool Z into the material, turned like the flange is now."""
-    r0 = U.rot(*ucs[3:6]) @ np.diag([1.0, -1.0, -1.0])        # UCS turned 180 deg about its X: Z points down
+TILT_MAX_DEG = 45.0      # наклон фрезы от нормали детали, A и B -- каждый не больше
+
+
+def _rx(a):
+    c, s = math.cos(math.radians(a)), math.sin(math.radians(a))
+    return np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+
+
+def _ry(b):
+    c, s = math.cos(math.radians(b)), math.sin(math.radians(b))
+    return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+
+
+def tilt_matrix(ucs, tilt=(0.0, 0.0)):
+    """Поворот (в базе) на наклон фрезы: A -- вокруг оси X детали, B -- вокруг оси Y детали, градусы."""
+    ru = U.rot(*ucs[3:6])
+    return ru @ _rx(tilt[0]) @ _ry(tilt[1]) @ ru.T
+
+
+def tool_rpy(ucs, current_rpy=(180.0, 0.0, 0.0), tilt=(0.0, 0.0)):
+    """Flange angles for the whole program: tool Z into the material, tilted by (A, B) about the UCS X / Y
+    (0, 0 = perpendicular), turned about its own axis like the flange is now."""
+    r0 = tilt_matrix(ucs, tilt) @ U.rot(*ucs[3:6]) @ np.diag([1.0, -1.0, -1.0])   # UCS turned 180 deg about X
     v = r0.T @ U.rot(*current_rpy)[:, 0]                        # the flange's X seen in that frame
     th = math.atan2(v[1], v[0])
     rz = np.array([[math.cos(th), -math.sin(th), 0], [math.sin(th), math.cos(th), 0], [0, 0, 1]])
     return U.rpy(r0 @ rz)
+
+
+def tilt_of(ucs, rpy):
+    """Наклон фрезы (A, B), градусы, для позы фланца с углами rpy -- обратное к tool_rpy."""
+    d = U.rot(*ucs[3:6]).T @ U.rot(*rpy)[:, 2]                  # ось фрезы в осях детали
+    b = math.degrees(math.asin(max(-1.0, min(1.0, -d[0]))))
+    a = math.degrees(math.atan2(d[1], -d[2]))
+    return a, b
+
+
+def rotate_steps(rpy_from, rpy_to, step_deg=1.0):
+    """Углы фланца от rpy_from к rpy_to по кратчайшему повороту, шагом не больше step_deg (последний -- rpy_to)."""
+    r0, r1 = U.rot(*rpy_from), U.rot(*rpy_to)
+    rel = r0.T @ r1
+    ang = math.acos(max(-1.0, min(1.0, (np.trace(rel) - 1.0) / 2.0)))
+    if ang < 1e-6:
+        return [tuple(rpy_to)]
+    axis = np.array([rel[2, 1] - rel[1, 2], rel[0, 2] - rel[2, 0], rel[1, 0] - rel[0, 1]]) / (2.0 * math.sin(ang))
+    k = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+    n = max(1, math.ceil(math.degrees(ang) / step_deg))
+    out = []
+    for i in range(1, n + 1):
+        t = ang * i / n
+        out.append(U.rpy(r0 @ (np.eye(3) + math.sin(t) * k + (1 - math.cos(t)) * (k @ k))))
+    out[-1] = tuple(rpy_to)
+    return out
 
 
 def program_route(prog, ucs, zero=(0.0, 0.0, 0.0), rpy=None, rapid_mm_s=RAPID_MM_S, max_points=MAX_CHECK_POINTS,

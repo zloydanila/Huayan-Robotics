@@ -7,7 +7,7 @@
   var C = { green: "#4cc192", red: "#ff4066", orange: "#e6a23c" };
   var state = {};
   var view = null, viewLoading = null, shown = "", marksKey = "", resyncAt = 0, runLine = 0;
-  var ucsKey = null, logKey = "";
+  var ucsKey = null, logKey = "", tiltEdited = false;
   var frame = 0, jmode = "hold", jspeed = 10, jstep = 1;
   try {
     frame = +localStorage.getItem("mill.frame") || 0;
@@ -127,6 +127,15 @@
 
   // --- инструмент, UCS ----------------------------------------------------------------------------
   $("tool-set").addEventListener("click", function () { send("tool", { length: +$("tool-len").value || 0 }); });
+  $("tilt-set").addEventListener("click", function () {
+    send("tilt", { a: +$("tilt-a").value || 0, b: +$("tilt-b").value || 0 }).then(function () { tiltEdited = false; });
+  });
+  ["tilt-a", "tilt-b"].forEach(function (id) { $(id).addEventListener("input", function () { tiltEdited = true; }); });
+  $("tilt-go").addEventListener("click", function () {
+    var t = (state.machine || {}).tilt || [0, 0];
+    if (window.confirm("Повернуть фрезу на A " + t[0] + "°, B " + t[1] + "°?\nКончик останется на месте, фланец и шпиндель " +
+        "повернутся. Проверьте, что вокруг свободно.")) send("tilt_go");
+  });
   document.addEventListener("click", function (e) {
     var b = e.target.closest("[data-mpt]");
     if (b && !b.disabled) send("ucs_point", { n: +b.getAttribute("data-mpt") });
@@ -222,7 +231,7 @@
     $("b-disconnect").disabled = !ready || busy;
     var rt = $("runtag");
     if (run) { rt.style.display = ""; rt.className = "rs-tag " + (run.paused ? "warn" : "ok");
-      rt.textContent = run.paused ? "пауза" : (run.lift ? "прогон в воздухе" : "работа"); }
+      rt.textContent = run.paused ? "пауза" : run.what === "tilt" ? "поворот фрезы" : (run.lift ? "прогон в воздухе" : "работа"); }
     else if (chk) { rt.style.display = ""; rt.className = "rs-tag hd"; rt.textContent = "проверка " + chk.pct + "%"; }
     else if (s.jogging) { rt.style.display = ""; rt.className = "rs-tag hd"; rt.textContent = "джог"; }
     else rt.style.display = "none";
@@ -243,6 +252,17 @@
       " Z " + fx(tc[2], 2) + " мм (±" + m.tcp_rms_mm + ")" : "сейчас " + (m.tool_len_mm || 0) + " мм" +
       ((m.tool_len_mm || 0) === 0 ? " — кончик = фланец; задайте длину фрезы" : "");
     if (document.activeElement !== $("tool-len") && $("tool-len").value === "") $("tool-len").value = m.tool_len_mm || 0;
+
+    // угол фрезы
+    var tl = m.tilt || [0, 0], lvt = (m.live || {}).tilt;
+    if (!tiltEdited && document.activeElement !== $("tilt-a") && document.activeElement !== $("tilt-b")) {
+      $("tilt-a").value = tl[0]; $("tilt-b").value = tl[1];
+    }
+    $("tilt-here").disabled = !free || !m.ucs;
+    $("tilt-go").disabled = !free || !m.ucs || !!chk;
+    $("tilt-info").textContent = !m.ucs ? "Угол считается от детали — сначала задайте UCS." :
+      "Задано: A " + fx(tl[0]) + "°, B " + fx(tl[1]) + "°" + (tl[0] === 0 && tl[1] === 0 ? " (перпендикулярно)" : "") +
+      (lvt ? " · сейчас: A " + fx(lvt[0]) + "°, B " + fx(lvt[1]) + "°" : "") + ". Программа идёт с заданным углом.";
 
     // UCS
     [1, 2, 3].forEach(function (n) {

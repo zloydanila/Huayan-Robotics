@@ -96,7 +96,7 @@ class MillService:
                 elif name in ("jog", "jog_step", "jog_stop"):
                     getattr(self, "_" + name)(**kw)
                 elif name in COMMANDS:
-                    if self.status != "ready" and name not in ("program", "tool", "zero_reset", "limits",
+                    if self.status != "ready" and name not in ("program", "tool", "zero_reset", "limits", "tilt",
                                                                "ucs_save", "ucs_load", "ucs_delete", "speed"):
                         raise RuntimeError("сначала подключитесь к роботу")
                     if name in ("run", "check", "ucs_point", "zero_here"):

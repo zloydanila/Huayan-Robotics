@@ -175,6 +175,46 @@ class MachineTest(unittest.TestCase):
         self.assertEqual(self.arm.queue, [])
         self.assertIn("программа прервана", self.last())
 
+    # --- наклон фрезы ------------------------------------------------------------------------------
+    def test_tilt_math(self):
+        from rawshan.processes.milling import check as C
+        ucs = [50, 0, 0, 0, 0, 30]
+        for a, b in ((0, 0), (20, 0), (0, -30), (15, 25), (-45, 45)):
+            got = C.tilt_of(ucs, C.tool_rpy(ucs, (180, 0, 0), (a, b)))
+            self.assertAlmostEqual(got[0], a, places=6)
+            self.assertAlmostEqual(got[1], b, places=6)
+        steps = C.rotate_steps((180, 0, 0), C.tool_rpy(ucs, (180, 0, 0), (20, 0)), 1.0)
+        self.assertIn(len(steps), (20, 21))                     # по градусу (+1 на округление)
+
+    def test_tilt_stored_and_limited(self):
+        self.m.command("tilt", a=10, b=-5)
+        self.assertEqual(self.m.tilt, (10.0, -5.0))
+        with self.assertRaises(RuntimeError):
+            self.m.command("tilt", a=50, b=0)
+        m2 = Machine(None, lambda *a, **k: None, self.store)
+        self.assertEqual(m2.tilt, (10.0, -5.0))
+
+    def test_tilt_go_keeps_the_tip(self):
+        self.m.command("tool", length=100)
+        self.teach()
+        self.arm.p[:3] = (80, 20, 120)
+        self.arm.p[3:] = (180.0, 0, 0)
+        self.m.tick()
+        tip0 = self.m._tip(self.m.pose)
+        self.m.command("tilt", a=0, b=20)
+        self.m.command("tilt_go")
+        self.assertIsNotNone(self.m.job)
+        for _cid, poses, _v in self.arm.queue:
+            np.testing.assert_allclose(self.m._tip(poses[-1]), tip0, atol=1e-3)
+        self.assertTrue(self.ticks(lambda: self.m.job is None, 30), self.last())
+        self.assertIn("под углом", self.last(2))
+        a, b = self.m.snapshot()["live"]["tilt"]
+        self.assertAlmostEqual(a, 0, delta=0.2)
+        self.assertAlmostEqual(b, 20, delta=0.2)
+        self.m.command("tilt", a=0, b=0)
+        self.m.command("tilt_here")
+        self.assertAlmostEqual(self.m.tilt[1], 20, delta=0.2)
+
     def test_unknown_command(self):
         with self.assertRaises(RuntimeError):
             self.m.command("format_disk")
