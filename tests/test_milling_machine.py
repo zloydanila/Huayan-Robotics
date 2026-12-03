@@ -312,6 +312,24 @@ class MachineTest(unittest.TestCase):
         from rawshan.processes.milling import ucs as U
         np.testing.assert_allclose(U.rot(*self.m.ucs[3:6])[:, 2], [0, 0, 1], atol=1e-3)
 
+    def test_align_down(self):
+        rpy = (92.6, -82.0, -82.5)
+        self.arm.p[3:] = rpy
+        self.m.tick()
+        self.m.command("tool_axis_down")                         # ось взята при этой позе
+        self.arm.p[:3] = (500, 100, 200)
+        self.arm.p[3:] = (95.0, -80.0, -84.0)                    # фрезу чуть сбили
+        self.m.tick()
+        self.assertGreater(self.m.snapshot()["live"]["down_deg"], 1.0)
+        self.m.command("align_down")
+        self.assertTrue(self.ticks(lambda: self.m.job is None, 30), self.last())
+        self.assertIn("выровнена", self.last(2))
+        self.assertLess(self.m.snapshot()["live"]["down_deg"], 0.05)
+        self.arm.p[3:] = (180.0, 0.0, 0.0)                       # фреза на кронштейне смотрит вбок -- далеко
+        self.m.tick()
+        with self.assertRaises(RuntimeError):
+            self.m.command("align_down")
+
     def test_unknown_command(self):
         with self.assertRaises(RuntimeError):
             self.m.command("format_disk")

@@ -35,6 +35,7 @@ LONG_MOVE_MM = 150.0                 # дальше -- нужно второе �
 CONFIRM_WINDOW_S = 10.0
 TILT_STEP_DEG = 1.0                  # поворот фрезы -- шагами по градусу, кончик на месте
 TILT_MM_S = 10.0                     # скорость фланца при повороте
+ALIGN_MAX_DEG = 30.0                 # «Выровнять вниз» -- только если фреза уже почти вертикальна
 STREAM_AHEAD = 30                    # команд в очереди контроллера наперёд
 _UCS_NAME = re.compile(r"^[\w\- .Ѐ-ӿ]{1,40}$")
 
@@ -63,6 +64,7 @@ COMMANDS = {
     "tilt_go": set(),               # повернуть фрезу на заданный наклон вокруг кончика
     "tool_axis": {"ax", "ay"},      # ось фрезы к фланцу: поворот вокруг X, потом Y фланца, градусы (0, 0 = соосно)
     "tool_axis_down": set(),        # фреза сейчас смотрит строго вниз -- посчитать ось фрезы к фланцу
+    "align_down": set(),            # довернуть фрезу строго вертикально вниз
     "ucs_tool": set(),              # UCS «по фрезе»: начало -- точка 1, Z против оси фрезы, X -- к точке 2, +Y -- в сторону точки 3;
                                     # ориентация фрезы всю программу -- как в точке 1
 }
@@ -319,15 +321,45 @@ class Machine:
         self._need_arm()
         if self._check_job is not None:
             raise RuntimeError("идёт проверка")
-        arm = self.arm
         pose = self._read_pose()
-        tip = self._tip(pose)
-        target = self._tool_rpy(pose)
-        steps = C.rotate_steps(pose[3:6], target, TILT_STEP_DEG)
         a, b = self.tilt
         what = "углу нуля" if self.fixed_rpy is not None else f"A {a:.1f}°, B {b:.1f}°"
-        if len(steps) == 1 and np.allclose(steps[0], pose[3:6], atol=0.05):
-            self.msg(f"Фреза уже под углом: {what}")
+        self._rotate_job(pose, self._tool_rpy(pose), f"к {what}", f"Фреза уже под углом: {what}", "tilt")
+
+    def align_down(self):
+        """Довернуть фрезу строго вертикально вниз (по оси фрезы к фланцу) кратчайшим поворотом."""
+        self._need_arm()
+        if self._check_job is not None:
+            raise RuntimeError("идёт проверка")
+        pose = self._read_pose()
+        d = self._cutter_dir(pose[3:6])
+        down = np.array([0.0, 0.0, -1.0])
+        ang = math.degrees(math.acos(max(-1.0, min(1.0, float(d @ down)))))
+        if ang > ALIGN_MAX_DEG:
+            raise RuntimeError(f"фреза от вертикали на {ang:.0f}° -- поверните её ближе на пульте (до {ALIGN_MAX_DEG:g}°) "
+                               "или проверьте «Фреза смотрит вниз — взять ось»")
+        if ang < 0.02:
+            self.msg(f"Фреза уже вертикальна ({ang:.2f}°)")
+            return
+        axis = np.cross(d, down)
+        axis = axis / np.linalg.norm(axis)
+        t = math.radians(ang)
+        k = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+        rot = np.eye(3) + math.sin(t) * k + (1.0 - math.cos(t)) * (k @ k)       # d -> down, в осях базы
+        target = U.rpy(rot @ U.rot(*pose[3:6]))
+        self._rotate_job(pose, target, f"вертикально вниз (на {ang:.2f}°)", "Фреза уже вертикальна", "align",
+                         done="Фреза выровнена вертикально вниз" +
+                         ("" if self.tool_len > 0 else " -- кончик мог сместиться: касание делайте после выравнивания"))
+
+    def _rotate_job(self, pose, target, what, already, kind, done=None):
+        """Поворот фрезы на месте к углам фланца target: очередь MoveL по градусу, кончик стоит на месте
+        (при длине 0 -- фланец)."""
+        arm = self.arm
+        tip = self._tip(pose)
+        steps = C.rotate_steps(pose[3:6], target, TILT_STEP_DEG)
+        from rawshan.scan.scan_region import rotation_diff_deg
+        if rotation_diff_deg((0, 0, 0, *pose[3:6]), (0, 0, 0, *target)) < 0.01:
+            self.msg(already)
             return
         cmds = [dict(kind="L", to=tuple(round(v, 4) for v in C.flange_pose((*tip, *r), self.tcp_offset)),
                      speed=TILT_MM_S, radius=0.3 if i < len(steps) - 1 else 0.0, line=0)
@@ -338,8 +370,8 @@ class Machine:
         seed = list(arm.read_joint_pose()) if hasattr(arm, "read_joint_pose") else [0.0] * 6
         self.job = dict(acc=200.0, cmds=cmds, pauses={}, asked=set(), sent=0, cur=0, start_pose=tuple(pose), seed=seed,
                         t0=time.monotonic(), t_last=0.0, rej_since=None, paused=False, held=False, pause_k=None,
-                        prompt="", program="поворот фрезы", lift=0.0, what="tilt")
-        self.msg(f"Поворачиваю фрезу вокруг кончика к {what} ({len(steps)} шагов)" +
+                        prompt="", program="поворот фрезы", lift=0.0, what=kind, done=done)
+        self.msg(f"Поворачиваю фрезу вокруг кончика {what} ({len(steps)} шагов)" +
                  ("" if self.tool_len > 0 else " -- длина инструмента 0: поворот вокруг фланца"))
 
     def set_tool(self, length=0.0):
@@ -644,6 +676,8 @@ class Machine:
         return s["sent"] >= n and idle and now - s["t_last"] > 0.5
 
     def _done_text(self, job):
+        if job.get("done"):
+            return job["done"]
         if job.get("what") == "tilt":
             a, b = self.tilt
             return "Фреза под углом нуля" if self.fixed_rpy is not None else f"Фреза под углом A {a:.1f}°, B {b:.1f}°"
@@ -699,6 +733,8 @@ class Machine:
         if self.pose is not None:
             tip = self._tip(self.pose)
             live = dict(flange=[round(v, 2) for v in self.pose], base=[round(v, 2) for v in tip])
+            dz = float(self._cutter_dir(self.pose[3:6])[2])
+            live["down_deg"] = round(math.degrees(math.acos(max(-1.0, min(1.0, -dz)))), 2)   # фреза от вертикали
             if self.ucs is not None:
                 u = U.to_ucs(self.ucs, tip)
                 live.update(ucs=[round(v, 2) for v in u], prog=[round(a - b, 2) for a, b in zip(u, self.zero)])

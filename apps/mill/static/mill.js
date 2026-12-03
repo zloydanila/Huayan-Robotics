@@ -244,7 +244,7 @@
     $("b-disconnect").disabled = !ready || busy;
     var rt = $("runtag");
     if (run) { rt.style.display = ""; rt.className = "rs-tag " + (run.paused ? "warn" : "ok");
-      rt.textContent = run.paused ? "пауза" : run.what === "tilt" ? "поворот фрезы" : (run.lift ? "прогон в воздухе" : "работа"); }
+      rt.textContent = run.paused ? "пауза" : (run.what === "tilt" || run.what === "align") ? "поворот фрезы" : (run.lift ? "прогон в воздухе" : "работа"); }
     else if (chk) { rt.style.display = ""; rt.className = "rs-tag hd"; rt.textContent = "проверка " + chk.pct + "%"; }
     else if (s.jogging) { rt.style.display = ""; rt.className = "rs-tag hd"; rt.textContent = "джог"; }
     else rt.style.display = "none";
@@ -406,6 +406,10 @@
     }
   });
   $("wz-back").addEventListener("click", function () { wzMove(-1); });
+  $("wz-align-down").addEventListener("click", function () {
+    if (window.confirm("Довернуть фрезу строго вертикально вниз?\nРобот повернёт фланец на несколько градусов. Фреза не должна " +
+        "касаться детали — отведите её. Касание делайте после выравнивания.")) send("align_down");
+  });
   $("wz-recalc").addEventListener("click", function () { send(wzMode === "tool" ? "ucs_tool" : "ucs_compute"); });
   $("wz-next").addEventListener("click", function () {
     if (wz === 4) { setTab("mill"); return; }
@@ -474,8 +478,8 @@
       "куда смотрит фреза относительно фланца, — по ней считается ось Z детали. Соосный шпиндель — 0 и 0.</p>" +
       "<p>Шпиндель на кронштейне: поставьте фрезу <b>строго вертикально вниз</b> (уровень, угольник) и нажмите " +
       "«Фреза смотрит вниз — взять ось». Делается один раз, пока шпиндель не переставили.</p>"],
-    1: ["Ноль — кончик фрезы в начало детали", "<p>Поставьте фрезу <b>под тем углом, под которым она будет резать</b> " +
-      "(обычно перпендикулярно поверхности), и подведите <b>кончик к углу детали</b>, до касания поверхности. Это X0 Y0 Z0, " +
+    1: ["Ноль — кончик фрезы в начало детали", "<p>Сначала, над деталью, нажмите <b>«Выровнять фрезу вниз»</b> — робот " +
+      "довернёт её точно по вертикали (или поставьте фрезу под нужным углом сами). Потом подведите <b>кончик к углу детали</b>, до касания поверхности. Это X0 Y0 Z0, " +
       "ось Z — против оси фрезы.</p><span class=\"rs-muted\">Джойстик справа, у детали — режим «шаг» 0.1 мм. Повороты делайте " +
       "до касания, на пульте; потом только джойстиком (он не поворачивает).</span>"],
     2: ["Точка 2 — вдоль края, +X", "<p>Отведите фрезу от детали, переведите " +
@@ -536,6 +540,13 @@
     $("wz-back").disabled = wz === 0;
     $("wz-p0").style.display = wzMode === "tool" ? "none" : "";
     $("wz-p0t").classList.toggle("on", wz === 0 && wzMode === "tool");
+    var dd0 = (m.live || {}).down_deg;
+    $("wz-align").classList.toggle("on", wzMode === "tool" && wz >= 1 && wz <= 3);
+    $("wz-align-down").style.display = wz === 1 ? "" : "none";
+    $("wz-align-down").disabled = !free;
+    setHtml($("wz-down"), dd0 == null ? "Фреза от вертикали: —" : "Фреза от вертикали: <span class=\"" +
+      (dd0 <= 0.1 ? "wz-ok" : dd0 <= 1 ? "wz-warn" : "wz-bad") + "\">" + dd0.toFixed(2) + "°</span>" +
+      (wz > 1 && dd0 > 0.1 ? ' <span class="rs-muted">— между точками фрезу не поворачивайте</span>' : ""));
     $("wz-axis-down").disabled = !free;
     var ta = m.tool_axis || [0, 0];
     setHtml($("wz-axis-info"), "Ось фрезы к фланцу сейчас: X " + fx(ta[0]) + "°, Y " + fx(ta[1]) + "°" +
