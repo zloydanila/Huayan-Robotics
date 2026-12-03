@@ -122,6 +122,7 @@ SCAN_PHASE_RU = {
     "reloc_move": "привязка: сдвиг вдоль стены",
     "reloc_wait": "привязка: ищу себя на карте скана (~15 с)",
     "trajdry": "прогон траектории",
+    "stream": "программа: очередь команд",
     "tool": "смена инструмента",
     "ac_measure": "измерение", "ac_measure1": "измерение", "ac_move": "сдвиг на 15 мм", "ac_back": "возврат",
     "to_start": "едем в угол 1", "dry": "сухой прогон", "approach": "подъезд к стене",
@@ -546,6 +547,8 @@ class RawshanService:
             done, total = s.get("idx", 0), len(s.get("points", []))
         if s["phase"] == "trajdry":
             done, total = s.get("idx", 0), len(s.get("route", []))
+        if s["phase"] == "stream":
+            done, total = s.get("cur", 0), len(s.get("cmds", []))
         if s["kind"] == "tool":
             done, total = s.get("idx", 0), len(s.get("steps", []))
             st = s["steps"][min(s["idx"], len(s["steps"]) - 1)] if s.get("steps") else None
@@ -1394,6 +1397,11 @@ class RawshanService:
                 return
             if s["kind"] == "tool":
                 self._tool_tick(s)
+                return
+            if s["phase"] == "stream":                     # the process feeds the controller's command queue
+                if self.process.stream_tick(s):
+                    self._scan = None
+                    self._msg(self.process.route_done_text(s))
                 return
             if s["phase"] == "trajdry":
                 if s["idx"] >= len(s["route"]):

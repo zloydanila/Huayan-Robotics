@@ -21,6 +21,7 @@ from rawshan.processes.base import Process
 from rawshan.processes.milling import check as C
 from rawshan.processes.milling import gcode as G
 from rawshan.processes.milling import programs as P
+from rawshan.processes.milling import stream as S
 from rawshan.processes.milling import ucs as U
 
 CHECK_CALLS_PER_TICK = 20
@@ -35,7 +36,7 @@ def store_file():
 class MillingProcess(Process):
     name = "milling"
     title = "Фрезеровка"
-    summary = "3 оси по G-code: программа и просмотр, UCS детали, проверка траектории (есть) → запуск (в разработке)"
+    summary = "3 оси по G-code: программа и просмотр, UCS детали, проверка траектории, запуск очередью MoveL / MoveC"
     ready = False
     uses_wall_scan = False
     commands = {
@@ -274,39 +275,89 @@ class MillingProcess(Process):
         prog = G.parse(P.load_text(self.program))
         if not prog.ok:
             raise RuntimeError("в программе ошибки")
-        pose = self.st.arm.read_tcp_pose().as_tuple()
+        arm = self.st.arm
+        pose = arm.read_tcp_pose().as_tuple()
         rpy = C.tool_rpy(self.ucs, pose[3:6])
-        route, lines, pauses = C.run_route(prog, self.ucs, self.zero, rpy, self.tcp_offset, self._tip(pose), lift)
-        if not route:
+        cmds, pauses = S.build(prog, self.ucs, self.zero, rpy, self.tcp_offset, self._tip(pose), lift)
+        if not cmds:
             raise RuntimeError("в программе нет перемещений")
-        if not self.st._long_move_ok("mill", route[1][0], "к началу программы"):
+        if not self.st._long_move_ok("mill", cmds[1]["to"], "к началу программы"):
             return
         self.st.heartbeat()
-        self.st.arm.stop()
+        arm.stop()
+        arm.wait_until_ready()
         self._set_override(self._speed_pct)
-        self.st._scan = dict(kind="mill", phase="trajdry", route=route, idx=0, sent=False, t0=time.monotonic(),
-                             first_speed=C.RUN_RAPID_MM_S, lines=lines, pauses=pauses, paused=False, prompt="",
-                             asked=set(), program=self.program, lift=lift)
+        seed = list(arm.read_joint_pose()) if hasattr(arm, "read_joint_pose") else [0.0] * 6
+        self.st._scan = dict(kind="mill", phase="stream", cmds=cmds, pauses=pauses, asked=set(), sent=0, cur=0,
+                             start_pose=tuple(pose), seed=seed, t0=time.monotonic(), t_last=0.0, rej_since=None,
+                             paused=False, held=False, pause_k=None, prompt="", program=self.program, lift=lift)
+        n_arc = sum(1 for c in cmds if c["kind"] == "C")
         what = f"Прогон в воздухе (+{lift:.0f} мм)" if lift else "Фрезеровка"
-        self.st._msg(f"{what}: «{self.program}», {len(route)} точек, скорость {self._speed_pct}%. СТОП -- красная "
-                     "кнопка. Сначала подъём над деталью и подход к первой точке")
+        self.st._msg(f"{what}: «{self.program}», {len(cmds)} команд ({len(cmds) - n_arc} прямых, {n_arc} дуг), "
+                     f"скорость {self._speed_pct}%. СТОП -- красная кнопка. Сначала подъём над деталью и подход "
+                     "к первой точке")
 
     def cmd_mill_pause(self):
         s = self._run_job()
         if s is None:
             raise RuntimeError("программа не идёт")
-        s.update(paused=True, prompt="пауза -- «Продолжить»", sent=False)
-        self.st.arm.stop()                        # the current MoveL is sent again on «Продолжить»
-        self.st._msg("Пауза: рука остановлена")
+        if s["held"] or s["paused"]:
+            return
+        self.st.arm.hold()                        # GrpInterrupt: тормозит на траектории, очередь сохраняется
+        s.update(held=True, prompt="пауза -- «Продолжить»")
+        self.st._msg("Пауза: рука остановлена на траектории")
 
     def cmd_mill_continue(self):
         s = self._run_job()
         if s is None:
             raise RuntimeError("программа не идёт")
         self.st.heartbeat()
-        if s["idx"] in s["pauses"]:
-            s["asked"].add(s["idx"])
-        s.update(paused=False, prompt="")
+        if s["held"]:
+            self.st.arm.resume()                  # GrpContinue: дальше по той же очереди
+            s.update(held=False)
+        if s["paused"] and s["pause_k"] is not None:
+            s["asked"].add(s["pause_k"])
+        s.update(paused=False, pause_k=None, prompt="")
+
+    STREAM_AHEAD = 30                             # команд в очереди контроллера наперёд
+
+    def stream_tick(self, s: dict) -> bool:
+        """Feed the controller's queue: send commands ahead (up to STREAM_AHEAD past the one executing), stop
+        feeding at a pause (M3 / M0) until «Продолжить», done when everything is sent and the arm stands."""
+        arm = self.st.arm
+        now = time.monotonic()
+        cmds, n = s["cmds"], len(s["cmds"])
+        cid = arm.current_cmd_id()
+        idle = arm.is_motion_done()
+        if cid > 0:
+            s["cur"] = cid - 1
+        elif idle and now - s["t_last"] > 0.5:
+            s["cur"] = s["sent"]
+        if s["held"] or s["paused"]:
+            return False
+        if self._ovr_pending is not None and idle:
+            self._set_override(self._ovr_pending)
+        limit = next((k for k in sorted(s["pauses"]) if k >= s["sent"] and k not in s["asked"]), n)
+        if s["sent"] == limit < n and idle and now - s["t_last"] > 0.5:
+            s.update(paused=True, pause_k=limit, prompt=s["pauses"][limit])
+            self.st._msg(s["pauses"][limit], "warn")
+            return False
+        while s["sent"] < limit and s["sent"] - s["cur"] < self.STREAM_AHEAD:
+            k = s["sent"]
+            c = cmds[k]
+            if c["kind"] == "C":
+                start = cmds[k - 1]["to"] if k > 0 else s["start_pose"]
+                ret = arm.queue_arc(start, c["via"], c["to"], c["speed"], S.ACC_MM_S2, c["radius"], k + 1)
+            else:
+                ret = arm.queue_line(c["to"], s["seed"], c["speed"], S.ACC_MM_S2, c["radius"], k + 1)
+            if ret != 0:                          # очередь полна -- подложу позже; рука стоит -- это не очередь
+                s["rej_since"] = s["rej_since"] if s["rej_since"] is not None else now
+                if idle and now - s["rej_since"] > 1.5:
+                    raise RuntimeError(f"контроллер не принял команду {k + 1} (строка {c['line']}): код {ret} "
+                                       f"{arm.error_text(ret)}")
+                break
+            s.update(rej_since=None, sent=k + 1, t_last=now)
+        return s["sent"] >= n and idle and now - s["t_last"] > 0.5
 
     _speed_pct = 30
     _ovr_pending = None
@@ -404,8 +455,9 @@ class MillingProcess(Process):
         j = self._job
         r = self._run_job()
         run = None if r is None else dict(
-            program=r["program"], lift=r["lift"], done=r["idx"], total=len(r["route"]), paused=r["paused"],
-            prompt=r["prompt"], line=r["lines"][min(r["idx"], len(r["lines"]) - 1)] if r["lines"] else 0,
+            program=r["program"], lift=r["lift"], done=r["cur"], total=len(r["cmds"]),
+            paused=r["paused"] or r["held"], prompt=r["prompt"],
+            line=r["cmds"][min(r["cur"], len(r["cmds"]) - 1)]["line"] if r["cmds"] else 0,
             elapsed_s=round(time.monotonic() - r["t0"]))
         return dict(milling=dict(run=run, speed_pct=self._speed_pct,
             tool_len_mm=self.tool_len, tcp_mm=self.tcp_offset, tcp_at=self._store.get("tcp_at"),

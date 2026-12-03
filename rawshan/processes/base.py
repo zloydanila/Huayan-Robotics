@@ -70,6 +70,12 @@ class Process:
     def route_done_text(self, job: dict) -> str:
         return "Маршрут пройден"
 
+    def stream_tick(self, job: dict) -> bool:
+        """A job in phase "stream": the process itself feeds the controller (e.g. a queue of MoveL / MoveC)
+        on every station tick. True = finished (the station then clears the job and says route_done_text).
+        Raise RuntimeError to abort (the station stops the arm)."""
+        return True
+
     def on_scan_saved(self, run_dir: str, hm: dict, result: dict):
         """A grid scan was stitched and its heightmap saved (heightmap.npz): add what this process makes
         of it -- numbers into `result` (result.json) and heightmap.png for the panel. The default is the

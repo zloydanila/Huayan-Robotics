@@ -5,6 +5,8 @@ import tempfile
 import time
 import unittest
 
+import numpy as np
+
 import fakes
 from rawshan.core import paths
 from rawshan.processes.milling import process as MP
@@ -12,6 +14,7 @@ from rawshan.processes.milling import programs as P
 
 SQUARE = "G21 G90\nG0 Z5\nG0 X0 Y0\nG1 Z-1 F600\nG1 X50\nY30\nX0\nY0\nG0 Z5\nM30\n"
 SPINDLE = "G21 G90\nG0 Z5\nM3 S12000\nG0 X0 Y0\nG1 Z-1 F1200\nG1 X20\nG0 Z5\nM5\nM30\n"
+ARCS = "G21 G90\nG0 Z5\nG0 X10 Y0\nG1 Z-1 F1800\nG2 X10 Y0 I10 J0\nG1 X30\nG3 X50 Y0 I10 J0\nG0 Z5\nM30\n"
 
 
 class MillingOnStation(unittest.TestCase):
@@ -117,7 +120,7 @@ class MillingOnStation(unittest.TestCase):
         self.assertIsNone(self.mill()["tcp_at"])
 
     def checked(self, program):
-        P.save(program, SQUARE if program == "sq.nc" else SPINDLE)
+        P.save(program, {"sq.nc": SQUARE, "arc.nc": ARCS}.get(program, SPINDLE))
         self.teach()
         self.run_cmd("mill_program", program=program)
         self.run_cmd("mill_check")
@@ -155,6 +158,41 @@ class MillingOnStation(unittest.TestCase):
         self.run_cmd("mill_continue")
         self.assertTrue(self.wait_run_done(), self.msgs())
         self.assertIn("Программа выполнена", self.msgs(6))
+
+    def test_arcs_go_as_movec_in_one_queue(self):
+        self.checked("arc.nc")
+        self.run_cmd("mill_run", lift=10)
+        self.assertTrue(self.wait_run_done(60), self.msgs())
+        self.assertIn("Прогон в воздухе завершён", self.msgs(6))
+        kinds = [k for k, _cid, _r in self.arm.queued]
+        self.assertGreaterEqual(kinds.count("C"), 4)                 # full circle (3 pieces) + half circle (2)
+        ids = [cid for _k, cid, _r in self.arm.queued]
+        self.assertEqual(ids, list(range(1, len(ids) + 1)))          # every command once, in order
+        self.assertEqual(self.arm.queued[-1][2], 0.0)                # the last one stops
+        self.assertEqual([round(v) for v in self.arm.p[:3]], [100, 0, 15])   # program X50 (UCS origin at X50)
+
+    def test_small_controller_queue_is_refilled(self):
+        self.arm.queue_max = 3                                       # the controller takes only 3 ahead
+        self.checked("arc.nc")
+        self.run_cmd("mill_run", lift=10)
+        self.assertTrue(self.wait_run_done(60), self.msgs())
+        ids = [cid for _k, cid, _r in self.arm.queued]
+        self.assertEqual(ids, list(range(1, len(ids) + 1)))
+
+    def test_pause_button_holds_and_continue_resumes(self):
+        self.checked("sq.nc")
+        self.run_cmd("mill_run", lift=10)
+        self.assertTrue(fakes.wait_for(lambda: (self.mill()["run"] or {}).get("done", 0) >= 4, 30, self.svc))
+        self.run_cmd("mill_pause")
+        self.assertTrue(self.arm.held)
+        self.assertTrue(self.mill()["run"]["paused"])
+        here = self.arm.p[:3].copy()
+        fakes.wait_for(lambda: False, 0.4, self.svc)
+        self.assertLess(float(np.linalg.norm(self.arm.p[:3] - here)), 1e-6)   # stands while held
+        self.run_cmd("mill_continue")
+        self.assertFalse(self.arm.held)
+        self.assertTrue(self.wait_run_done(60), self.msgs())
+        self.assertIn("Прогон в воздухе завершён", self.msgs(6))
 
     def test_run_needs_a_check_and_stop_stops_it(self):
         self.teach()

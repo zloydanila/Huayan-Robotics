@@ -1,0 +1,143 @@
+"""Фрезеровка: программа G-code -> очередь команд контроллера (MoveL / MoveC), как стойка ЧПУ:
+G0 / G1 -> MoveL (прямая), G2 / G3 -> MoveC (дуга через три точки), стыки скругляются радиусом.
+
+Почему так (пробы на роботе 2026-12-03, experiments/milling/path_try.py, PROJECT_LOG.md):
+  * MoveL по одной с ожиданием остановки -- рука встаёт в каждой точке (square_circle.nc: 118 с вместо ~35);
+  * MoveL подряд на дуге из отрезков 1 мм -- скорость пульсирует 2-10 мм/с, рука дёргается;
+  * MovePathL -- плавно, но вписывает свою кривую без допуска: квадрат +-3..12 мм, прямую не считает;
+  * MoveL + MoveC в очереди, acc 1000: окружность 7,9 с (идеал 7,9), «стадион» 6,6 с (6,4), 0,03-0,14 мм.
+
+Винтовая дуга (G2/G3 со сменой третьей оси) -- MoveL по её точкам (MoveC плоский). Дуга больше ~170°
+(и полный круг) делится на части: три точки MoveC должны однозначно задавать дугу.
+"""
+import math
+
+import numpy as np
+
+from rawshan.processes.milling import ucs as U
+from rawshan.processes.milling.check import RUN_RAPID_MM_S, SAFE_ABOVE_MM, flange_pose
+
+ACC_MM_S2 = 1000.0          # на 100 мм/с² рука дёргается на коротких отрезках (проба 2026-12-03)
+BLEND_MM = 0.3              # скругление стыков; не больше 0,4 длины соседних команд
+RUN_MAX_MM_S = 30.0         # подача не быстрее (первые прогоны)
+ARC_MAX_DEG = 170.0         # одна MoveC -- не больше этого
+HELIX_MM = 0.01             # дуга со сменой третьей оси больше этого -- винтовая, MoveL
+HELIX_GAP_MM = 1.0          # шаг точек винтовой дуги
+
+
+def _circle(a, b, c):
+    """Центр и радиус окружности через три точки в пространстве (None, если почти на одной прямой)."""
+    a, b, c = (np.asarray(v, float) for v in (a, b, c))
+    ab, ac = b - a, c - a
+    n = np.cross(ab, ac)
+    nn = float(n @ n)
+    if nn < 1e-12:
+        return None, None
+    centre = a + (np.cross(n, ab) * (ac @ ac) + np.cross(ac, n) * (ab @ ab)) / (2 * nn)
+    return centre, float(np.linalg.norm(a - centre))
+
+
+def _arc_pieces(pts):
+    """Плоская дуга (ломаная по дуге) -> [(via, end, i0, i1)] частей не больше ARC_MAX_DEG, точки из pts."""
+    n = len(pts) - 1
+    mid = pts[n // 2]
+    length = sum(math.dist(p, q) for p, q in zip(pts, pts[1:]))
+    if math.dist(pts[0], pts[-1]) < 1e-6:                    # полный круг: радиус по противоположной точке
+        r = math.dist(pts[0], mid) / 2
+    else:
+        _c, r = _circle(pts[0], mid, pts[-1])
+    sweep = math.degrees(length / r) if r else 0.0
+    k = max(1, int(math.ceil(sweep / ARC_MAX_DEG - 1e-9)))
+    k = min(k, max(1, n // 2))                               # на каждую часть нужно хотя бы 2 отрезка
+    cuts = [round(i * n / k) for i in range(k + 1)]
+    return [(pts[(i0 + i1) // 2], pts[i1], i0, i1) for i0, i1 in zip(cuts, cuts[1:])]
+
+
+def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0):
+    """-> (cmds, pauses).
+
+    cmds: [dict(kind "L" | "C", to=поза фланца, via=поза фланца (C), speed мм/с, radius мм, line, length мм)]
+      -- в базе, для TCP контроллера по умолчанию (нулевого): кончик = фланец + TCP учтён здесь.
+      Сначала подход: вверх по Z UCS до безопасной высоты, над первой точкой, вниз (line 0).
+    pauses: {индекс команды: текст} -- перед ней рука стоит и ждёт «Продолжить» (M3/M4 при резке, M0/M1).
+    lift_mm поднимает всю программу по Z UCS (прогон в воздухе)."""
+    z0 = np.asarray(zero, float) + [0.0, 0.0, lift_mm]
+    rpy = tuple(rpy)
+
+    def pose(p_prog):                                        # точка программы -> поза фланца в базе
+        base = U.from_ucs(ucs, z0 + np.asarray(p_prog, float))
+        return tuple(round(v, 4) for v in flange_pose((*base, *rpy), tcp))
+
+    cmds = []
+    for m in prog.moves:
+        speed = RUN_RAPID_MM_S if m.kind == "rapid" else min(m.feed / 60.0, RUN_MAX_MM_S)
+        pts = [tuple(p) for p in m.pts]
+        if len(pts) < 2 or all(math.dist(pts[0], p) < 1e-6 for p in pts[1:]):
+            continue
+        helix = m.arc and _helical(pts)
+        if m.arc and not helix and len(pts) >= 3:
+            for via, end, i0, i1 in _arc_pieces(pts):
+                seg = pts[i0:i1 + 1]
+                cmds.append(dict(kind="C", via=pose(via), to=pose(end), speed=speed, line=m.line,
+                                 length=sum(math.dist(p, q) for p, q in zip(seg, seg[1:])), prog=end))
+            continue
+        last = pts[0]
+        for i, p in enumerate(pts[1:], 1):                   # G0 / G1 (2 точки) и винтовые дуги (по точкам)
+            end = i == len(pts) - 1
+            if not end and helix and math.dist(p, last) < HELIX_GAP_MM:
+                continue
+            cmds.append(dict(kind="L", to=pose(p), speed=speed, line=m.line, length=math.dist(last, p), prog=p))
+            last = p
+    if not cmds:
+        return [], {}
+    # подход: вверх по Z UCS до безопасной высоты, над первой точкой, вниз к ней (первой командой программы)
+    top = max(p[2] for m in prog.moves for p in m.pts) + z0[2] + SAFE_ABOVE_MM
+    cur_u = U.to_ucs(ucs, current_tip[:3])
+    first_u = z0 + np.asarray(prog.moves[0].pts[0], float)
+    safe = max(top, cur_u[2])
+    above_here = U.from_ucs(ucs, (cur_u[0], cur_u[1], safe))
+    above_first = U.from_ucs(ucs, (first_u[0], first_u[1], safe))
+    start_tip = U.from_ucs(ucs, first_u)
+    pre = []
+    for q, prev_q in ((above_here, current_tip[:3]), (above_first, above_here), (start_tip, above_first)):
+        if float(np.linalg.norm(np.subtract(q, prev_q))) < 0.01:     # уже там -- нулевую команду не шлём
+            continue
+        pre.append(dict(kind="L", to=tuple(round(v, 4) for v in flange_pose((*q, *rpy), tcp)),
+                        speed=RUN_RAPID_MM_S, line=0, length=float(np.linalg.norm(np.subtract(q, prev_q)))))
+    cmds = pre + cmds
+    # паузы: перед первой командой, строка которой позже события
+    pauses = {}
+    for e in prog.events:
+        text = None
+        if e.kind == "spindle" and e.value and not lift_mm:
+            text = f"строка {e.line}: включите шпиндель ({abs(e.value):.0f} об/мин) и нажмите «Продолжить»"
+        elif e.kind == "pause":
+            text = f"строка {e.line}: пауза в программе (M{e.value}) -- «Продолжить»"
+        if text is None:
+            continue
+        k = next((i for i, c in enumerate(cmds) if c["line"] > e.line), None)
+        if k is not None and k not in pauses:
+            pauses[k] = text
+    # скругление стыков: 0 -- в конце, перед паузой, на очень коротких командах
+    for i, c in enumerate(cmds):
+        nxt = cmds[i + 1] if i + 1 < len(cmds) else None
+        if nxt is None or (i + 1) in pauses:
+            c["radius"] = 0.0
+        else:
+            c["radius"] = round(min(BLEND_MM, 0.4 * c["length"], 0.4 * nxt["length"]), 3)
+    return cmds, pauses
+
+
+def _helical(pts):
+    """Дуга, у которой точки не лежат в одной плоскости с её началом, серединой и концом -- винтовая."""
+    if len(pts) < 4:
+        return False
+    a, b, c = (np.asarray(p, float) for p in (pts[0], pts[len(pts) // 2], pts[-1]))
+    n = np.cross(b - a, c - a)
+    if float(np.linalg.norm(n)) < 1e-9:                       # полный круг: начало = конец
+        b2 = np.asarray(pts[len(pts) // 4], float)
+        n = np.cross(b - a, b2 - a)
+        if float(np.linalg.norm(n)) < 1e-9:
+            return True
+    n = n / np.linalg.norm(n)
+    return max(abs(float((np.asarray(p, float) - a) @ n)) for p in pts) > HELIX_MM

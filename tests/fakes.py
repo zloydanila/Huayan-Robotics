@@ -55,10 +55,26 @@ class FakeArm:
         self.target = None
         self.move_speed = 0.0
         self.moves = []          # every MoveL target (for tests)
+        self.queue = []          # queued MoveL / MoveC: [(cmd_id, [targets], speed)]
+        self.cur_id = -1
+        self.held = False
+        self.queued = []         # every queued command (kind, cmd_id, radius) -- for tests
+        self.queue_max = 1000
 
     def physics(self):
         now = time.monotonic()
         dt, self.t = now - self.t, now
+        if self.held:
+            return
+        if self.target is None and self.queue:              # next queued command (an arc: via, then end)
+            cid, targets, speed = self.queue[0]
+            self.cur_id = cid
+            self.target = np.array(targets.pop(0), dtype=float)
+            self.move_speed = speed
+            if not targets:
+                self.queue.pop(0)
+        if self.target is None and not self.queue:
+            self.cur_id = -1
         if self.target is not None:
             d = self.target[:3] - self.p[:3]
             n = np.linalg.norm(d)
@@ -99,6 +115,40 @@ class FakeArm:
         self.cmd = np.zeros(6)
         self.t_cmd = time.monotonic()
         self.target = None
+        self.queue = []
+        self.cur_id = -1
+        self.held = False
+
+    def queue_line(self, pose, seed, speed_mm_s, acc_mm_s2, radius_mm, cmd_id):
+        if len(self.queue) >= self.queue_max:
+            return 20099
+        self.queue.append((int(cmd_id), [list(pose[:6])], speed_mm_s))
+        self.queued.append(("L", int(cmd_id), radius_mm))
+        self.physics()
+        return 0
+
+    def queue_arc(self, start, via, end, speed_mm_s, acc_mm_s2, radius_mm, cmd_id):
+        if len(self.queue) >= self.queue_max:
+            return 20099
+        self.queue.append((int(cmd_id), [list(via[:6]), list(end[:6])], speed_mm_s))
+        self.queued.append(("C", int(cmd_id), radius_mm))
+        self.physics()
+        return 0
+
+    def current_cmd_id(self):
+        self.physics()
+        return self.cur_id
+
+    def hold(self):
+        self.physics()
+        self.held = True
+
+    def resume(self):
+        self.held = False
+        self.t = time.monotonic()
+
+    def error_text(self, code):
+        return "очередь полна" if code == 20099 else ""
 
     def wait_until_ready(self, timeout_s=10):
         t0 = time.monotonic()
@@ -113,7 +163,7 @@ class FakeArm:
 
     def is_motion_done(self):
         self.physics()
-        return self.target is None and np.abs(self.vel).max() < 1e-6
+        return self.target is None and not self.queue and not self.held and np.abs(self.vel).max() < 1e-6
 
     # --- kinematics (the reachability check before a scan) ---
     # A smooth fake: J5 = FAKE_J5_DEG everywhere unless a test sets ik_j5 to a function of
