@@ -148,3 +148,5 @@ table.wz-res td b { color: #fff; font-variant-numeric: tabular-nums; }
 .wz-ok { color: var(--green); } .wz-warn { color: var(--orange); } .wz-bad { color: var(--red); }
 .wz-mode { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 .wz-steps button.hide { display: none; }
+details.rs-more { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 6px; }
+details.rs-more > summary { cursor: pointer; color: var(--text2); font-size: 13px; }

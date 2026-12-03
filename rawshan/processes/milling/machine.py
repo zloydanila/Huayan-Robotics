@@ -1,5 +1,6 @@
-"""Фрезерный «станок» без станции: UCS детали, ноль программы, инструмент, программа, «Проверить» и запуск
-очередью MoveL / MoveC (stream.py). Нужны только рука (ElfinArm или tests/fakes.FakeArm) и функция сообщений
+"""Фрезерный «станок» без станции: UCS детали «по фрезе», ноль программы, программа, «Проверить» и запуск
+очередью MoveL / MoveC (stream.py). UCS: кончик фрезы в ноль детали, вдоль +X, вдоль +Y; Z -- против оси фрезы;
+фреза всю программу под тем же углом, что в нуле, поэтому длина фрезы не нужна. Нужны только рука (ElfinArm или tests/fakes.FakeArm) и функция сообщений
 -- ни камеры, ни скана, ни станции. Им пользуется отдельное приложение фрезеровщика (apps/mill).
 
 Это перенос MillingProcess (process.py) с теми же формулами и проверками, только:
@@ -41,9 +42,7 @@ _UCS_NAME = re.compile(r"^[\w\- .Ѐ-ӿ]{1,40}$")
 
 # команды страницы и их аргументы (сервер пропускает только эти)
 COMMANDS = {
-    "tool": {"length"},             # длина инструмента по оси фланца, мм (0 = сам фланец)
-    "ucs_point": {"n"},             # 1, 2, 3: кончик инструмента здесь -- точка n
-    "ucs_compute": set(),
+    "ucs_point": {"n"},             # 1, 2, 3: кончик фрезы здесь -- точка n (0, +X, +Y)
     "ucs_save": {"ucs"},
     "ucs_load": {"ucs"},
     "ucs_delete": {"ucs"},
@@ -59,9 +58,6 @@ COMMANDS = {
     "stop": set(),
     "speed": {"pct"},               # override контроллера, 1..100 %
     "limits": {"feed", "rapid", "acc"},  # макс. подача и холостой ход (мм/с), ускорение (мм/с²) -- для запуска
-    "tilt": {"a", "b"},             # наклон фрезы к детали: A вокруг X детали, B вокруг Y, градусы (0, 0 = перпендикулярно)
-    "tilt_here": set(),             # наклон = как фреза стоит сейчас
-    "tilt_go": set(),               # повернуть фрезу на заданный наклон вокруг кончика
     "tool_axis": {"ax", "ay"},      # ось фрезы к фланцу: поворот вокруг X, потом Y фланца, градусы (0, 0 = соосно)
     "tool_axis_down": set(),        # фреза сейчас смотрит строго вниз -- посчитать ось фрезы к фланцу
     "align_down": set(),            # довернуть фрезу строго вертикально вниз
@@ -121,11 +117,8 @@ class Machine:
                 d = json.load(f)
         except (OSError, ValueError):
             d = {}
-        d.setdefault("tool_len_mm", 0.0)
-        d.setdefault("tcp_mm", [0.0, 0.0, float(d["tool_len_mm"])])   # кончик на оси фланца; tcp_try.py уточняет
         d.setdefault("ucs", {})
         d.setdefault("limits", dict(feed=S.RUN_MAX_MM_S, rapid=C.RUN_RAPID_MM_S, acc=S.ACC_MM_S2))
-        d.setdefault("tilt", [0.0, 0.0])
         d.setdefault("tool_axis", [0.0, 0.0])
         return d
 
@@ -134,21 +127,16 @@ class Machine:
         with open(self.store_file, "w", encoding="utf-8") as f:
             json.dump(self._store, f, ensure_ascii=False, indent=1)
 
-    @property
-    def tool_len(self):
-        return float(self._store["tcp_mm"][2])
-
-    @property
-    def tcp_offset(self):
-        """Кончик инструмента во фланце, мм: [0, 0, длина] введённая или [x, y, z] из tcp_try.py."""
-        return [float(v) for v in self._store["tcp_mm"]]
+    # Длина фрезы не нужна: фреза всю программу стоит под тем же углом, что в нуле, поэтому кончик смещён от
+    # фланца на один и тот же вектор и идёт ровно туда же, куда фланец. «Кончик» в расчётах = фланец.
+    tcp_offset = (0.0, 0.0, 0.0)
 
     def _tcp(self):
-        return (*self.tcp_offset, 0.0, 0.0, 0.0)
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
     def _tip(self, pose):
-        """Кончик инструмента (база, мм) для позы фланца."""
-        return (np.asarray(pose[:3], float) + U.rot(*pose[3:6]) @ np.asarray(self.tcp_offset)).tolist()
+        """Точка фрезы (база, мм) для позы фланца -- сам фланец (см. tcp_offset)."""
+        return [float(v) for v in pose[:3]]
 
     def _read_pose(self):
         return self.arm.read_tcp_pose().as_tuple()
@@ -171,9 +159,9 @@ class Machine:
         if name not in COMMANDS:
             raise RuntimeError(f"неизвестная команда {name}")
         kw = {k: v for k, v in kw.items() if k in COMMANDS[name]}
-        return getattr(self, {"tool": "set_tool", "program": "open_program", "speed": "set_speed",
+        return getattr(self, {"program": "open_program", "speed": "set_speed",
                               "check": "start_check", "limits": "set_limits",
-                              "tilt": "set_tilt", "tool_axis": "set_tool_axis"}.get(name, name))(**kw)
+                              "tool_axis": "set_tool_axis"}.get(name, name))(**kw)
 
     @property
     def limits_run(self):
@@ -195,14 +183,10 @@ class Machine:
         self.msg(f"Запуск: подача до {lim['feed']:g} мм/с, холостой ход {lim['rapid']:g} мм/с, "
                  f"ускорение {lim['acc']:g} мм/с²" + (" (для следующего запуска)" if self.job else ""))
 
-    @property
-    def tilt(self):
-        return tuple(float(v) for v in self._store["tilt"])
-
     def _tool_rpy(self, pose):
         if self.fixed_rpy is not None:                # UCS «по фрезе»: как поставили в нуле
             return tuple(self.fixed_rpy)
-        return C.tool_rpy(self.ucs, pose[3:6], self.tilt)
+        return C.tool_rpy(self.ucs, pose[3:6])
 
     @property
     def tool_axis(self):
@@ -284,48 +268,6 @@ class Machine:
                 self.msg(f"Между точками 1 и 2 фреза повернулась на {turn:.1f}° -- для X это не важно, но двигайте "
                          "джойстиком, не поворачивая", "warn")
 
-    def _no_tilt_in_tool_mode(self):
-        if self.fixed_rpy is not None:
-            raise RuntimeError("UCS «по фрезе»: угол фрезы -- как поставили в нуле. Нужен другой -- поставьте фрезу "
-                               "под ним и снимите ноль заново")
-
-    def set_tilt(self, a=0.0, b=0.0, quiet=False):
-        self._no_tilt_in_tool_mode()
-        a, b = float(a), float(b)
-        m = C.TILT_MAX_DEG
-        if not (-m <= a <= m and -m <= b <= m):
-            raise RuntimeError(f"наклон фрезы: A и B от −{m:g} до {m:g}°")
-        self._store["tilt"] = [round(a, 2), round(b, 2)]
-        self._save_store()
-        self._changed()
-        if not quiet:
-            self.msg(f"Наклон фрезы: A {a:.1f}°, B {b:.1f}°" + (" (перпендикулярно детали)" if a == b == 0 else "") +
-                     " -- «Поставить под угол» повернёт её; программа пойдёт с этим углом")
-
-    def tilt_here(self):
-        self._no_tilt_in_tool_mode()
-        if self.ucs is None:
-            raise RuntimeError("наклон считается от детали -- сначала задайте UCS")
-        self._need_arm()
-        a, b = C.tilt_of(self.ucs, self._read_pose()[3:6])
-        m = C.TILT_MAX_DEG
-        if abs(a) > m + 0.05 or abs(b) > m + 0.05:
-            raise RuntimeError(f"фреза сейчас наклонена на A {a:.1f}°, B {b:.1f}° -- больше {m:g}°")
-        self.set_tilt(max(-m, min(m, a)), max(-m, min(m, b)), quiet=True)
-        self.msg(f"Наклон фрезы взят с руки: A {a:.1f}°, B {b:.1f}°")
-
-    def tilt_go(self):
-        """Повернуть фрезу на заданный наклон вокруг кончика: очередь MoveL по градусу, кончик стоит на месте."""
-        if self.ucs is None:
-            raise RuntimeError("наклон считается от детали -- сначала задайте UCS")
-        self._need_arm()
-        if self._check_job is not None:
-            raise RuntimeError("идёт проверка")
-        pose = self._read_pose()
-        a, b = self.tilt
-        what = "углу нуля" if self.fixed_rpy is not None else f"A {a:.1f}°, B {b:.1f}°"
-        self._rotate_job(pose, self._tool_rpy(pose), f"к {what}", f"Фреза уже под углом: {what}", "tilt")
-
     def align_down(self):
         """Довернуть фрезу строго вертикально вниз (по оси фрезы к фланцу) кратчайшим поворотом."""
         self._need_arm()
@@ -348,12 +290,11 @@ class Machine:
         rot = np.eye(3) + math.sin(t) * k + (1.0 - math.cos(t)) * (k @ k)       # d -> down, в осях базы
         target = U.rpy(rot @ U.rot(*pose[3:6]))
         self._rotate_job(pose, target, f"вертикально вниз (на {ang:.2f}°)", "Фреза уже вертикальна", "align",
-                         done="Фреза выровнена вертикально вниз" +
-                         ("" if self.tool_len > 0 else " -- кончик мог сместиться: касание делайте после выравнивания"))
+                         done="Фреза выровнена вертикально вниз. Кончик мог сместиться -- касание делайте после выравнивания")
 
     def _rotate_job(self, pose, target, what, already, kind, done=None):
-        """Поворот фрезы на месте к углам фланца target: очередь MoveL по градусу, кончик стоит на месте
-        (при длине 0 -- фланец)."""
+        """Поворот фрезы на месте к углам фланца target: очередь MoveL по градусу, фланец стоит на месте
+        (кончик фрезы при этом смещается -- его длина панели не известна)."""
         arm = self.arm
         tip = self._tip(pose)
         steps = C.rotate_steps(pose[3:6], target, TILT_STEP_DEG)
@@ -371,20 +312,7 @@ class Machine:
         self.job = dict(acc=200.0, cmds=cmds, pauses={}, asked=set(), sent=0, cur=0, start_pose=tuple(pose), seed=seed,
                         t0=time.monotonic(), t_last=0.0, rej_since=None, paused=False, held=False, pause_k=None,
                         prompt="", program="поворот фрезы", lift=0.0, what=kind, done=done)
-        self.msg(f"Поворачиваю фрезу вокруг кончика {what} ({len(steps)} шагов)" +
-                 ("" if self.tool_len > 0 else " -- длина инструмента 0: поворот вокруг фланца"))
-
-    def set_tool(self, length=0.0):
-        length = float(length)
-        if not 0.0 <= length <= 400.0:
-            raise RuntimeError("длина инструмента: 0…400 мм")
-        self._store["tool_len_mm"] = round(length, 2)
-        self._store["tcp_mm"] = [0.0, 0.0, round(length, 2)]       # введена: на оси фланца
-        for k in ("tcp_at", "tcp_rms_mm"):
-            self._store.pop(k, None)
-        self._save_store()
-        self._changed()
-        self.msg(f"Длина инструмента {length:.1f} мм" + (" -- точки UCS снимите заново" if any(self.points) else ""))
+        self.msg(f"Поворачиваю фрезу {what} ({len(steps)} шагов)")
 
     def ucs_point(self, n=1):
         n = int(n)
@@ -396,27 +324,6 @@ class Machine:
         self.points[n - 1] = [round(v, 3) for v in tip]
         self.point_poses[n - 1] = [round(v, 4) for v in pose]
         self.msg(f"UCS: точка {n} = ({tip[0]:.1f}, {tip[1]:.1f}, {tip[2]:.1f}) мм")
-
-    def ucs_compute(self):
-        if any(p is None for p in self.points):
-            raise RuntimeError("нужны все три точки")
-        try:
-            u = U.from_3_points(*self.points)
-        except U.UcsError as e:
-            raise RuntimeError(str(e))
-        flipped = False
-        if self.pose is not None:     # Z из детали к инструменту (Z фланца смотрит в деталь)
-            u, flipped = U.face_tool(u, U.rot(*self.pose[3:6])[:, 2])
-        self.ucs, self.ucs_name, self.zero = [round(v, 4) for v in u], "", [0.0, 0.0, 0.0]
-        self.fixed_rpy = None
-        self._changed()
-        p2, p3 = U.to_ucs(u, self.points[1]), U.to_ucs(u, self.points[2])
-        self.msg(f"UCS установлен: начало в точке 1, X вдоль 1→2 ({p2[0]:.1f} мм), точка 3 на Y {p3[1]:.1f} мм, "
-                 "Z — из детали к инструменту. Ноль программы — в точке 1")
-        if flipped:
-            self.msg("Точка 3 была справа от края 1→2 (если смотреть со стороны инструмента): чтобы Z смотрел "
-                     "из детали, ось Y развёрнута -- +Y программы идёт ОТ точки 3. Хотите наоборот -- снимите "
-                     "точку 3 по другую сторону края", "warn")
 
     def ucs_save(self, ucs=""):
         name = str(ucs).strip()
@@ -435,10 +342,13 @@ class Machine:
         d = self._store["ucs"].get(name)
         if d is None:
             raise RuntimeError(f"нет UCS «{name}»")
+        if not d.get("fixed_rpy"):
+            raise RuntimeError(f"UCS «{name}» снят старым способом (по трём точкам, с длиной фрезы) -- снимите его "
+                               "заново: «Настройка UCS»")
         self.ucs, self.ucs_name = list(d["pose"]), str(name)
         self.points = [list(p) if p else None for p in d.get("points", [None] * 3)]
         self.zero = list(d.get("zero", [0.0, 0.0, 0.0]))
-        self.fixed_rpy = list(d["fixed_rpy"]) if d.get("fixed_rpy") else None
+        self.fixed_rpy = list(d["fixed_rpy"])
         self.point_poses = [None, None, None]
         self._changed()
         self.msg(f"UCS «{name}» загружен (от {d.get('created', '?')}). Проверьте: поводите руку -- "
@@ -678,9 +588,6 @@ class Machine:
     def _done_text(self, job):
         if job.get("done"):
             return job["done"]
-        if job.get("what") == "tilt":
-            a, b = self.tilt
-            return "Фреза под углом нуля" if self.fixed_rpy is not None else f"Фреза под углом A {a:.1f}°, B {b:.1f}°"
         return ("Прогон в воздухе завершён" if job.get("lift") else "Программа выполнена") + \
             f": «{job.get('program')}» за {time.monotonic() - job['t0']:.0f} с. Выключите шпиндель"
 
@@ -741,8 +648,6 @@ class Machine:
                 if self.fixed_rpy is not None:
                     from rawshan.scan.scan_region import rotation_diff_deg
                     live["turn"] = round(rotation_diff_deg((0, 0, 0, *self.pose[3:6]), (0, 0, 0, *self.fixed_rpy)), 1)
-                else:
-                    live["tilt"] = [round(v, 1) for v in C.tilt_of(self.ucs, self.pose[3:6])]
         j = self._check_job
         r = self.job
         run = None if r is None else dict(
@@ -751,9 +656,8 @@ class Machine:
             line=r["cmds"][min(r["cur"], len(r["cmds"]) - 1)]["line"] if r["cmds"] else 0,
             elapsed_s=round(time.monotonic() - r["t0"]))
         return dict(connected=self.arm is not None, run=run, speed_pct=self._speed_pct, limits=self.limits_run,
-                    tool_len_mm=self.tool_len, tilt=list(self.tilt), tilt_max=C.TILT_MAX_DEG,
-                    tool_axis=list(self.tool_axis), ucs_mode=None if self.ucs is None else ("tool" if self.fixed_rpy else "3pt"), tcp_mm=self.tcp_offset, tcp_at=self._store.get("tcp_at"),
-                    tcp_rms_mm=self._store.get("tcp_rms_mm"), points=self.points, ucs=self.ucs,
+                    tool_axis=list(self.tool_axis), ucs_mode=None if self.ucs is None else ("tool" if self.fixed_rpy else "3pt"),
+                    points=self.points, ucs=self.ucs,
                     ucs_name=self.ucs_name, zero=self.zero,
                     ucs_points=[U.to_ucs(self.ucs, p) if (self.ucs and p) else None for p in self.points],
                     saved=[dict(name=k, created=v.get("created", "")) for k, v in sorted(self._store["ucs"].items())],

@@ -56,7 +56,7 @@ class MachineTest(unittest.TestCase):
         self.touch(1, (origin_x, 0, 0))
         self.touch(2, (origin_x + 100, 0, 0))
         self.touch(3, (origin_x, 100, 0))
-        self.m.command("ucs_compute")
+        self.m.command("ucs_tool")
 
     def checked(self, program):
         self.teach()
@@ -69,17 +69,9 @@ class MachineTest(unittest.TestCase):
 
     # --- инструмент, UCS, ноль -----------------------------------------------------------------------
 
-    def test_tool_is_stored(self):
-        self.m.command("tool", length=40)
-        self.assertEqual(self.m.tcp_offset, [0.0, 0.0, 40.0])
-        again = Machine(fakes.FakeArm(), lambda *a, **k: None, self.store)
-        self.assertEqual(again.tool_len, 40.0)
-        with self.assertRaises(RuntimeError):
-            self.m.command("tool", length=-1)
-
     def test_ucs_zero_save_load(self):
         self.teach()
-        self.assertIn("UCS установлен", self.last())
+        self.assertIn("UCS по фрезе", self.last())
         snap = self.m.snapshot()
         self.assertAlmostEqual(snap["ucs_points"][1][0], 100.0, places=3)
         self.arm.p[:3] = (60, 20, 5)
@@ -94,15 +86,12 @@ class MachineTest(unittest.TestCase):
         self.m.command("ucs_delete", ucs="Стол 1")
         self.assertEqual(self.m.snapshot()["saved"], [])
 
-    def test_z_faces_the_tool(self):
-        self.touch(1, (50, 0, 0))
-        self.touch(2, (150, 0, 0))
-        self.touch(3, (50, -100, 0))                             # точка 3 «справа»: Z смотрел бы в стол
-        self.m.command("ucs_compute")
-        self.assertIn("ось Y развёрнута", self.last())
-        self.arm.p[:3] = (60, 0, 10)
-        self.m.tick()
-        self.assertGreater(self.m.snapshot()["live"]["ucs"][2], 9.9)   # выше стола = +Z
+    def test_old_three_point_ucs_is_refused(self):
+        self.m._store["ucs"]["старый"] = dict(pose=[0, 0, 0, 0, 0, 0], points=[None] * 3, zero=[0, 0, 0])
+        with self.assertRaises(RuntimeError) as e:
+            self.m.command("ucs_load", ucs="старый")
+        self.assertIn("снимите его заново", str(e.exception))
+        self.assertIsNone(self.m.ucs)
 
     def test_needs_the_arm(self):
         m = Machine(None, lambda *a, **k: None, self.store)
@@ -119,7 +108,7 @@ class MachineTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.m.command("run", lift=10)
         self.checked("sq.nc")
-        self.m.command("tool", length=5)                         # что-то поменяли -- проверка снова нужна
+        self.m.command("tool_axis", ax=0, ay=1)                  # что-то поменяли -- проверка снова нужна
         self.assertIsNone(self.m.check)
         with self.assertRaises(RuntimeError):
             self.m.command("run", lift=10)
@@ -186,35 +175,6 @@ class MachineTest(unittest.TestCase):
         steps = C.rotate_steps((180, 0, 0), C.tool_rpy(ucs, (180, 0, 0), (20, 0)), 1.0)
         self.assertIn(len(steps), (20, 21))                     # по градусу (+1 на округление)
 
-    def test_tilt_stored_and_limited(self):
-        self.m.command("tilt", a=10, b=-5)
-        self.assertEqual(self.m.tilt, (10.0, -5.0))
-        with self.assertRaises(RuntimeError):
-            self.m.command("tilt", a=50, b=0)
-        m2 = Machine(None, lambda *a, **k: None, self.store)
-        self.assertEqual(m2.tilt, (10.0, -5.0))
-
-    def test_tilt_go_keeps_the_tip(self):
-        self.m.command("tool", length=100)
-        self.teach()
-        self.arm.p[:3] = (80, 20, 120)
-        self.arm.p[3:] = (180.0, 0, 0)
-        self.m.tick()
-        tip0 = self.m._tip(self.m.pose)
-        self.m.command("tilt", a=0, b=20)
-        self.m.command("tilt_go")
-        self.assertIsNotNone(self.m.job)
-        for _cid, poses, _v in self.arm.queue:
-            np.testing.assert_allclose(self.m._tip(poses[-1]), tip0, atol=1e-3)
-        self.assertTrue(self.ticks(lambda: self.m.job is None, 30), self.last())
-        self.assertIn("под углом", self.last(2))
-        a, b = self.m.snapshot()["live"]["tilt"]
-        self.assertAlmostEqual(a, 0, delta=0.2)
-        self.assertAlmostEqual(b, 20, delta=0.2)
-        self.m.command("tilt", a=0, b=0)
-        self.m.command("tilt_here")
-        self.assertAlmostEqual(self.m.tilt[1], 20, delta=0.2)
-
     def test_air_run_despite_red_needs_force(self):
         self.checked("sq.nc")
         self.m.check = dict(self.m.check, worst="bad", counts=dict(ok=0, warn=0, bad=1))
@@ -273,8 +233,6 @@ class MachineTest(unittest.TestCase):
         self.assertEqual(self.m.snapshot()["ucs_mode"], "tool")
         np.testing.assert_allclose(U.to_ucs(u, self.m.points[0]), [0, 0, 0], atol=1e-3)
         self.assertEqual(self.m._tool_rpy(self.arm.p), tuple(self.m.fixed_rpy))   # программа -- с углом нуля
-        with self.assertRaises(RuntimeError):
-            self.m.command("tilt", a=5, b=0)
         self.m.command("ucs_save", ucs="стена")
         self.m.fixed_rpy = None
         self.m.command("ucs_load", ucs="стена")

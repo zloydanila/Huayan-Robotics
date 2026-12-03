@@ -27,39 +27,6 @@
     <div class="rs-box"><div class="h">Сообщения</div>
       <div class="in log" id="log"></div></div>
 
-    <div class="rs-box"><div class="h">Инструмент</div><div class="in">
-      <div class="rs-row" style="margin-top:0">
-        <span class="rs-muted">Длина от фланца</span>
-        <input class="rs-inp num" id="tool-len" type="number" min="0" max="400" step="0.1">
-        <span class="rs-muted">мм</span>
-        <button class="rs-b small" id="tool-set">Задать</button>
-      </div>
-      <div class="rs-muted" id="tool-info"></div>
-      <div class="rs-row">
-        <span class="rs-muted" title="шпиндель на кронштейне под углом: поворот оси фрезы от оси фланца -- вокруг X фланца, потом Y. 0 и 0 -- соосно">Ось фрезы к фланцу</span>
-        <span class="rs-muted">X</span><input class="rs-inp num" id="axis-x" type="number" min="-180" max="180" step="1">
-        <span class="rs-muted">Y</span><input class="rs-inp num" id="axis-y" type="number" min="-180" max="180" step="1">
-        <span class="rs-muted">°</span>
-        <button class="rs-b small" id="axis-set">Задать</button>
-      </div>
-      <div class="rs-row">
-        <button class="rs-b small" data-cmd="tool_axis_down" id="axis-down"
-          title="поставьте фрезу строго вертикально вниз (по уровню) -- панель сама посчитает угол оси фрезы к фланцу">Фреза смотрит вниз — взять ось</button>
-      </div>
-      <div class="rs-row">
-        <span class="rs-muted" title="A -- наклон вокруг оси X детали, B -- вокруг оси Y детали; 0 и 0 -- фреза перпендикулярно детали">Угол к детали</span>
-        <span class="rs-muted">A</span><input class="rs-inp num" id="tilt-a" type="number" min="-45" max="45" step="0.5">
-        <span class="rs-muted">B</span><input class="rs-inp num" id="tilt-b" type="number" min="-45" max="45" step="0.5">
-        <span class="rs-muted">°</span>
-        <button class="rs-b small" id="tilt-set">Задать</button>
-      </div>
-      <div class="rs-row">
-        <button class="rs-b small" data-cmd="tilt_here" id="tilt-here" title="угол, под которым фреза стоит сейчас (повернули на пульте)">Взять текущий</button>
-        <button class="rs-b small primary" id="tilt-go" title="фреза медленно поворачивается вокруг кончика, кончик стоит на месте">Поставить под угол</button>
-      </div>
-      <div class="rs-muted" id="tilt-info"></div>
-    </div></div>
-
     <div class="rs-box"><div class="h">UCS детали<span style="flex:1"></span>
       <button class="rs-b small ghost" data-tab="ucs">Настроить UCS…</button></div><div class="in">
       <div id="ucs-info" class="rs-muted"></div>
@@ -113,12 +80,8 @@
   <!-- ===== вкладка «Настройка UCS»: мастер по шагам (джойстик и координаты -- справа, общие) ===== -->
   <div class="rs-col" id="col-wiz">
     <div class="rs-box"><div class="h">Настройка UCS детали — по шагам</div>
-      <div class="wz-mode">
-        <span class="rs-seg" id="wz-mode"><button data-wzmode="tool" class="on">От нуля фрезы — 3 точки</button><button data-wzmode="3pt">По трём точкам</button></span>
-        <span class="rs-muted" id="wz-mode-note"></span>
-      </div>
       <div class="wz-steps" id="wz-steps">
-        <button data-wz="0"><i>0</i>Инструмент</button>
+        <button data-wz="0"><i>0</i>Фреза</button>
         <button data-wz="1"><i>1</i>Ноль детали</button>
         <button data-wz="2"><i>2</i>Край +X</button>
         <button data-wz="3"><i>3</i>Край +Y</button>
@@ -129,15 +92,16 @@
         <div class="wz-txt">
           <div class="wz-title" id="wz-title"></div>
           <div id="wz-text"></div>
-          <div id="wz-p0" class="wz-part">
-            <div class="rs-row"><span class="rs-muted">Длина от фланца до кончика</span>
-              <input class="rs-inp num" id="wz-tool-len" type="number" min="0" max="400" step="0.1">
-              <span class="rs-muted">мм</span><button class="rs-b small" id="wz-tool-set">Задать</button></div>
-            <div id="wz-tool-info"></div>
-          </div>
           <div id="wz-p0t" class="wz-part">
             <div class="rs-row"><button class="rs-b primary" data-cmd="tool_axis_down" id="wz-axis-down">Фреза смотрит вниз — взять ось</button></div>
             <div id="wz-axis-info"></div>
+            <details class="rs-more"><summary>Задать угол вручную</summary>
+              <div class="rs-row"><span class="rs-muted">Ось фрезы к фланцу: X</span>
+                <input class="rs-inp num" id="axis-x" type="number" min="-180" max="180" step="0.1">
+                <span class="rs-muted">Y</span><input class="rs-inp num" id="axis-y" type="number" min="-180" max="180" step="0.1">
+                <span class="rs-muted">°</span><button class="rs-b small" id="axis-set">Задать</button></div>
+              <div class="rs-muted">Поворот оси фрезы от оси фланца: сначала вокруг X фланца, потом Y. 0 и 0 — соосно.</div>
+            </details>
           </div>
           <div id="wz-align" class="wz-part">
             <div class="rs-row"><b id="wz-down">—</b>
