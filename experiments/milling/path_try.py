@@ -28,7 +28,8 @@ UCS, TCP = "Base", "TCP"          # те же имена, что в нашем M
 OUT = os.path.join(DATA_DIR, "milling")
 STANDBY, MOVING = 33, 25          # коды ReadCurFSM
 cps = CPSClient()
-P = dict(vel=20.0, acc=100.0, jerk=500.0)      # мм/с, мм/с², мм/с³ -- можно менять пунктом 9
+P = dict(vel=20.0, acc=100.0, jerk=500.0, rmin=0.1)   # мм/с, мм/с², мм/с³, мм -- можно менять пунктом 9
+# radius 0 InitPath не принимает (код 20006, проверено 2026-12-03): «точно по углам» = rmin
 
 
 def call(fn, *args, what=""):
@@ -99,6 +100,8 @@ def run(title, xy, radius, events=()):
     if code != STANDBY:
         print(f"робот не готов: состояние {code} {txt} (нужно {STANDBY} StandBy)")
         return
+    if radius <= 0:
+        radius = P["rmin"]
     p0, j0 = pose(), joints()
     pts = [[p0[0] + x, p0[1] + y, p0[2], *p0[3:6]] for x, y in xy]
     L = length(xy)
@@ -244,7 +247,7 @@ def stop():
 
 
 MENU = [
-    ("квадрат 50 мм, radius 0 (углы точно)", lambda: run("квадрат r=0", square(), 0.0)),
+    ("квадрат 50 мм, radius минимальный (углы почти точно)", lambda: run("квадрат r=0", square(), 0.0)),
     ("квадрат 50 мм, radius 2 мм (углы скруглены)", lambda: run("квадрат r=2", square(), 2.0)),
     ("окружность R25 из отрезков по 1 мм", lambda: run("окружность", circle(), 0.0)),
     ("окружность, скорость на ходу: 30 % на 30 %, 100 % на 60 %",
@@ -274,12 +277,13 @@ def main():
             print()
             for i, (t, _) in enumerate(MENU, 1):
                 print(f"{i} -- {t}")
-            print(f"9 -- параметры (сейчас vel {P['vel']} мм/с, acc {P['acc']}, jerk {P['jerk']})   0 -- выход")
+            print(f"9 -- параметры (сейчас vel {P['vel']} мм/с, acc {P['acc']}, jerk {P['jerk']}, "
+                  f"radius вместо 0: {P['rmin']} мм)   0 -- выход")
             c = input("> ").strip()
             if c == "0":
                 break
             if c == "9":
-                for k in ("vel", "acc", "jerk"):
+                for k in ("vel", "acc", "jerk", "rmin"):
                     s = input(f"  {k} [{P[k]}]: ").strip()
                     if s:
                         P[k] = float(s)

@@ -309,24 +309,38 @@ class MillingProcess(Process):
         s.update(paused=False, prompt="")
 
     _speed_pct = 30
+    _ovr_pending = None
 
     def cmd_mill_speed(self, pct=30):
         pct = int(max(1, min(100, float(pct))))
         self._speed_pct = pct
         self._set_override(pct)
 
-    def _set_override(self, pct):
+    def _set_override(self, pct, quiet=False) -> bool:
+        """Controller speed override. Right after a stop the controller refuses it (code 20018, seen
+        2026-12-03): then it stays pending and before_route_step retries before the next move."""
         arm = self.st.arm
-        if arm is not None and hasattr(arm, "cps"):
-            n = arm.cps.HRIF_SetOverride(arm.box_id, arm.rbt_id, pct / 100.0)
-            if n != 0:
-                self.st._msg(f"скорость {pct}% не применилась (код {n})", "warn")
+        if arm is None or not hasattr(arm, "cps"):
+            self._ovr_pending = None
+            return True
+        n = arm.cps.HRIF_SetOverride(arm.box_id, arm.rbt_id, pct / 100.0)
+        if n == 0:
+            if self._ovr_pending is not None and not quiet:
+                self.st._msg(f"Скорость {pct}% применена")
+            self._ovr_pending = None
+            return True
+        if self._ovr_pending is None and not quiet:
+            self.st._msg(f"скорость {pct}% пока не применилась (код {n}) -- повторю перед следующим движением", "warn")
+        self._ovr_pending = pct
+        return False
 
     def before_route_step(self, job: dict) -> bool:
         if job.get("kind") != "mill":
             return False
         if job["paused"]:
             return True
+        if self._ovr_pending is not None and not job.get("sent"):
+            self._set_override(self._ovr_pending)
         k = job["idx"]
         if k in job["pauses"] and k not in job["asked"] and not job["sent"]:
             job.update(paused=True, prompt=job["pauses"][k])
