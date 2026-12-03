@@ -1,0 +1,184 @@
+"""Фрезерный «станок» без станции (rawshan/processes/milling/machine.py) на поддельной руке: инструмент,
+UCS по трём точкам, ноль, «Проверить», запуск очередью MoveL / MoveC, пауза, M3, СТОП."""
+import os
+import tempfile
+import time
+import unittest
+
+import numpy as np
+
+import fakes
+from rawshan.core import paths
+from rawshan.processes.milling import programs as P
+from rawshan.processes.milling.machine import Machine
+
+SQUARE = "G21 G90\nG0 Z5\nG0 X0 Y0\nG1 Z-1 F600\nG1 X50\nY30\nX0\nY0\nG0 Z5\nM30\n"
+SPINDLE = "G21 G90\nG0 Z5\nM3 S12000\nG0 X0 Y0\nG1 Z-1 F1200\nG1 X20\nG0 Z5\nM5\nM30\n"
+ARCS = "G21 G90\nG0 Z5\nG0 X10 Y0\nG1 Z-1 F1800\nG2 X10 Y0 I10 J0\nG1 X30\nG3 X50 Y0 I10 J0\nG0 Z5\nM30\n"
+
+
+class MachineTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self._old = paths.MILLING_DIR
+        paths.MILLING_DIR = os.path.join(tmp, "programs")       # никогда не данные робота
+        self.store = os.path.join(tmp, "milling.json")
+        self.log = []
+        self.arm = fakes.FakeArm()
+        self.m = Machine(self.arm, lambda text, level="info": self.log.append((level, text)), self.store)
+        self.m.on_connect()
+        for name, text in (("sq.nc", SQUARE), ("sp.nc", SPINDLE), ("arc.nc", ARCS)):
+            P.save(name, text)
+
+    def tearDown(self):
+        paths.MILLING_DIR = self._old
+
+    def last(self, n=4):
+        return " | ".join(t for _l, t in self.log[-n:])
+
+    def ticks(self, until, timeout=60.0):
+        """Такты, как у сервиса (~50 Гц), пока until() не станет True."""
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            self.m.tick()
+            if until():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def touch(self, n, xyz):
+        self.arm.p[:3] = xyz
+        self.arm.p[3:] = (180.0, 0, 0)                            # Z фланца вниз, как на роботе
+        self.m.tick()
+        self.m.command("ucs_point", n=n)
+
+    def teach(self, origin_x=50.0):
+        self.touch(1, (origin_x, 0, 0))
+        self.touch(2, (origin_x + 100, 0, 0))
+        self.touch(3, (origin_x, 100, 0))
+        self.m.command("ucs_compute")
+
+    def checked(self, program):
+        self.teach()
+        self.m.command("program", program=program)
+        self.m.command("check")
+        self.assertTrue(self.ticks(lambda: self.m.check is not None, 30), self.last())
+        self.arm.p[:3] = (60, 10, 30)                            # над деталью
+        self.arm.p[3:] = (180.0, 0, 0)
+        self.m.tick()
+
+    # --- инструмент, UCS, ноль -----------------------------------------------------------------------
+
+    def test_tool_is_stored(self):
+        self.m.command("tool", length=40)
+        self.assertEqual(self.m.tcp_offset, [0.0, 0.0, 40.0])
+        again = Machine(fakes.FakeArm(), lambda *a, **k: None, self.store)
+        self.assertEqual(again.tool_len, 40.0)
+        with self.assertRaises(RuntimeError):
+            self.m.command("tool", length=-1)
+
+    def test_ucs_zero_save_load(self):
+        self.teach()
+        self.assertIn("UCS установлен", self.last())
+        snap = self.m.snapshot()
+        self.assertAlmostEqual(snap["ucs_points"][1][0], 100.0, places=3)
+        self.arm.p[:3] = (60, 20, 5)
+        self.m.tick()
+        self.m.command("zero_here")
+        self.assertEqual([round(v, 3) for v in self.m.zero], [10.0, 20.0, 5.0])
+        self.assertEqual([round(v, 2) for v in self.m.snapshot()["live"]["prog"]], [0.0, 0.0, 0.0])
+        self.m.command("ucs_save", ucs="Стол 1")
+        self.m.command("zero_reset")
+        self.m.command("ucs_load", ucs="Стол 1")
+        self.assertEqual([round(v, 3) for v in self.m.zero], [10.0, 20.0, 5.0])
+        self.m.command("ucs_delete", ucs="Стол 1")
+        self.assertEqual(self.m.snapshot()["saved"], [])
+
+    def test_z_faces_the_tool(self):
+        self.touch(1, (50, 0, 0))
+        self.touch(2, (150, 0, 0))
+        self.touch(3, (50, -100, 0))                             # точка 3 «справа»: Z смотрел бы в стол
+        self.m.command("ucs_compute")
+        self.assertIn("ось Y развёрнута", self.last())
+        self.arm.p[:3] = (60, 0, 10)
+        self.m.tick()
+        self.assertGreater(self.m.snapshot()["live"]["ucs"][2], 9.9)   # выше стола = +Z
+
+    def test_needs_the_arm(self):
+        m = Machine(None, lambda *a, **k: None, self.store)
+        with self.assertRaises(RuntimeError):
+            m.command("ucs_point", n=1)
+        m.tick()                                                 # без руки такт ничего не делает
+        self.assertFalse(m.snapshot()["connected"])
+
+    # --- проверка и запуск ---------------------------------------------------------------------------
+
+    def test_run_needs_a_fresh_check(self):
+        self.teach()
+        self.m.command("program", program="sq.nc")
+        with self.assertRaises(RuntimeError):
+            self.m.command("run", lift=10)
+        self.checked("sq.nc")
+        self.m.command("tool", length=5)                         # что-то поменяли -- проверка снова нужна
+        self.assertIsNone(self.m.check)
+        with self.assertRaises(RuntimeError):
+            self.m.command("run", lift=10)
+
+    def test_air_run_with_arcs(self):
+        self.checked("arc.nc")
+        self.m.command("run", lift=10)
+        self.assertIsNotNone(self.m.job, self.last())
+        self.assertTrue(self.ticks(lambda: self.m.job is None), self.last())
+        self.assertIn("Прогон в воздухе завершён", self.last())
+        kinds = [k for k, _cid, _r in self.arm.queued]
+        self.assertGreaterEqual(kinds.count("C"), 4)
+        ids = [cid for _k, cid, _r in self.arm.queued]
+        self.assertEqual(ids, list(range(1, len(ids) + 1)))
+        self.assertEqual([round(v) for v in self.arm.p[:3]], [100, 0, 15])
+
+    def test_small_controller_queue(self):
+        self.arm.queue_max = 3
+        self.checked("arc.nc")
+        self.m.command("run", lift=10)
+        self.assertTrue(self.ticks(lambda: self.m.job is None), self.last())
+        ids = [cid for _k, cid, _r in self.arm.queued]
+        self.assertEqual(ids, list(range(1, len(ids) + 1)))
+
+    def test_pause_and_resume(self):
+        self.checked("sq.nc")
+        self.m.command("run", lift=10)
+        self.assertTrue(self.ticks(lambda: (self.m.snapshot()["run"] or {}).get("done", 0) >= 4, 30))
+        self.m.command("pause")
+        self.assertTrue(self.arm.held)
+        here = self.arm.p[:3].copy()
+        self.ticks(lambda: False, 0.3)
+        self.assertLess(float(np.linalg.norm(self.arm.p[:3] - here)), 1e-6)
+        self.m.command("resume")
+        self.assertTrue(self.ticks(lambda: self.m.job is None), self.last())
+        self.assertIn("Прогон в воздухе завершён", self.last())
+
+    def test_spindle_prompt(self):
+        self.checked("sp.nc")
+        self.m.command("run", lift=0)
+        self.assertTrue(self.ticks(lambda: (self.m.snapshot()["run"] or {}).get("paused"), 30), self.last())
+        self.assertIn("включите шпиндель", self.m.snapshot()["run"]["prompt"])
+        self.m.command("resume")
+        self.assertTrue(self.ticks(lambda: self.m.job is None), self.last())
+        self.assertIn("Программа выполнена", self.last())
+
+    def test_stop(self):
+        self.checked("sq.nc")
+        self.m.command("run", lift=10)
+        self.assertTrue(self.ticks(lambda: (self.m.snapshot()["run"] or {}).get("done", 0) >= 2, 30))
+        self.m.command("stop")
+        self.assertIsNone(self.m.job)
+        self.assertEqual(self.arm.queue, [])
+        self.assertIn("программа прервана", self.last())
+
+    def test_unknown_command(self):
+        with self.assertRaises(RuntimeError):
+            self.m.command("format_disk")
+
+
+if __name__ == "__main__":
+    unittest.main()

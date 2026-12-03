@@ -1,0 +1,519 @@
+"""Фрезерный «станок» без станции: UCS детали, ноль программы, инструмент, программа, «Проверить» и запуск
+очередью MoveL / MoveC (stream.py). Нужны только рука (ElfinArm или tests/fakes.FakeArm) и функция сообщений
+-- ни камеры, ни скана, ни станции. Им пользуется отдельное приложение фрезеровщика (apps/mill).
+
+Это перенос MillingProcess (process.py) с теми же формулами и проверками, только:
+  * self.st.arm -> self.arm, self.st._msg -> self.msg, задание запуска -> self.job (было st._scan);
+  * пределы руки для «Проверить» читаются в on_connect() (было -- станция при подключении);
+  * подтверждение дальнего хода -- своё (_long_move_ok), heartbeat -- забота сервиса;
+  * такт tick(): поза, очередь запуска, шаги проверки -- сервис зовёт его ~20 раз в секунду.
+
+Как пользоваться:
+    m = Machine(arm, msg, store_file)     # msg(text, level="info"|"warn"|"error")
+    m.on_connect()                        # после подключения руки
+    m.command("ucs_point", n=1) ...       # команды страницы (COMMANDS), ошибки -- RuntimeError с текстом
+    m.tick()                              # в цикле сервиса
+    m.snapshot()                          # состояние для страницы
+"""
+import json
+import os
+import re
+import time
+
+import numpy as np
+
+from rawshan.processes.milling import check as C
+from rawshan.processes.milling import gcode as G
+from rawshan.processes.milling import programs as P
+from rawshan.processes.milling import stream as S
+from rawshan.processes.milling import ucs as U
+
+CHECK_CALLS_PER_TICK = 20
+MAX_MARKS = 3000                     # отмеченные точки проверки для 3D-просмотра
+LONG_MOVE_MM = 150.0                 # дальше -- нужно второе нажатие
+CONFIRM_WINDOW_S = 10.0
+STREAM_AHEAD = 30                    # команд в очереди контроллера наперёд
+_UCS_NAME = re.compile(r"^[\w\- .Ѐ-ӿ]{1,40}$")
+
+# команды страницы и их аргументы (сервер пропускает только эти)
+COMMANDS = {
+    "tool": {"length"},             # длина инструмента по оси фланца, мм (0 = сам фланец)
+    "ucs_point": {"n"},             # 1, 2, 3: кончик инструмента здесь -- точка n
+    "ucs_compute": set(),
+    "ucs_save": {"ucs"},
+    "ucs_load": {"ucs"},
+    "ucs_delete": {"ucs"},
+    "zero_here": set(),             # ноль программы = кончик здесь (в UCS)
+    "zero_reset": set(),            # ноль программы = начало UCS (точка 1)
+    "program": {"program"},
+    "check": set(),
+    "check_cancel": set(),
+    "run": {"lift"},                # lift > 0: прогон в воздухе, вся программа выше на столько мм
+    "pause": set(),
+    "resume": set(),                # после паузы / просьбы включить шпиндель
+    "stop": set(),
+    "speed": {"pct"},               # override контроллера, 1..100 %
+}
+
+
+class Machine:
+    def __init__(self, arm, msg, store_file):
+        self.arm = arm                    # None -- не подключено
+        self.msg = msg
+        self.store_file = store_file
+        self.pose = None                  # последняя поза фланца (база), обновляет tick()
+        self.points = [None, None, None]  # кончик инструмента, база, мм
+        self.ucs = None                   # [x, y, z, rx, ry, rz]
+        self.ucs_name = ""
+        self.zero = [0.0, 0.0, 0.0]       # ноль программы в UCS
+        self.program = ""
+        self.check = None                 # отчёт последней проверки
+        self._check_job = None            # идущая проверка
+        self.job = None                   # идущая программа (очередь команд)
+        self.limits = self.vmax = self.space = None   # пределы руки для проверки (on_connect)
+        self._confirm = None
+        self._speed_pct = 30
+        self._ovr_pending = None
+        self._store = self._load_store()
+
+    # --- подключение -----------------------------------------------------------------------------------
+
+    def on_connect(self, arm=None):
+        """Сервис зовёт сразу после подключения руки: пределы суставов, их скорости, рабочее пространство."""
+        if arm is not None:
+            self.arm = arm
+        for attr, fn in (("limits", "read_joint_limits"), ("vmax", "read_joint_max_vel"),
+                         ("space", "read_safety_space")):
+            try:
+                setattr(self, attr, getattr(self.arm, fn)())
+            except Exception as e:            # noqa: BLE001 -- проверка просто будет без этого предела
+                setattr(self, attr, None)
+                self.msg(f"не прочитано {fn}: {e} -- проверка будет без этого", "warn")
+
+    def on_disconnect(self):
+        self.job = None
+        self._check_job = None
+        self.arm = None
+        self.pose = None
+
+    # --- хранение: инструмент + именованные UCS ------------------------------------------------------
+
+    def _load_store(self):
+        try:
+            with open(self.store_file, encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            d = {}
+        d.setdefault("tool_len_mm", 0.0)
+        d.setdefault("tcp_mm", [0.0, 0.0, float(d["tool_len_mm"])])   # кончик на оси фланца; tcp_try.py уточняет
+        d.setdefault("ucs", {})
+        return d
+
+    def _save_store(self):
+        os.makedirs(os.path.dirname(self.store_file) or ".", exist_ok=True)
+        with open(self.store_file, "w", encoding="utf-8") as f:
+            json.dump(self._store, f, ensure_ascii=False, indent=1)
+
+    @property
+    def tool_len(self):
+        return float(self._store["tcp_mm"][2])
+
+    @property
+    def tcp_offset(self):
+        """Кончик инструмента во фланце, мм: [0, 0, длина] введённая или [x, y, z] из tcp_try.py."""
+        return [float(v) for v in self._store["tcp_mm"]]
+
+    def _tcp(self):
+        return (*self.tcp_offset, 0.0, 0.0, 0.0)
+
+    def _tip(self, pose):
+        """Кончик инструмента (база, мм) для позы фланца."""
+        return (np.asarray(pose[:3], float) + U.rot(*pose[3:6]) @ np.asarray(self.tcp_offset)).tolist()
+
+    def _read_pose(self):
+        return self.arm.read_tcp_pose().as_tuple()
+
+    def _need_arm(self):
+        if self.arm is None:
+            raise RuntimeError("сначала подключитесь к роботу")
+        if self.job is not None:
+            raise RuntimeError("рука в движении -- сначала остановите её")
+
+    def _changed(self):
+        """Сменились UCS / ноль / инструмент / программа: прошлая проверка больше не годится."""
+        self.check_cancel(quiet=True)
+        self.check = None
+
+    # --- команды -------------------------------------------------------------------------------------
+
+    def command(self, name, **kw):
+        """Команда страницы по имени (COMMANDS). Неверная -- RuntimeError."""
+        if name not in COMMANDS:
+            raise RuntimeError(f"неизвестная команда {name}")
+        kw = {k: v for k, v in kw.items() if k in COMMANDS[name]}
+        return getattr(self, {"tool": "set_tool", "program": "open_program", "speed": "set_speed",
+                              "check": "start_check"}.get(name, name))(**kw)
+
+    def set_tool(self, length=0.0):
+        length = float(length)
+        if not 0.0 <= length <= 400.0:
+            raise RuntimeError("длина инструмента: 0…400 мм")
+        self._store["tool_len_mm"] = round(length, 2)
+        self._store["tcp_mm"] = [0.0, 0.0, round(length, 2)]       # введена: на оси фланца
+        for k in ("tcp_at", "tcp_rms_mm"):
+            self._store.pop(k, None)
+        self._save_store()
+        self._changed()
+        self.msg(f"Длина инструмента {length:.1f} мм" + (" -- точки UCS снимите заново" if any(self.points) else ""))
+
+    def ucs_point(self, n=1):
+        n = int(n)
+        if n not in (1, 2, 3):
+            raise RuntimeError("точка 1, 2 или 3")
+        self._need_arm()
+        tip = self._tip(self._read_pose())
+        self.points[n - 1] = [round(v, 3) for v in tip]
+        self.msg(f"UCS: точка {n} = ({tip[0]:.1f}, {tip[1]:.1f}, {tip[2]:.1f}) мм")
+
+    def ucs_compute(self):
+        if any(p is None for p in self.points):
+            raise RuntimeError("нужны все три точки")
+        try:
+            u = U.from_3_points(*self.points)
+        except U.UcsError as e:
+            raise RuntimeError(str(e))
+        flipped = False
+        if self.pose is not None:     # Z из детали к инструменту (Z фланца смотрит в деталь)
+            u, flipped = U.face_tool(u, U.rot(*self.pose[3:6])[:, 2])
+        self.ucs, self.ucs_name, self.zero = [round(v, 4) for v in u], "", [0.0, 0.0, 0.0]
+        self._changed()
+        p2, p3 = U.to_ucs(u, self.points[1]), U.to_ucs(u, self.points[2])
+        self.msg(f"UCS установлен: начало в точке 1, X вдоль 1→2 ({p2[0]:.1f} мм), точка 3 на Y {p3[1]:.1f} мм, "
+                 "Z — из детали к инструменту. Ноль программы — в точке 1")
+        if flipped:
+            self.msg("Точка 3 была справа от края 1→2 (если смотреть со стороны инструмента): чтобы Z смотрел "
+                     "из детали, ось Y развёрнута -- +Y программы идёт ОТ точки 3. Хотите наоборот -- снимите "
+                     "точку 3 по другую сторону края", "warn")
+
+    def ucs_save(self, ucs=""):
+        name = str(ucs).strip()
+        if not _UCS_NAME.match(name):
+            raise RuntimeError("имя UCS: буквы, цифры, пробел, _ - (до 40)")
+        if self.ucs is None:
+            raise RuntimeError("UCS не задан")
+        self._store["ucs"][name] = dict(pose=self.ucs, points=self.points, zero=self.zero,
+                                        created=time.strftime("%Y-%m-%d %H:%M"))
+        self._save_store()
+        self.ucs_name = name
+        self.msg(f"UCS «{name}» сохранён")
+
+    def ucs_load(self, ucs=""):
+        name = str(ucs)
+        d = self._store["ucs"].get(name)
+        if d is None:
+            raise RuntimeError(f"нет UCS «{name}»")
+        self.ucs, self.ucs_name = list(d["pose"]), str(name)
+        self.points = [list(p) if p else None for p in d.get("points", [None] * 3)]
+        self.zero = list(d.get("zero", [0.0, 0.0, 0.0]))
+        self._changed()
+        self.msg(f"UCS «{name}» загружен (от {d.get('created', '?')}). Проверьте: поводите руку -- "
+                 "координаты в UCS должны совпасть с деталью")
+
+    def ucs_delete(self, ucs=""):
+        name = str(ucs)
+        if self._store["ucs"].pop(name, None) is None:
+            raise RuntimeError(f"нет UCS «{name}»")
+        self._save_store()
+        if self.ucs_name == name:
+            self.ucs_name = ""
+        self.msg(f"UCS «{name}» удалён из списка")
+
+    def zero_here(self):
+        if self.ucs is None:
+            raise RuntimeError("сначала UCS")
+        self._need_arm()
+        self.zero = [round(v, 3) for v in U.to_ucs(self.ucs, self._tip(self._read_pose()))]
+        self._changed()
+        self.msg("Ноль программы: X {:.1f}, Y {:.1f}, Z {:.1f} мм в UCS".format(*self.zero))
+
+    def zero_reset(self):
+        self.zero = [0.0, 0.0, 0.0]
+        self._changed()
+        self.msg("Ноль программы — начало UCS (точка 1)")
+
+    def open_program(self, program=""):
+        name = str(program)
+        if name:
+            try:
+                P.clean_name(name)
+            except P.ProgramError as e:
+                raise RuntimeError(str(e))
+        if name != self.program:
+            self.program = name
+            self._changed()
+
+    def _parse(self):
+        try:
+            prog = G.parse(P.load_text(self.program))
+        except P.ProgramError as e:
+            raise RuntimeError(str(e))
+        if not prog.ok:
+            raise RuntimeError(f"в программе ошибки ({len(prog.errors)}), первая -- строка {prog.errors[0][0]}: "
+                               f"{prog.errors[0][1]}")
+        if not prog.moves:
+            raise RuntimeError("в программе нет перемещений")
+        return prog
+
+    # --- «Проверить»: вся траектория через кинематику контроллера, рука стоит ---------------------------
+
+    def start_check(self):
+        from rawshan.motion.arm_route import route_check
+        if self.ucs is None:
+            raise RuntimeError("сначала задайте UCS детали")
+        if not self.program:
+            raise RuntimeError("откройте программу")
+        self._need_arm()
+        prog = self._parse()
+        arm = self.arm
+        pose = self._read_pose()
+        rpy = C.tool_rpy(self.ucs, pose[3:6])
+        route, marks, step = C.program_route(prog, self.ucs, self.zero, rpy)
+        tcp = self._tcp()
+        start = (*self._tip(pose), *pose[3:6])
+        job = route_check(route, lambda p, seed: arm.inverse_kin(p, seed, tcp), start, arm.read_joint_pose(),
+                          self.limits, self.vmax, self.space, step_mm=step)
+        self._check_job = dict(job=job, marks=marks, done=0, total=0, t0=time.monotonic(), program=self.program,
+                               points=len(route))
+        self.check = None
+        self.msg(f"Проверяю «{self.program}»: {len(route)} точек, шаг {step:.0f} мм, через кинематику "
+                 "контроллера (рука не двигается)")
+
+    def check_cancel(self, quiet=False):
+        if self._check_job is not None:
+            self._check_job = None
+            if not quiet:
+                self.msg("Проверка остановлена")
+
+    def _check_tick(self):
+        j = self._check_job
+        try:
+            for _ in range(CHECK_CALLS_PER_TICK):
+                j["done"], j["total"] = next(j["job"])
+        except StopIteration as stop:
+            self._check_job = None
+            self._finish_check(j, stop.value)
+        except Exception as e:   # noqa: BLE001 -- сбой расчёта не авария руки: она не движется
+            self._check_job = None
+            self.msg(f"Проверка прервана: {e}", "warn")
+
+    def _finish_check(self, j, rep):
+        sts = rep.get("statuses", [])
+        counts = dict(ok=0, warn=0, bad=0)
+        marks = []
+        for (line, p), (st, _why) in zip(j["marks"], sts):
+            counts[st] = counts.get(st, 0) + 1
+            if st != "ok" and len(marks) < MAX_MARKS:
+                marks.append([*p, st, line])
+        unchecked = len(j["marks"]) - len(sts)
+        self.check = dict(program=j["program"], worst=rep["worst"], counts=counts, issues=rep["issues"][:12],
+                          n_issues=len(rep["issues"]), marks=marks, calls=rep.get("calls", 0),
+                          seconds=round(time.monotonic() - j["t0"], 1), unchecked=max(0, unchecked))
+        text = {"ok": "все точки в порядке", "warn": f"жёлтых {counts['warn']} (близко к пределу)",
+                "bad": f"красных {counts['bad']}, жёлтых {counts['warn']} -- запускать нельзя"}[rep["worst"]]
+        self.msg(f"Проверка «{j['program']}»: {text}", "info" if rep["worst"] == "ok" else "warn")
+        for st, t in rep["issues"][:5]:
+            self.msg(("Красное: " if st == "bad" else "Жёлтое: ") + t, "warn")
+
+    # --- запуск: очередь MoveL / MoveC (stream.py) ----------------------------------------------------
+
+    def _long_move_ok(self, target, where) -> bool:
+        """Первый ход дальше LONG_MOVE_MM -- только со второго нажатия в течение CONFIRM_WINDOW_S."""
+        dist = float(np.linalg.norm(np.subtract(target[:3], self._read_pose()[:3])))
+        c = self._confirm
+        if dist > LONG_MOVE_MM and not (c and time.monotonic() < c):
+            self._confirm = time.monotonic() + CONFIRM_WINDOW_S
+            self.msg(f"Рука уедет на {dist / 10:.0f} см {where}. Проверьте, что путь свободен, и нажмите кнопку "
+                     f"ещё раз в течение {CONFIRM_WINDOW_S:.0f} с", "warn")
+            return False
+        self._confirm = None
+        return True
+
+    def run(self, lift=0.0):
+        lift = float(lift)
+        if not 0.0 <= lift <= 100.0:
+            raise RuntimeError("подъём для прогона в воздухе: 0…100 мм")
+        if self.ucs is None:
+            raise RuntimeError("сначала задайте UCS детали")
+        if not self.program:
+            raise RuntimeError("откройте программу")
+        c = self.check
+        if c is None or c.get("program") != self.program:
+            raise RuntimeError("сначала «Проверить» (после любой смены UCS, нуля, инструмента или программы)")
+        if c["worst"] == "bad":
+            raise RuntimeError("проверка нашла красные точки -- запускать нельзя")
+        self._need_arm()
+        if self._check_job is not None:
+            raise RuntimeError("идёт проверка")
+        prog = self._parse()
+        arm = self.arm
+        pose = self._read_pose()
+        rpy = C.tool_rpy(self.ucs, pose[3:6])
+        cmds, pauses = S.build(prog, self.ucs, self.zero, rpy, self.tcp_offset, self._tip(pose), lift)
+        if not cmds:
+            raise RuntimeError("в программе нет перемещений")
+        if not self._long_move_ok(cmds[min(1, len(cmds) - 1)]["to"], "к началу программы"):
+            return
+        arm.stop()
+        arm.wait_until_ready()
+        self._set_override(self._speed_pct)
+        seed = list(arm.read_joint_pose()) if hasattr(arm, "read_joint_pose") else [0.0] * 6
+        self.job = dict(cmds=cmds, pauses=pauses, asked=set(), sent=0, cur=0, start_pose=tuple(pose), seed=seed,
+                        t0=time.monotonic(), t_last=0.0, rej_since=None, paused=False, held=False, pause_k=None,
+                        prompt="", program=self.program, lift=lift)
+        n_arc = sum(1 for c in cmds if c["kind"] == "C")
+        what = f"Прогон в воздухе (+{lift:.0f} мм)" if lift else "Фрезеровка"
+        self.msg(f"{what}: «{self.program}», {len(cmds)} команд ({len(cmds) - n_arc} прямых, {n_arc} дуг), "
+                 f"скорость {self._speed_pct}%. СТОП -- красная кнопка. Сначала подъём над деталью и подход "
+                 "к первой точке")
+
+    def pause(self):
+        s = self.job
+        if s is None:
+            raise RuntimeError("программа не идёт")
+        if s["held"] or s["paused"]:
+            return
+        self.arm.hold()                           # GrpInterrupt: тормозит на траектории, очередь сохраняется
+        s.update(held=True, prompt="пауза -- «Продолжить»")
+        self.msg("Пауза: рука остановлена на траектории")
+
+    def resume(self):
+        s = self.job
+        if s is None:
+            raise RuntimeError("программа не идёт")
+        if s["held"]:
+            self.arm.resume()                     # GrpContinue: дальше по той же очереди
+            s.update(held=False)
+        if s["paused"] and s["pause_k"] is not None:
+            s["asked"].add(s["pause_k"])
+        s.update(paused=False, pause_k=None, prompt="")
+
+    def stop(self, reason=""):
+        """СТОП: рука встаёт, очередь контроллера очищается (GrpStop), программа снимается."""
+        if self.arm is not None:
+            self.arm.stop()
+        was = self.job is not None
+        self.job = None
+        self._confirm = None
+        self.msg("СТОП" + (f": {reason}" if reason else ": рука остановлена") +
+                 (" -- программа прервана" if was else ""), "warn" if was or reason else "info")
+
+    def _stream_tick(self, s: dict) -> bool:
+        """Подкладывает команды в очередь контроллера (до STREAM_AHEAD после текущей), у паузы (M3 / M0)
+        ждёт «Продолжить»; True -- всё отправлено и рука стоит."""
+        arm = self.arm
+        now = time.monotonic()
+        cmds, n = s["cmds"], len(s["cmds"])
+        cid = arm.current_cmd_id()
+        idle = arm.is_motion_done()
+        if cid > 0:
+            s["cur"] = cid - 1
+        elif idle and now - s["t_last"] > 0.5:
+            s["cur"] = s["sent"]
+        if s["held"] or s["paused"]:
+            return False
+        if self._ovr_pending is not None and idle:
+            self._set_override(self._ovr_pending)
+        limit = next((k for k in sorted(s["pauses"]) if k >= s["sent"] and k not in s["asked"]), n)
+        if s["sent"] == limit < n and idle and now - s["t_last"] > 0.5:
+            s.update(paused=True, pause_k=limit, prompt=s["pauses"][limit])
+            self.msg(s["pauses"][limit], "warn")
+            return False
+        while s["sent"] < limit and s["sent"] - s["cur"] < STREAM_AHEAD:
+            k = s["sent"]
+            c = cmds[k]
+            if c["kind"] == "C":
+                start = cmds[k - 1]["to"] if k > 0 else s["start_pose"]
+                ret = arm.queue_arc(start, c["via"], c["to"], c["speed"], S.ACC_MM_S2, c["radius"], k + 1)
+            else:
+                ret = arm.queue_line(c["to"], s["seed"], c["speed"], S.ACC_MM_S2, c["radius"], k + 1)
+            if ret != 0:                          # очередь полна -- подложу позже; рука стоит -- это не очередь
+                s["rej_since"] = s["rej_since"] if s["rej_since"] is not None else now
+                if idle and now - s["rej_since"] > 1.5:
+                    raise RuntimeError(f"контроллер не принял команду {k + 1} (строка {c['line']}): код {ret} "
+                                       f"{arm.error_text(ret)}")
+                break
+            s.update(rej_since=None, sent=k + 1, t_last=now)
+        return s["sent"] >= n and idle and now - s["t_last"] > 0.5
+
+    def _done_text(self, job):
+        return ("Прогон в воздухе завершён" if job.get("lift") else "Программа выполнена") + \
+            f": «{job.get('program')}» за {time.monotonic() - job['t0']:.0f} с. Выключите шпиндель"
+
+    def set_speed(self, pct=30):
+        pct = int(max(1, min(100, float(pct))))
+        self._speed_pct = pct
+        if self.arm is not None:
+            self._set_override(pct)
+
+    def _set_override(self, pct, quiet=False) -> bool:
+        """Override скорости контроллера. Сразу после остановки контроллер его не принимает (код 20018,
+        2026-12-03): тогда он ждёт и повторяется, когда рука стоит."""
+        arm = self.arm
+        if arm is None or not hasattr(arm, "cps"):
+            self._ovr_pending = None
+            return True
+        n = arm.cps.HRIF_SetOverride(arm.box_id, arm.rbt_id, pct / 100.0)
+        if n == 0:
+            if self._ovr_pending is not None and not quiet:
+                self.msg(f"Скорость {pct}% применена")
+            self._ovr_pending = None
+            return True
+        if self._ovr_pending is None and not quiet:
+            self.msg(f"скорость {pct}% пока не применилась (код {n}) -- повторю, когда рука встанет", "warn")
+        self._ovr_pending = pct
+        return False
+
+    # --- такт ----------------------------------------------------------------------------------------
+
+    def tick(self):
+        """Из цикла сервиса (~20 раз в секунду): поза, очередь запуска, шаги проверки. Ошибка очереди --
+        рука останавливается, программа снимается, причина -- в сообщениях."""
+        if self.arm is None:
+            return
+        self.pose = self._read_pose()
+        if self.job is not None:
+            try:
+                if self._stream_tick(self.job):
+                    self.msg(self._done_text(self.job))
+                    self.job = None
+            except RuntimeError as e:
+                self.stop(str(e))
+        elif self._check_job is not None:
+            self._check_tick()
+
+    # --- состояние для страницы ------------------------------------------------------------------------
+
+    def snapshot(self) -> dict:
+        live = None
+        if self.pose is not None:
+            tip = self._tip(self.pose)
+            live = dict(flange=[round(v, 2) for v in self.pose], base=[round(v, 2) for v in tip])
+            if self.ucs is not None:
+                u = U.to_ucs(self.ucs, tip)
+                live.update(ucs=[round(v, 2) for v in u], prog=[round(a - b, 2) for a, b in zip(u, self.zero)])
+        j = self._check_job
+        r = self.job
+        run = None if r is None else dict(
+            program=r["program"], lift=r["lift"], done=r["cur"], total=len(r["cmds"]),
+            paused=r["paused"] or r["held"], prompt=r["prompt"],
+            line=r["cmds"][min(r["cur"], len(r["cmds"]) - 1)]["line"] if r["cmds"] else 0,
+            elapsed_s=round(time.monotonic() - r["t0"]))
+        return dict(connected=self.arm is not None, run=run, speed_pct=self._speed_pct,
+                    tool_len_mm=self.tool_len, tcp_mm=self.tcp_offset, tcp_at=self._store.get("tcp_at"),
+                    tcp_rms_mm=self._store.get("tcp_rms_mm"), points=self.points, ucs=self.ucs,
+                    ucs_name=self.ucs_name, zero=self.zero,
+                    ucs_points=[U.to_ucs(self.ucs, p) if (self.ucs and p) else None for p in self.points],
+                    saved=[dict(name=k, created=v.get("created", "")) for k, v in sorted(self._store["ucs"].items())],
+                    program=self.program, live=live, check=self.check,
+                    checking=None if j is None else dict(program=j["program"], done=j["done"], total=j["total"],
+                                                         pct=round(100 * j["done"] / j["total"]) if j["total"] else 0))
