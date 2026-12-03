@@ -10,6 +10,7 @@
 
 <div class="rs-top">
   <span class="t">Rawshan · Фрезеровщик</span>
+  <span class="rs-tabs" id="tabs"><button data-tab="mill" class="on">Фрезеровка</button><button data-tab="ucs">Настройка UCS</button></span>
   <span class="rs-tag hd" id="conn">—</span>
   <span class="rs-tag hd" id="runtag" style="display:none"></span>
   <span class="sp"></span>
@@ -22,7 +23,7 @@
 <div class="rs-body">
 
   <!-- ===== слева: сообщения, инструмент, UCS ===== -->
-  <div class="rs-col">
+  <div class="rs-col" id="col-left">
     <div class="rs-box"><div class="h">Сообщения</div>
       <div class="in log" id="log"></div></div>
 
@@ -48,21 +49,12 @@
       <div class="rs-muted" id="tilt-info"></div>
     </div></div>
 
-    <div class="rs-box"><div class="h">UCS детали — по трём точкам</div><div class="in">
-      <div class="rs-muted">Подведите кончик инструмента джогом и нажмите кнопку точки. 1 — угол детали (начало),
-        2 — вдоль края (+X), 3 — по другому краю (+Y). Точки — в 10–30 см друг от друга.</div>
-      <div class="rs-cbtn" style="margin:8px 0">
-        <button class="rs-b" data-mpt="1">Точка 1<small id="mpt1">не задана</small></button>
-        <button class="rs-b" data-mpt="2">Точка 2<small id="mpt2">не задана</small></button>
-        <button class="rs-b" data-mpt="3">Точка 3<small id="mpt3">не задана</small></button>
-      </div>
-      <div class="rs-row"><button class="rs-b primary" data-cmd="ucs_compute" id="ucs-calc">Посчитать UCS</button>
-        <span id="ucs-info" class="rs-muted"></span></div>
+    <div class="rs-box"><div class="h">UCS детали<span style="flex:1"></span>
+      <button class="rs-b small ghost" data-tab="ucs">Настроить UCS…</button></div><div class="in">
+      <div id="ucs-info" class="rs-muted"></div>
       <div class="rs-row"><span class="rs-muted">Ноль программы:</span><b id="zero">—</b><span style="flex:1"></span>
         <button class="rs-b small" data-cmd="zero_here" id="zero-here">Ноль здесь</button>
         <button class="rs-b small" data-cmd="zero_reset" id="zero-reset">Ноль = точка 1</button></div>
-      <div class="rs-row"><input class="rs-inp" id="ucs-name" placeholder="Имя, напр. «Стол 1»">
-        <button class="rs-b small" id="ucs-save">Сохранить</button></div>
       <div class="rs-row"><select class="rs-inp" id="ucs-list"><option value="">— сохранённые UCS —</option></select>
         <button class="rs-b small" id="ucs-load">Загрузить</button>
         <button class="rs-b small" id="ucs-del">Удалить</button></div>
@@ -70,7 +62,7 @@
   </div>
 
   <!-- ===== центр: программа и запуск ===== -->
-  <div class="rs-col">
+  <div class="rs-col" id="col-mid">
     <div class="rs-box"><div class="h">Программа G-code<span style="flex:1"></span><span id="prog-tag"></span></div><div class="in">
       <div class="rs-row" style="margin-top:0">
         <label class="rs-b primary">Открыть G-code…<input type="file" id="file" accept=".nc,.gcode,.ngc,.tap,.txt,.cnc" hidden></label>
@@ -107,8 +99,48 @@
     </div></div>
   </div>
 
+  <!-- ===== вкладка «Настройка UCS»: мастер по шагам (джойстик и координаты -- справа, общие) ===== -->
+  <div class="rs-col" id="col-wiz">
+    <div class="rs-box"><div class="h">Настройка UCS детали — по шагам</div>
+      <div class="wz-steps" id="wz-steps">
+        <button data-wz="0"><i>0</i>Инструмент</button>
+        <button data-wz="1"><i>1</i>Ноль детали</button>
+        <button data-wz="2"><i>2</i>Край +X</button>
+        <button data-wz="3"><i>3</i>Край +Y</button>
+        <button data-wz="4"><i>4</i>Итог</button>
+      </div>
+      <div class="wz-body">
+        <div class="wz-pic" id="wz-pic"></div>
+        <div class="wz-txt">
+          <div class="wz-title" id="wz-title"></div>
+          <div id="wz-text"></div>
+          <div id="wz-p0" class="wz-part">
+            <div class="rs-row"><span class="rs-muted">Длина от фланца до кончика</span>
+              <input class="rs-inp num" id="wz-tool-len" type="number" min="0" max="400" step="0.1">
+              <span class="rs-muted">мм</span><button class="rs-b small" id="wz-tool-set">Задать</button></div>
+            <div id="wz-tool-info"></div>
+          </div>
+          <div id="wz-pt" class="wz-part"><div id="wz-pt-info"></div></div>
+          <div id="wz-p4" class="wz-part">
+            <div id="wz-res"></div>
+            <div class="rs-row"><button class="rs-b small" data-cmd="ucs_compute" id="wz-recalc">Посчитать заново</button></div>
+            <div class="rs-row"><input class="rs-inp" id="ucs-name" placeholder="Имя, напр. «Стол 1»">
+              <button class="rs-b small primary" id="ucs-save">Сохранить</button></div>
+          </div>
+        </div>
+      </div>
+      <div class="wz-foot">
+        <button class="rs-b" id="wz-back">← Назад</button>
+        <span style="flex:1"></span>
+        <button class="rs-b primary" id="wz-take">Запомнить</button>
+        <button class="rs-b" id="wz-next">Далее →</button>
+      </div>
+    </div>
+    <div class="rs-box"><div class="h">Сообщения</div><div class="in log" id="log2"></div></div>
+  </div>
+
   <!-- ===== справа: координаты, джойстик, скорость ===== -->
-  <div class="rs-col">
+  <div class="rs-col" id="col-right">
     <div class="rs-box"><div class="h">Координаты кончика</div><div class="in">
       <table class="axes">
         <tr><th></th><th>База, мм</th><th>Деталь, мм</th></tr>

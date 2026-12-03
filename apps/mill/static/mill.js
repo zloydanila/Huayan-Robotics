@@ -241,7 +241,7 @@
     var lk = msgs.length ? msgs[msgs.length - 1].t + msgs[msgs.length - 1].text + msgs.length : "";
     if (lk !== logKey) {
       logKey = lk;
-      $("log").innerHTML = msgs.slice().reverse().map(function (x) {
+      $("log").innerHTML = $("log2").innerHTML = msgs.slice().reverse().map(function (x) {
         return '<div class="' + esc(x.level) + '"><span class="t">' + esc(x.t) + "</span>" + esc(x.text) + "</div>";
       }).join("") || '<span class="rs-muted">пока пусто</span>';
     }
@@ -265,13 +265,6 @@
       (lvt ? " · сейчас: A " + fx(lvt[0]) + "°, B " + fx(lvt[1]) + "°" : "") + ". Программа идёт с заданным углом.";
 
     // UCS
-    [1, 2, 3].forEach(function (n) {
-      var p = (m.points || [])[n - 1], u = (m.ucs_points || [])[n - 1], b = document.querySelector('[data-mpt="' + n + '"]');
-      b.disabled = !free;
-      b.className = "rs-b" + (p ? " success" : "");
-      $("mpt" + n).textContent = !p ? "не задана" : u ? "UCS: " + xyz(u) : "база: " + xyz(p, 0);
-    });
-    $("ucs-calc").disabled = !(m.points && m.points.every(Boolean));
     setHtml($("ucs-info"), m.ucs ? '<span class="rs-tag ok">UCS' + (m.ucs_name ? ": " + esc(m.ucs_name) : "") + "</span> начало " +
       xyz(m.ucs.slice(0, 3), 0) + " мм, углы " + xyz(m.ucs.slice(3), 1) + "°" : "UCS не задан");
     $("zero").textContent = m.ucs ? "X " + fx(m.zero[0]) + "  Y " + fx(m.zero[1]) + "  Z " + fx(m.zero[2]) + " мм в UCS" : "—";
@@ -286,6 +279,8 @@
       }).join("");
     }
     $("ucs-load").disabled = busy;
+
+    renderWizard(s, m, free);
 
     // координаты
     var lv = m.live || {};
@@ -355,5 +350,169 @@
 
   jogUi();
   loadList();
+
+  // --- вкладки и мастер UCS -----------------------------------------------------------------------
+  var tab = "mill", wz = 0, wzTake = 0, wzTakeKey = "", wzComputed = "";
+  try { tab = localStorage.getItem("mill.tab") === "ucs" ? "ucs" : "mill"; wz = Math.min(4, +localStorage.getItem("mill.wz") || 0); } catch (e) { /* ничего */ }
+  function setTab(t) {
+    tab = t; save("mill.tab", t);
+    document.body.classList.toggle("tab-ucs", t === "ucs");
+    $("tabs").querySelectorAll("button").forEach(function (b) { b.classList.toggle("on", b.getAttribute("data-tab") === t); });
+    render(state);
+  }
+  function setWz(n) { wz = Math.max(0, Math.min(4, n)); save("mill.wz", wz); wzTake = 0; render(state); }
+  document.addEventListener("click", function (e) {
+    var t = e.target.closest("[data-tab]");
+    if (t) { setTab(t.getAttribute("data-tab")); return; }
+    var w = e.target.closest("[data-wz]");
+    if (w) setWz(+w.getAttribute("data-wz"));
+  });
+  $("wz-back").addEventListener("click", function () { setWz(wz - 1); });
+  $("wz-next").addEventListener("click", function () {
+    if (wz === 4) { setTab("mill"); return; }
+    setWz(wz + 1);
+  });
+  $("wz-take").addEventListener("click", function () {
+    if (wz < 1 || wz > 3) return;
+    var p = ((state.machine || {}).points || [])[wz - 1];
+    wzTake = wz; wzTakeKey = JSON.stringify(p || null);
+    send("ucs_point", { n: wz });
+  });
+  $("wz-tool-set").addEventListener("click", function () { send("tool", { length: +$("wz-tool-len").value || 0 }); });
+  function ptsKey(m) { return JSON.stringify(m.points || []); }
+  function ucsFromPoints(m) {          // UCS посчитан из нынешних точек: 1 -- в нуле, 2 -- на оси X, 3 -- в плоскости XY
+    var u = m.ucs_points || [], e = 0.05;
+    return !!(m.ucs && u[0] && u[1] && u[2] && Math.abs(u[0][0]) < e && Math.abs(u[0][1]) < e && Math.abs(u[0][2]) < e &&
+      Math.abs(u[1][1]) < e && Math.abs(u[1][2]) < e && Math.abs(u[2][2]) < e);
+  }
+
+  function vsub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+  function vlen(a) { return Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]); }
+  function vdot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+  function vcross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+  function deg(r) { return r * 180 / Math.PI; }
+
+  // схема: деталь сверху, точки 1, 2, 3 и оси
+  function wzPic(step, m) {
+    var pts = m.points || [];
+    if (step === 0) {
+      return '<svg viewBox="0 0 220 220"><rect x="70" y="10" width="80" height="22" rx="3" fill="#4b5360"/>' +
+        '<text x="110" y="25" fill="#e8eaed" font-size="11" text-anchor="middle">фланец</text>' +
+        '<rect x="85" y="32" width="50" height="90" rx="4" fill="#3d444f" stroke="#8b929d"/>' +
+        '<text x="110" y="80" fill="#b9bfc8" font-size="11" text-anchor="middle">шпиндель</text>' +
+        '<rect x="104" y="122" width="12" height="58" fill="#b9bfc8"/><circle cx="110" cy="182" r="4" fill="#3790fc"/>' +
+        '<line x1="165" y1="32" x2="165" y2="182" stroke="#3790fc" stroke-width="2"/>' +
+        '<line x1="158" y1="32" x2="172" y2="32" stroke="#3790fc" stroke-width="2"/><line x1="158" y1="182" x2="172" y2="182" stroke="#3790fc" stroke-width="2"/>' +
+        '<text x="176" y="110" fill="#fff" font-size="13">длина</text>' +
+        '<text x="110" y="205" fill="#8b929d" font-size="11" text-anchor="middle">кончик фрезы</text></svg>';
+    }
+    function dot(n, x, y) {
+      var cur = step === n, done = !!pts[n - 1];
+      var fill = cur ? "#3790fc" : done ? "#4cc192" : "#3d444f";
+      return (cur ? '<circle cx="' + x + '" cy="' + y + '" r="16" fill="none" stroke="#3790fc" stroke-width="2" opacity=".5"/>' : "") +
+        '<circle cx="' + x + '" cy="' + y + '" r="10" fill="' + fill + '" stroke="#fff" stroke-width="1.5"/>' +
+        '<text x="' + x + '" y="' + (y + 4) + '" fill="#fff" font-size="12" font-weight="700" text-anchor="middle">' + n + "</text>";
+    }
+    return '<svg viewBox="0 0 240 220">' +
+      '<rect x="40" y="30" width="180" height="140" rx="3" fill="#3d444f" stroke="#8b929d"/>' +
+      '<text x="130" y="105" fill="#8b929d" font-size="12" text-anchor="middle">деталь (вид сверху)</text>' +
+      '<line x1="40" y1="170" x2="225" y2="170" stroke="#ff4066" stroke-width="2" marker-end="url(#ax)"/>' +
+      '<line x1="40" y1="170" x2="40" y2="20" stroke="#4cc192" stroke-width="2" marker-end="url(#ax)"/>' +
+      '<defs><marker id="ax" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">' +
+      '<path d="M0 0L10 5L0 10z" fill="#e8eaed"/></marker></defs>' +
+      '<text x="226" y="188" fill="#ff4066" font-size="13" font-weight="700">+X</text>' +
+      '<text x="14" y="26" fill="#4cc192" font-size="13" font-weight="700">+Y</text>' +
+      dot(1, 40, 170) + dot(2, 170, 170) + dot(3, 40, 70) +
+      '<text x="40" y="205" fill="#b9bfc8" font-size="11" text-anchor="middle">ноль</text>' +
+      '<text x="105" y="160" fill="#b9bfc8" font-size="10" text-anchor="middle">10–30 см</text></svg>';
+  }
+
+  var WZ_TEXT = [
+    ["Инструмент", "<p>Сначала — <b>длина инструмента</b>: от фланца до кончика фрезы. Робот считает точку там, где кончик, " +
+      "поэтому точки UCS снимаются кончиком.</p><span class=\"rs-muted\">Меняли фрезу или вылет — задайте длину и снимите точки заново.</span>"],
+    ["Точка 1 — ноль детали", "<p>Подведите <b>кончик фрезы к углу детали</b>: это будет начало координат (X0 Y0 Z0).</p>" +
+      "<span class=\"rs-muted\">Джойстик справа: «оси базы», скорость 10, у самой детали — режим «шаг» 0.1 мм. Кончик касается " +
+      "верхней поверхности (или лист бумаги под фрезой еле тянется).</span>"],
+    ["Точка 2 — край вдоль +X", "<p>Поднимите фрезу (Z+), переведите <b>вдоль края детали</b> на 10–30 см и опустите до касания той же " +
+      "поверхности. Направление 1 → 2 станет <b>+X</b> программы.</p><span class=\"rs-muted\">Чем дальше точка 2 от точки 1, тем точнее ось X.</span>"],
+    ["Точка 3 — другой край, +Y", "<p>Поднимите фрезу, переведите <b>вдоль другого края</b> на 10–30 см и опустите до касания. " +
+      "Направление 1 → 3 станет <b>+Y</b>.</p><span class=\"rs-muted\">Если смотреть сверху (со стороны фрезы), точка 3 должна быть " +
+      "слева от направления 1 → 2. Иначе ось Y развернётся — панель предупредит.</span>"],
+    ["Итог", ""]
+  ];
+
+  function renderWizard(s, m, free) {
+    if (tab !== "ucs") return;
+    var pts = m.points || [], have = pts.filter(Boolean).length;
+    // точка запомнена -> дальше сам
+    if (wzTake && pts[wzTake - 1] && JSON.stringify(pts[wzTake - 1]) !== wzTakeKey) {
+      var n = wzTake; wzTake = 0;
+      setTimeout(function () { setWz(n + 1); }, 0);
+    }
+    // на «Итог»: UCS не из этих точек -- посчитать (один раз на набор точек)
+    if (wz === 4 && have === 3 && !ucsFromPoints(m) && wzComputed !== ptsKey(m)) {
+      wzComputed = ptsKey(m);
+      send("ucs_compute");
+    }
+    $("wz-steps").querySelectorAll("button").forEach(function (b) {
+      var k = +b.getAttribute("data-wz");
+      var done = k === 0 ? (m.tool_len_mm || 0) > 0 : k <= 3 ? !!pts[k - 1] : !!m.ucs;
+      b.className = (k === wz ? "cur" : "") + (done ? " done" : "");
+    });
+    setHtml($("wz-pic"), wzPic(wz, m));
+    $("wz-title").textContent = WZ_TEXT[wz][0];
+    setHtml($("wz-text"), WZ_TEXT[wz][1]);
+    $("wz-p0").classList.toggle("on", wz === 0);
+    $("wz-pt").classList.toggle("on", wz >= 1 && wz <= 3);
+    $("wz-p4").classList.toggle("on", wz === 4);
+    $("wz-back").disabled = wz === 0;
+    $("wz-take").style.display = wz >= 1 && wz <= 3 ? "" : "none";
+    $("wz-take").textContent = "Запомнить точку " + wz;
+    $("wz-take").disabled = !free;
+    $("wz-next").textContent = wz === 4 ? "Готово — к фрезеровке" : "Далее →";
+    $("wz-next").className = "rs-b" + (wz === 4 && m.ucs ? " success" : "");
+
+    if (wz === 0) {
+      var L = m.tool_len_mm || 0;
+      if (document.activeElement !== $("wz-tool-len") && !$("wz-tool-len").__set) { $("wz-tool-len").value = L; $("wz-tool-len").__set = true; }
+      setHtml($("wz-tool-info"), L > 0 ? '<span class="wz-ok">✓ Длина ' + fx(L) + " мм.</span>" :
+        '<span class="wz-warn">Длина 0 — кончик считается во фланце. Для фрезы задайте настоящую длину.</span>');
+    } else if (wz <= 3) {
+      var p = pts[wz - 1], lv = m.live || {};
+      var h = s.status !== "ready" ? '<span class="wz-warn">Подключитесь к роботу.</span>' :
+        p ? '<span class="wz-ok">✓ Точка ' + wz + " запомнена: " + xyz(p, 1) + " мм (база).</span> Можно снять заново." :
+        "Точка " + wz + " ещё не снята.";
+      if (lv.base) h += '<div class="rs-muted">Кончик сейчас: ' + xyz(lv.base, 1) + " мм (база)" +
+        (wz > 1 && pts[0] ? ", от точки 1 — " + fx(vlen(vsub(lv.base, pts[0])) / 10, 1) + " см" : "") + "</div>";
+      setHtml($("wz-pt-info"), h);
+    } else {
+      var r = "";
+      if (have < 3) r = '<span class="wz-warn">Не хватает точек: ' + [1, 2, 3].filter(function (k) { return !pts[k - 1]; }).join(", ") + ".</span>";
+      else {
+        var a = vsub(pts[1], pts[0]), b = vsub(pts[2], pts[0]), d12 = vlen(a), d13 = vlen(b);
+        var ang = deg(Math.acos(Math.max(-1, Math.min(1, vdot(a, b) / (d12 * d13 || 1)))));
+        var nz = vcross(a, b), nl = vlen(nz) || 1, tiltDeg = deg(Math.acos(Math.min(1, Math.abs(nz[2]) / nl)));
+        var cls = function (ok, warn) { return ok ? "wz-ok" : warn ? "wz-warn" : "wz-bad"; };
+        r = '<table class="wz-res">' +
+          "<tr><td>1 → 2 (ось X)</td><td><b>" + fx(d12 / 10, 1) + ' см</b></td><td class="' + cls(d12 >= 100, d12 >= 40) + '">' +
+            (d12 >= 100 ? "хорошо" : "близко — ось неточная, лучше 10–30 см") + "</td></tr>" +
+          "<tr><td>1 → 3 (ось Y)</td><td><b>" + fx(d13 / 10, 1) + ' см</b></td><td class="' + cls(d13 >= 100, d13 >= 40) + '">' +
+            (d13 >= 100 ? "хорошо" : "близко — лучше 10–30 см") + "</td></tr>" +
+          "<tr><td>Угол между краями</td><td><b>" + fx(ang, 1) + '°</b></td><td class="' + cls(Math.abs(ang - 90) <= 3, Math.abs(ang - 90) <= 15) + '">' +
+            (Math.abs(ang - 90) <= 3 ? "почти прямой" : "X — точно по 1→2, Y — перпендикулярно ей; точка 3 задаёт только плоскость") + "</td></tr>" +
+          "<tr><td>Наклон детали</td><td><b>" + fx(tiltDeg, 1) + "°</b></td><td class=\"rs-muted\">от горизонтали базы робота</td></tr>" +
+          "</table>";
+        r += m.ucs ? '<div><span class="rs-tag ok">UCS' + (m.ucs_name ? ": " + esc(m.ucs_name) : " посчитан") + "</span> начало " +
+          xyz(m.ucs.slice(0, 3), 0) + " мм, углы " + xyz(m.ucs.slice(3), 1) + "°. Ноль программы — в точке 1.</div>" +
+          '<div class="rs-muted">Сохраните под именем, чтобы потом загрузить без снятия точек.</div>' :
+          '<span class="wz-warn">UCS ещё не посчитан — «Посчитать заново».</span>';
+      }
+      setHtml($("wz-res"), r);
+      $("wz-recalc").disabled = have < 3;
+    }
+  }
+  document.body.classList.toggle("tab-ucs", tab === "ucs");
+  $("tabs").querySelectorAll("button").forEach(function (b) { b.classList.toggle("on", b.getAttribute("data-tab") === tab); });
+
   poll();
 })();

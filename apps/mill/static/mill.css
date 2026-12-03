@@ -109,3 +109,40 @@ table.lim { width: 100%; border-collapse: collapse; margin-top: 8px; }
 table.lim td { padding: 4px 4px; font-size: 13px; color: var(--text2); }
 table.lim td:nth-child(2) .rs-inp { width: 76px; }
 table.lim input[type=range] { width: 100%; }
+
+/* вкладки в синей шапке -- как в общей панели */
+.rs-tabs { display: inline-flex; gap: 2px; height: 54px; margin-right: 6px; }
+.rs-tabs button { position: relative; height: 54px; padding: 0 16px; border: 0; background: transparent; color: rgba(255,255,255,.75);
+  font-family: var(--font); font-size: 15px; cursor: pointer; border-bottom: 3px solid transparent; }
+.rs-tabs button:hover { color: #fff; }
+.rs-tabs button.on { color: #fff; font-weight: 500; border-bottom-color: #fff; background: rgba(255,255,255,.1); }
+#col-wiz { display: none; grid-column: span 2; }
+body.tab-ucs #col-left, body.tab-ucs #col-mid { display: none; }
+body.tab-ucs #col-wiz { display: flex; }
+@media (max-width: 1200px) { #col-wiz { grid-column: auto; } }
+
+/* мастер UCS */
+.wz-steps { display: flex; border-bottom: 1px solid var(--border); }
+.wz-steps button { flex: 1; display: flex; align-items: center; justify-content: center; gap: 8px; height: 44px; border: 0;
+  background: transparent; color: var(--text2); font-family: var(--font); font-size: 13px; cursor: pointer; border-bottom: 3px solid transparent; }
+.wz-steps button + button { border-left: 1px solid var(--border); }
+.wz-steps button i { font-style: normal; width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center;
+  justify-content: center; font-size: 12px; font-weight: 700; background: var(--surface2); border: 1px solid var(--border); color: var(--text2); }
+.wz-steps button.done i { background: var(--green); border-color: var(--green); color: #fff; }
+.wz-steps button.cur { color: #fff; border-bottom-color: var(--blue); background: rgba(55,144,252,.12); }
+.wz-steps button.cur i { background: var(--blue); border-color: var(--blue); color: #fff; }
+.wz-body { display: grid; grid-template-columns: minmax(220px, 340px) minmax(0, 1fr); gap: 18px; padding: 16px; align-items: start; }
+@media (max-width: 900px) { .wz-body { grid-template-columns: 1fr; } }
+.wz-pic svg { width: 100%; height: auto; display: block; }
+.wz-title { font-size: 18px; font-weight: 500; color: #fff; margin-bottom: 6px; }
+#wz-text p { margin: 0 0 8px; color: var(--text); }
+#wz-text b { color: #fff; }
+#wz-text .rs-muted { display: block; margin-bottom: 8px; }
+.wz-part { display: none; margin-top: 10px; }
+.wz-part.on { display: block; }
+.wz-foot { display: flex; gap: 8px; align-items: center; padding: 0 16px 16px; }
+.wz-foot .rs-b { height: 40px; padding: 0 18px; }
+table.wz-res { border-collapse: collapse; margin: 4px 0 6px; }
+table.wz-res td { padding: 4px 12px 4px 0; font-size: 14px; color: var(--text2); }
+table.wz-res td b { color: #fff; font-variant-numeric: tabular-nums; }
+.wz-ok { color: var(--green); } .wz-warn { color: var(--orange); } .wz-bad { color: var(--red); }
