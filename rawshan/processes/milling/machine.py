@@ -50,7 +50,8 @@ COMMANDS = {
     "program": {"program"},
     "check": set(),
     "check_cancel": set(),
-    "run": {"lift"},                # lift > 0: прогон в воздухе, вся программа выше на столько мм
+    "run": {"lift", "force"},       # lift > 0: прогон в воздухе, вся программа выше на столько мм;
+                                    # force=1 -- прогон в воздухе несмотря на красные точки проверки
     "pause": set(),
     "resume": set(),                # после паузы / просьбы включить шпиндель
     "stop": set(),
@@ -427,7 +428,7 @@ class Machine:
         self._confirm = None
         return True
 
-    def run(self, lift=0.0):
+    def run(self, lift=0.0, force=0):
         lift = float(lift)
         if not 0.0 <= lift <= 100.0:
             raise RuntimeError("подъём для прогона в воздухе: 0…100 мм")
@@ -439,7 +440,10 @@ class Machine:
         if c is None or c.get("program") != self.program:
             raise RuntimeError("сначала «Проверить» (после любой смены UCS, нуля, инструмента или программы)")
         if c["worst"] == "bad":
-            raise RuntimeError("проверка нашла красные точки -- запускать нельзя")
+            if not (force and lift > 0):
+                raise RuntimeError("проверка нашла красные точки -- «Старт» нельзя (прогон в воздухе -- с подтверждением)")
+            self.msg(f"Прогон в воздухе НЕСМОТРЯ на красные точки проверки ({c['counts']['bad']}): если контроллер "
+                     "встанет -- проверка была права. Рука на «СТОП»", "warn")
         self._need_arm()
         if self._check_job is not None:
             raise RuntimeError("идёт проверка")

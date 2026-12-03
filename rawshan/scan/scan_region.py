@@ -207,6 +207,7 @@ def grid_from_start(start_pose, x_axis: int, x_sign: int, y_axis: int, y_sign: i
 # so this runs against the real controller and against a fake in the tests alike.
 
 REACH_STEP_MM = 5.0            # path sampling step
+REACH_STEP_DEG = 1.0           # ... and per degree of tool turn (a turn on the spot is sampled too)
 REACH_DEPTH_MM = 40.0          # also check each frame this much nearer to / farther from the wall
 J5_BAD_DEG = 10.0              # |J5| below this = wrist singularity
 J5_WARN_DEG = 20.0             # ... below this = close to it
@@ -260,11 +261,39 @@ class ReachReport:
         return out
 
 
+def _rpy_deg(r) -> Tuple[float, float, float]:
+    """Inverse of _rot_matrix: R -> (rx, ry, rz) in degrees."""
+    ry = math.asin(max(-1.0, min(1.0, -r[2, 0])))
+    if abs(math.cos(ry)) > 1e-9:
+        rx, rz = math.atan2(r[2, 1], r[2, 2]), math.atan2(r[1, 0], r[0, 0])
+    else:
+        rx, rz = 0.0, math.atan2(-r[0, 1], r[1, 1])
+    return math.degrees(rx), math.degrees(ry), math.degrees(rz)
+
+
 def _lerp_pose(a, b, t: float) -> Tuple[float, ...]:
-    """Straight-line pose between a and b (angles by their short way round)."""
+    """Straight-line pose between a and b; the orientation turns the shortest way (slerp), the way the
+    controller's MoveL does. Interpolating the three Euler angles one by one went wrong near Ry = +-90
+    (2026-12-03, milling a vertical part, Ry -82): Rx / Rz swing by tens of degrees for a tiny real turn and
+    the check saw a "sharp J4 turn" the arm never makes. Same orientation -> a's angles unchanged."""
     out = [a[i] + (b[i] - a[i]) * t for i in range(3)]
-    out += [a[i] + ((b[i] - a[i] + 180.0) % 360.0 - 180.0) * t for i in range(3, 6)]
-    return tuple(out)
+    ra, rb = _rot_matrix(*a[3:6]), _rot_matrix(*b[3:6])
+    rel = ra.T @ rb
+    ang = math.acos(max(-1.0, min(1.0, (np.trace(rel) - 1.0) / 2.0)))
+    if ang < 1e-7:
+        return tuple(out + [float(v) for v in a[3:6]])
+    if t >= 1.0:
+        return tuple(out + [float(v) for v in b[3:6]])
+    if math.pi - ang < 1e-6:                     # half turn: any axis is shortest -- take it from the symmetric part
+        m = (rel + np.eye(3)) / 2.0
+        axis = m[:, int(np.argmax(np.diag(m)))]
+        axis = axis / np.linalg.norm(axis)
+    else:
+        axis = np.array([rel[2, 1] - rel[1, 2], rel[0, 2] - rel[2, 0], rel[1, 0] - rel[0, 1]]) / (2.0 * math.sin(ang))
+    k = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+    th = ang * t
+    r = ra @ (np.eye(3) + math.sin(th) * k + (1.0 - math.cos(th)) * (k @ k))
+    return tuple(out + list(_rpy_deg(r)))
 
 
 def _judge(joints, limits, point: ReachPoint, where: str = ""):

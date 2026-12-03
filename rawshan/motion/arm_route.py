@@ -156,12 +156,14 @@ def route_check(route, ik, start_pose, start_joints, limits=None, joint_vmax=Non
         seed = list(first)
     issues, worst, calls, statuses = [], "ok", 1, []
     prev = tuple(start_pose)
-    total = sum(max(1, math.ceil(math.dist(a[:3], b[:3]) / step_mm))
+    total = sum(max(1, math.ceil(math.dist(a[:3], b[:3]) / step_mm),
+                    math.ceil(SR.rotation_diff_deg(a, b) / SR.REACH_STEP_DEG))
                 for a, b in zip([tuple(start_pose)] + [r[0] for r in route], [r[0] for r in route]))
     done = 0
     for k, (pose, speed, label) in enumerate(route):
         dist = math.dist(prev[:3], pose[:3])
-        n = max(1, math.ceil(dist / step_mm))
+        turn_deg = SR.rotation_diff_deg(prev, pose)
+        n = max(1, math.ceil(dist / step_mm), math.ceil(turn_deg / SR.REACH_STEP_DEG))
         v = start_speed if k == 0 else speed
         pt = SR.ReachPoint(k, 0, 0)
         for s in range(1, n + 1):
@@ -177,7 +179,9 @@ def route_check(route, ik, start_pose, start_joints, limits=None, joint_vmax=Non
             step = dist / n
             turn = [abs(sol[j] - seed[j]) for j in range(6)]
             j = max(range(6), key=lambda q: turn[q])
-            rate = turn[j] * SR.REACH_STEP_MM / max(step, 1e-6)
+            # joint turn per 5 mm of path -- or per 1 deg of the tool's own turn (5 mm ~ 1 deg): a tool turning
+            # on the spot makes the wrist turn about as much, which is not a singularity; 5x more is
+            rate = turn[j] * SR.REACH_STEP_MM / max(step, turn_deg / n * SR.REACH_STEP_MM / SR.REACH_STEP_DEG, 1e-6)
             SR.judge_turn(rate, j, pt)
             if joint_vmax is not None and step > 0:
                 fr = max(turn[q] / step * v / max(joint_vmax[q], 1e-6) for q in range(6))

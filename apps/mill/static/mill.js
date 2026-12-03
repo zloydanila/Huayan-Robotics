@@ -151,7 +151,15 @@
   });
 
   // --- запуск -------------------------------------------------------------------------------------
-  $("b-air").addEventListener("click", function () { send("run", { lift: Math.max(1, +$("lift").value || 10) }); });
+  $("b-air").addEventListener("click", function () {
+    var c = (state.machine || {}).check, lift = Math.max(1, +$("lift").value || 10);
+    if (c && c.worst === "bad") {
+      if (window.confirm("Проверка нашла красные точки (" + c.counts.bad + ").\nПрогон в воздухе всё равно, на " + lift +
+          " мм выше детали? Если контроллер встанет, ничего не испортится. Держите руку на «СТОП».")) send("run", { lift: lift, force: 1 });
+      return;
+    }
+    send("run", { lift: lift });
+  });
   $("b-start").addEventListener("click", function () {
     if (window.confirm("Старт резки: рука пойдёт по программе на детали.\nШпиндель включите, когда панель попросит (перед M3). " +
         "Держите руку на «СТОП». Начать?")) send("run", { lift: 0 });
@@ -311,7 +319,7 @@
     else if (c && c.program === m.program) {
       var col = c.worst === "ok" ? C.green : c.worst === "warn" ? C.orange : C.red;
       h = '<div style="color:' + col + '">' + (c.worst === "ok" ? "Проверка: вся траектория в порядке ✓" :
-        "Проверка: красных " + c.counts.bad + ", жёлтых " + c.counts.warn + (c.worst === "bad" ? " — запускать нельзя" : "")) +
+        "Проверка: красных " + c.counts.bad + ", жёлтых " + c.counts.warn + (c.worst === "bad" ? " — «Старт» нельзя, прогон в воздухе — с подтверждением" : "")) +
         '</div><div class="rs-muted">' + c.calls + " расчётов кинематики за " + c.seconds + " с. На просмотре: красные точки — нельзя, " +
         "жёлтые — близко к пределу.</div>" + (c.issues || []).map(function (it) {
           return '<div style="color:' + (it[0] === "bad" ? C.red : C.orange) + '">' + esc(it[1]) + "</div>";
@@ -323,7 +331,8 @@
 
     // запуск
     var okCheck = c && c.program === m.program && c.worst !== "bad";
-    $("b-air").disabled = $("b-start").disabled = !!why || !okCheck || !!chk;
+    $("b-start").disabled = !!why || !okCheck || !!chk;
+    $("b-air").disabled = !!why || !(c && c.program === m.program) || !!chk;      // при красных -- с подтверждением
     $("b-pause").disabled = !run || run.paused;
     $("b-resume").disabled = !run || !run.paused;
     $("b-stop").disabled = !ready;

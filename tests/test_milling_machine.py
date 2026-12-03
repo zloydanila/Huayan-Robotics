@@ -215,6 +215,29 @@ class MachineTest(unittest.TestCase):
         self.m.command("tilt_here")
         self.assertAlmostEqual(self.m.tilt[1], 20, delta=0.2)
 
+    def test_air_run_despite_red_needs_force(self):
+        self.checked("sq.nc")
+        self.m.check = dict(self.m.check, worst="bad", counts=dict(ok=0, warn=0, bad=1))
+        with self.assertRaises(RuntimeError):
+            self.m.command("run", lift=10)
+        with self.assertRaises(RuntimeError):
+            self.m.command("run", lift=0, force=1)                 # настоящий «Старт» -- никогда
+        self.m.command("run", lift=10, force=1)
+        self.assertIsNotNone(self.m.job)
+        self.assertIn("НЕСМОТРЯ", self.last(3))
+        self.m.command("stop")
+
+    def test_lerp_turns_the_short_way(self):
+        from rawshan.scan import scan_region as SR
+        a = (0, 0, 0, 92.6, -82.0, -82.5)
+        b = (10, 0, 0, 180.0, -75.0, 0.0)
+        whole = SR.rotation_diff_deg(a, b)
+        for t in (0.25, 0.5, 0.75):
+            p = SR._lerp_pose(a, b, t)
+            self.assertAlmostEqual(SR.rotation_diff_deg(a, p), whole * t, places=4)
+            self.assertAlmostEqual(SR.rotation_diff_deg(p, b), whole * (1 - t), places=4)
+        self.assertEqual(SR._lerp_pose(a, (5, 5, 5, *a[3:]), 0.5)[3:], a[3:])   # та же ориентация -- те же углы
+
     def test_unknown_command(self):
         with self.assertRaises(RuntimeError):
             self.m.command("format_disk")
