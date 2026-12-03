@@ -28,9 +28,10 @@ UCS, TCP = "Base", "TCP"          # те же имена, что в нашем M
 OUT = os.path.join(DATA_DIR, "milling")
 STANDBY, MOVING = 33, 25          # коды ReadCurFSM
 cps = CPSClient()
-P = dict(vel=20.0, acc=100.0, jerk=500.0, rmin=0.1, cfix=1, cvel=1.0)   # меняются клавишей p
-# cfix -- флаг fixedPosure у MoveC (SDK и справка расходятся: 0/1 = фиксированная/плавная ориентация?);
-# cvel -- множитель скорости ТОЛЬКО для MoveC (дуги шли ~2 мм/с при vel 20 и acc 100 и 1000, 2026-12-03)
+P = dict(vel=20.0, acc=1000.0, jerk=500.0, rmin=0.1, cfix=0, cvel=1.0)   # меняются клавишей p
+# cfix -- флаг fixedPosure у MoveC. Проверено 2026-12-03: 0 = ориентация фиксирована (окружность 7,9 с при
+# идеале 7,9, 0,03/0,14 мм); 1 = поворот инструмента по дуге, дуга ползёт ~2 мм/с. Docstring CPS.py врёт.
+# cvel -- множитель скорости только для MoveC (оставлен для проб). acc 1000 по умолчанию (на 100 рывки).
 # radius 0 InitPath не принимает (код 20006, проверено 2026-12-03): «точно по углам» = rmin
 
 
@@ -249,7 +250,7 @@ def run_queue(title, items, radius, events=()):
                 if it["kind"] == "L":
                     ret = cps.HRIF_MoveL(BOX, RBT, full(it["to"]), j0, TCP, UCS, P["vel"], P["acc"], r,
                                          0, 0, 0, str(k + 1))
-                else:   # fixedPosure 1 (ориентация везде одна и та же -- смысл флага тут не важен), 1 = дуга
+                else:   # fixedPosure (P['cfix'], 0 = фиксированная ориентация), 1 = дуга
                     ret = cps.HRIF_MoveC(BOX, RBT, full(prev), full(it["via"]), full(it["to"]), int(P["cfix"]), 1, 0,
                                          P["vel"] * P["cvel"], P["acc"], r, TCP, UCS, str(k + 1))
                 if ret != 0:
