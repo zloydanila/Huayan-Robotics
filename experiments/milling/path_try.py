@@ -28,7 +28,9 @@ UCS, TCP = "Base", "TCP"          # те же имена, что в нашем M
 OUT = os.path.join(DATA_DIR, "milling")
 STANDBY, MOVING = 33, 25          # коды ReadCurFSM
 cps = CPSClient()
-P = dict(vel=20.0, acc=100.0, jerk=500.0, rmin=0.1)   # мм/с, мм/с², мм/с³, мм -- можно менять пунктом 9
+P = dict(vel=20.0, acc=100.0, jerk=500.0, rmin=0.1, cfix=1, cvel=1.0)   # меняются клавишей p
+# cfix -- флаг fixedPosure у MoveC (SDK и справка расходятся: 0/1 = фиксированная/плавная ориентация?);
+# cvel -- множитель скорости ТОЛЬКО для MoveC (дуги шли ~2 мм/с при vel 20 и acc 100 и 1000, 2026-12-03)
 # radius 0 InitPath не принимает (код 20006, проверено 2026-12-03): «точно по углам» = rmin
 
 
@@ -248,8 +250,8 @@ def run_queue(title, items, radius, events=()):
                     ret = cps.HRIF_MoveL(BOX, RBT, full(it["to"]), j0, TCP, UCS, P["vel"], P["acc"], r,
                                          0, 0, 0, str(k + 1))
                 else:   # fixedPosure 1 (ориентация везде одна и та же -- смысл флага тут не важен), 1 = дуга
-                    ret = cps.HRIF_MoveC(BOX, RBT, full(prev), full(it["via"]), full(it["to"]), 1, 1, 0,
-                                         P["vel"], P["acc"], r, TCP, UCS, str(k + 1))
+                    ret = cps.HRIF_MoveC(BOX, RBT, full(prev), full(it["via"]), full(it["to"]), int(P["cfix"]), 1, 0,
+                                         P["vel"] * P["cvel"], P["acc"], r, TCP, UCS, str(k + 1))
                 if ret != 0:
                     rej += 1
                     if first_rej is None:
@@ -302,7 +304,7 @@ def run_queue(title, items, radius, events=()):
                       " -- это не переполнение очереди, СТОП")
                 cps.HRIF_GrpStop(BOX, RBT)
                 break
-            if now > L / P["vel"] * 4 + 60:
+            if now > L / P["vel"] * 4 + 180:
                 print("  слишком долго -- СТОП")
                 cps.HRIF_GrpStop(BOX, RBT)
                 break
@@ -560,12 +562,12 @@ def main():
             for i, (t, _) in enumerate(MENU, 1):
                 print(f"{i} -- {t}")
             print(f"p -- параметры (сейчас vel {P['vel']} мм/с, acc {P['acc']}, jerk {P['jerk']}, "
-                  f"radius вместо 0: {P['rmin']} мм)   0 -- выход")
+                  f"radius вместо 0: {P['rmin']} мм, MoveC: cfix {P['cfix']} cvel x{P['cvel']})   0 -- выход")
             c = input("> ").strip()
             if c == "0":
                 break
             if c.lower() in ("p", "р"):
-                for k in ("vel", "acc", "jerk", "rmin"):
+                for k in ("vel", "acc", "jerk", "rmin", "cfix", "cvel"):
                     s = input(f"  {k} [{P[k]}]: ").strip()
                     if s:
                         P[k] = float(s)
