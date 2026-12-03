@@ -6,26 +6,41 @@ import queue
 import threading
 import time
 
+import numpy as np
+
 from rawshan.core import paths
 from rawshan.hw.arm.elfin_arm import ElfinArm, ElfinError
+from rawshan.processes.milling import ucs as U
 from rawshan.processes.milling.machine import Machine, COMMANDS
 
 log = logging.getLogger("rawshan.mill")
 TICK_S = 0.05               # такт 20 раз в секунду
 HEARTBEAT_TIMEOUT_S = 2.0   # страница молчит дольше -- СТОП (если рука движется)
 
+# джог: «держу кнопку» -- страница повторяет jog каждые 100 мс, SpeedL сам остановит руку через JOG_WATCHDOG_S
+JOG_WATCHDOG_S = 0.3
+JOG_SPEED = (1.0, 50.0)     # мм/с
+JOG_STEP = (0.01, 50.0)     # мм за одно нажатие
+JOG_DIRS = {"x+": (0, 1), "x-": (0, -1), "y+": (1, 1), "y-": (1, -1), "z+": (2, 1), "z-": (2, -1)}
+# команды самого сервиса (не станка): имя -> аргументы (сервер пропускает только их)
+SERVICE_COMMANDS = {"connect": set(), "disconnect": set(),
+                    "jog": {"dir", "speed", "frame"},         # frame 0 -- оси базы, 1 -- оси детали (UCS)
+                    "jog_step": {"dir", "dist", "speed", "frame"},
+                    "jog_stop": set()}
+
 
 class MillService:
-    def __init__(self, host="192.168.157.2", port=10003):
+    def __init__(self, host="192.168.157.2", port=10003, store_file=None):
         self.host, self.port = host, port
         self.arm = None
         self.status = "disconnected"          # disconnected | connecting | ready | error
         self.messages = collections.deque(maxlen=50)
-        self.machine = Machine(None, self.msg, paths.calib_file("milling.json"))
+        self.machine = Machine(None, self.msg, store_file or paths.calib_file("milling.json"))
         self._cmds = queue.Queue()
         self._lock = threading.Lock()
         self._snapshot = {}
         self._last_heartbeat = time.monotonic()
+        self._jog_until = 0.0                 # непрерывный джог жив до этого момента
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -78,10 +93,16 @@ class MillService:
                     self._connect()
                 elif name == "disconnect":
                     self._disconnect()
+                elif name in ("jog", "jog_step", "jog_stop"):
+                    getattr(self, "_" + name)(**kw)
                 elif name in COMMANDS:
-                    if self.status != "ready" and name not in ("program", "tool", "zero_reset",
+                    if self.status != "ready" and name not in ("program", "tool", "zero_reset", "limits",
                                                                "ucs_save", "ucs_load", "ucs_delete", "speed"):
                         raise RuntimeError("сначала подключитесь к роботу")
+                    if name in ("run", "check", "ucs_point", "zero_here"):
+                        self._jog_halt()
+                    if name == "stop":
+                        self._jog_until = 0.0
                     self.machine.command(name, **kw)
                 else:
                     raise RuntimeError(f"неизвестная команда {name}")
@@ -89,6 +110,68 @@ class MillService:
                 self.msg(f"«{name}» не выполнена: {e}", "warn")
             except ElfinError as e:
                 self.msg(f"Ошибка робота: {e}", "error")
+
+    # --- джог -------------------------------------------------------------------------
+    def _jog_vector(self, dir, frame):
+        """Направление (единичный вектор в базе) для кнопки dir: оси базы или оси детали (UCS)."""
+        if dir not in JOG_DIRS:
+            raise RuntimeError(f"направление джога: {', '.join(JOG_DIRS)}")
+        axis, sign = JOG_DIRS[dir]
+        if int(frame or 0) == 1:
+            if self.machine.ucs is None:
+                raise RuntimeError("оси детали: сначала задайте UCS")
+            return axis, sign, sign * U.rot(*self.machine.ucs[3:6])[:, axis]
+        e = np.zeros(3)
+        e[axis] = sign
+        return axis, sign, e
+
+    def _jog_ready(self):
+        if self.status != "ready" or self.arm is None:
+            raise RuntimeError("сначала подключитесь к роботу")
+        if self.machine.job is not None:
+            raise RuntimeError("идёт программа -- джог нельзя")
+
+    def _jog(self, dir="", speed=10.0, frame=0):
+        """Один тик «держу кнопку»: SpeedL на JOG_WATCHDOG_S. Отпустили / связь пропала -- рука встаёт сама."""
+        self._jog_ready()
+        axis, sign, v = self._jog_vector(dir, frame)
+        sp = min(JOG_SPEED[1], max(JOG_SPEED[0], float(speed)))
+        self.heartbeat()
+        self._jog_until = time.monotonic() + JOG_WATCHDOG_S + 0.1
+        try:
+            if int(frame or 0) == 1:
+                self.arm.set_speed_vector({i: float(v[i]) * sp for i in range(3) if abs(v[i]) > 1e-6},
+                                          runtime_s=JOG_WATCHDOG_S)
+            else:
+                self.arm.set_speed_along_axis(axis, sign * sp, runtime_s=JOG_WATCHDOG_S)
+        except ElfinError as e:
+            if "code=20018" in str(e):        # рука ещё тормозит после прошлого отпускания -- следующий тик пройдёт
+                return
+            raise
+
+    def _jog_step(self, dir="", dist=1.0, speed=10.0, frame=0):
+        """Шаг на dist мм (MoveL, ориентация та же)."""
+        self._jog_ready()
+        _axis, _sign, v = self._jog_vector(dir, frame)
+        d = min(JOG_STEP[1], max(JOG_STEP[0], float(dist)))
+        sp = min(JOG_SPEED[1], max(JOG_SPEED[0], float(speed)))
+        if not self.arm.is_motion_done():
+            raise RuntimeError("рука ещё едет")
+        p = list(self.arm.read_tcp_pose().as_tuple())
+        for i in range(3):
+            p[i] += float(v[i]) * d
+        self.arm.move_to_pose(p, speed_mm_s=sp, acc_mm_s2=200.0)
+
+    def _jog_stop(self):
+        self._jog_halt()
+
+    def _jog_halt(self):
+        if self._jog_until and self.arm is not None and self.machine.job is None:
+            try:
+                self.arm.stop()
+            except Exception:
+                pass
+        self._jog_until = 0.0
 
     def _connect(self):
         if self.status in ("ready", "connecting"):
@@ -125,18 +208,21 @@ class MillService:
                 self.arm.close()
             except Exception:
                 pass
+            self.msg("Робот отключён")
+        self._jog_until = 0.0
         self.machine.on_disconnect()
         self.arm = None
         if not keep_status:
             self.status = "disconnected"
 
     def _watchdog(self):
-        moving = self.machine.job is not None   # TODO: + джог, когда появится
-        if moving and time.monotonic() - self._last_heartbeat > HEARTBEAT_TIMEOUT_S:
+        if self.machine.job is not None and time.monotonic() - self._last_heartbeat > HEARTBEAT_TIMEOUT_S:
             self.machine.stop("страница пропала (нет связи с браузером)")
+        if self._jog_until and time.monotonic() > self._jog_until:
+            self._jog_until = 0.0             # кнопку отпустили или связь пропала: SpeedL уже остановил руку
 
     def _update_snapshot(self):
-        snap = dict(status=self.status, host=self.host, messages=list(self.messages)[-20:],
-                    machine=self.machine.snapshot())
+        snap = dict(status=self.status, host=self.host, messages=list(self.messages)[-30:],
+                    jogging=bool(self._jog_until), machine=self.machine.snapshot())
         with self._lock:
             self._snapshot = snap

@@ -53,14 +53,15 @@ def _arc_pieces(pts):
     return [(pts[(i0 + i1) // 2], pts[i1], i0, i1) for i0, i1 in zip(cuts, cuts[1:])]
 
 
-def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0):
+def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_MM_S, rapid=RUN_RAPID_MM_S):
     """-> (cmds, pauses).
 
     cmds: [dict(kind "L" | "C", to=поза фланца, via=поза фланца (C), speed мм/с, radius мм, line, length мм)]
       -- в базе, для TCP контроллера по умолчанию (нулевого): кончик = фланец + TCP учтён здесь.
       Сначала подход: вверх по Z UCS до безопасной высоты, над первой точкой, вниз (line 0).
     pauses: {индекс команды: текст} -- перед ней рука стоит и ждёт «Продолжить» (M3/M4 при резке, M0/M1).
-    lift_mm поднимает всю программу по Z UCS (прогон в воздухе)."""
+    lift_mm поднимает всю программу по Z UCS (прогон в воздухе). max_feed -- подача не быстрее (мм/с), rapid --
+    скорость холостых ходов и подхода (мм/с)."""
     z0 = np.asarray(zero, float) + [0.0, 0.0, lift_mm]
     rpy = tuple(rpy)
 
@@ -70,7 +71,7 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0):
 
     cmds = []
     for m in prog.moves:
-        speed = RUN_RAPID_MM_S if m.kind == "rapid" else min(m.feed / 60.0, RUN_MAX_MM_S)
+        speed = rapid if m.kind == "rapid" else min(m.feed / 60.0, max_feed)
         pts = [tuple(p) for p in m.pts]
         if len(pts) < 2 or all(math.dist(pts[0], p) < 1e-6 for p in pts[1:]):
             continue
@@ -103,7 +104,7 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0):
         if float(np.linalg.norm(np.subtract(q, prev_q))) < 0.01:     # уже там -- нулевую команду не шлём
             continue
         pre.append(dict(kind="L", to=tuple(round(v, 4) for v in flange_pose((*q, *rpy), tcp)),
-                        speed=RUN_RAPID_MM_S, line=0, length=float(np.linalg.norm(np.subtract(q, prev_q)))))
+                        speed=rapid, line=0, length=float(np.linalg.norm(np.subtract(q, prev_q)))))
     cmds = pre + cmds
     # паузы: перед первой командой, строка которой позже события
     pauses = {}

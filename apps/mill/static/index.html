@@ -2,39 +2,155 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<title>Фрезеровщик</title>
-<style>
-  body { font-family: system-ui, sans-serif; margin: 16px; background: #1e2227; color: #ddd; }
-  button { padding: 6px 14px; margin-right: 6px; }
-  pre { background: #111; padding: 10px; font-size: 12px; max-height: 80vh; overflow: auto; }
-</style>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rawshan · Фрезеровщик</title>
+<link rel="stylesheet" href="/mill/static/mill.css">
 </head>
-<body>
-<h1>Фрезеровщик</h1>
-<p>
-  <button onclick="cmd('connect')">Подключить</button>
-  <button onclick="cmd('disconnect')">Отключить</button>
-  <button onclick="cmd('stop')" style="background:#c33;color:#fff">СТОП</button>
-</p>
-<pre id="s">загрузка…</pre>
-<script>
-  // временная страница: показывает снимок состояния; потом её заменит нормальная
-  async function cmd(name, args) {
-    await fetch('/mill/api/cmd/' + name, {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(args || {})
-    });
-  }
-  async function poll() {
-    try {
-      const s = await (await fetch('/mill/api/state')).json();
-      document.getElementById('s').textContent = JSON.stringify(s, null, 1);
-    } catch (e) {
-      document.getElementById('s').textContent = 'нет связи с сервером';
-    }
-  }
-  setInterval(poll, 500);
-  setInterval(() => fetch('/mill/api/heartbeat', {method: 'POST'}), 500);
-  poll();
-</script>
+<body class="rs-ui">
+
+<div class="rs-top">
+  <span class="t">Rawshan · Фрезеровщик</span>
+  <span class="rs-tag hd" id="conn">—</span>
+  <span class="rs-tag hd" id="runtag" style="display:none"></span>
+  <span class="sp"></span>
+  <span class="rs-muted hdm" id="host"></span>
+  <button class="rs-b ghost" data-cmd="connect" id="b-connect">Подключить</button>
+  <button class="rs-b ghost" data-cmd="disconnect" id="b-disconnect">Отключить</button>
+  <button class="rs-b stop" data-cmd="stop">СТОП</button>
+</div>
+
+<div class="rs-body">
+
+  <!-- ===== слева: сообщения, инструмент, UCS ===== -->
+  <div class="rs-col">
+    <div class="rs-box"><div class="h">Сообщения</div>
+      <div class="in log" id="log"></div></div>
+
+    <div class="rs-box"><div class="h">Инструмент</div><div class="in">
+      <div class="rs-row" style="margin-top:0">
+        <span class="rs-muted">Длина от фланца</span>
+        <input class="rs-inp num" id="tool-len" type="number" min="0" max="400" step="0.1">
+        <span class="rs-muted">мм</span>
+        <button class="rs-b small" id="tool-set">Задать</button>
+      </div>
+      <div class="rs-muted" id="tool-info"></div>
+    </div></div>
+
+    <div class="rs-box"><div class="h">UCS детали — по трём точкам</div><div class="in">
+      <div class="rs-muted">Подведите кончик инструмента джогом и нажмите кнопку точки. 1 — угол детали (начало),
+        2 — вдоль края (+X), 3 — по другому краю (+Y). Точки — в 10–30 см друг от друга.</div>
+      <div class="rs-cbtn" style="margin:8px 0">
+        <button class="rs-b" data-mpt="1">Точка 1<small id="mpt1">не задана</small></button>
+        <button class="rs-b" data-mpt="2">Точка 2<small id="mpt2">не задана</small></button>
+        <button class="rs-b" data-mpt="3">Точка 3<small id="mpt3">не задана</small></button>
+      </div>
+      <div class="rs-row"><button class="rs-b primary" data-cmd="ucs_compute" id="ucs-calc">Посчитать UCS</button>
+        <span id="ucs-info" class="rs-muted"></span></div>
+      <div class="rs-row"><span class="rs-muted">Ноль программы:</span><b id="zero">—</b><span style="flex:1"></span>
+        <button class="rs-b small" data-cmd="zero_here" id="zero-here">Ноль здесь</button>
+        <button class="rs-b small" data-cmd="zero_reset" id="zero-reset">Ноль = точка 1</button></div>
+      <div class="rs-row"><input class="rs-inp" id="ucs-name" placeholder="Имя, напр. «Стол 1»">
+        <button class="rs-b small" id="ucs-save">Сохранить</button></div>
+      <div class="rs-row"><select class="rs-inp" id="ucs-list"><option value="">— сохранённые UCS —</option></select>
+        <button class="rs-b small" id="ucs-load">Загрузить</button>
+        <button class="rs-b small" id="ucs-del">Удалить</button></div>
+    </div></div>
+  </div>
+
+  <!-- ===== центр: программа и запуск ===== -->
+  <div class="rs-col">
+    <div class="rs-box"><div class="h">Программа G-code<span style="flex:1"></span><span id="prog-tag"></span></div><div class="in">
+      <div class="rs-row" style="margin-top:0">
+        <label class="rs-b primary">Открыть G-code…<input type="file" id="file" accept=".nc,.gcode,.ngc,.tap,.txt,.cnc" hidden></label>
+        <select class="rs-inp" id="prog-list"><option value="">— загруженные ранее —</option></select>
+      </div>
+      <div id="prog-sum" class="rs-muted">Программа не открыта</div>
+      <div id="view" class="view"></div>
+      <div class="rs-row" id="view-ctl" style="display:none">
+        <label class="rs-chk"><input type="checkbox" id="rapids" checked> холостые ходы</label>
+        <span class="rs-muted">строка</span><input class="rs-inp num" id="hl-line" type="number" min="1">
+        <button class="rs-b small" id="view-reset">Вид</button>
+      </div>
+      <div id="prog-probs"></div>
+    </div></div>
+
+    <div class="rs-box"><div class="h">Запуск</div><div class="in">
+      <div class="rs-row" style="margin-top:0">
+        <button class="rs-b warn" data-cmd="check" id="b-check"
+          title="вся траектория через кинематику контроллера: сингулярности, недосягаемость, пределы суставов. Рука не двигается">Проверить</button>
+        <button class="rs-b small" data-cmd="check_cancel" id="b-ccancel" style="display:none">Остановить проверку</button>
+        <span class="rs-muted" id="why"></span>
+      </div>
+      <div id="check-res"></div>
+      <div class="rs-row runrow">
+        <button class="rs-b" id="b-air" title="та же траектория выше детали: шпиндель выключен, проверка движения">Прогон в воздухе</button>
+        <span class="rs-muted">выше на</span><input class="rs-inp num" id="lift" type="number" min="1" max="100" value="10"><span class="rs-muted">мм</span>
+        <span style="flex:1"></span>
+        <button class="rs-b primary big" id="b-start" title="резка по программе: перед M3 рука остановится и попросит включить шпиндель">▶ Старт</button>
+        <button class="rs-b warn big" data-cmd="pause" id="b-pause">❚❚ Пауза</button>
+        <button class="rs-b primary big" data-cmd="resume" id="b-resume">▶ Продолжить</button>
+        <button class="rs-b danger big" data-cmd="stop" id="b-stop">■ Стоп</button>
+      </div>
+      <div id="run"></div>
+    </div></div>
+  </div>
+
+  <!-- ===== справа: координаты, джойстик, скорость ===== -->
+  <div class="rs-col">
+    <div class="rs-box"><div class="h">Координаты кончика</div><div class="in">
+      <table class="axes">
+        <tr><th></th><th>База, мм</th><th>Деталь, мм</th></tr>
+        <tr><td class="ax">X</td><td id="bx">—</td><td id="px">—</td></tr>
+        <tr><td class="ax">Y</td><td id="by">—</td><td id="py">—</td></tr>
+        <tr><td class="ax">Z</td><td id="bz">—</td><td id="pz">—</td></tr>
+      </table>
+      <div class="rs-muted" id="axes-note">«Деталь» — от нуля программы в осях UCS.</div>
+    </div></div>
+
+    <div class="rs-box"><div class="h">Джойстик</div>
+      <div class="rs-jogfoot top">
+        <span class="rs-seg" id="frame"><button data-frame="0" class="on">оси базы</button><button data-frame="1">оси детали</button></span>
+        <span class="rs-seg" id="jmode"><button data-jmode="hold" class="on">держать</button><button data-jmode="step">шаг</button></span>
+      </div>
+      <div class="rs-jog">
+        <div class="rs-cross">
+          <span></span><button class="rs-jb" data-jog="y+"><span class="ar">&#9650;</span>Y+</button><span></span>
+          <button class="rs-jb" data-jog="x-"><span class="ar">&#9664;</span>X−</button>
+          <button class="rs-jb ctr" disabled id="jog-mode-lbl">оси<br>базы</button>
+          <button class="rs-jb" data-jog="x+"><span class="ar">&#9654;</span>X+</button>
+          <span></span><button class="rs-jb" data-jog="y-"><span class="ar">&#9660;</span>Y−</button><span></span>
+        </div>
+        <div class="rs-depth">
+          <button class="rs-jb" data-jog="z+"><span class="ar">&#9650;</span>Z+</button>
+          <button class="rs-jb" data-jog="z-"><span class="ar">&#9660;</span>Z−</button>
+        </div>
+      </div>
+      <div class="rs-jogfoot">
+        <span class="rs-muted">скорость</span>
+        <span class="rs-seg" id="jspeed"><button data-jspeed="2">2</button><button data-jspeed="10" class="on">10</button><button data-jspeed="30">30 мм/с</button></span>
+        <span class="rs-seg" id="jstep" style="display:none"><button data-jstep="0.1">0.1</button><button data-jstep="1" class="on">1</button><button data-jstep="10">10 мм</button></span>
+      </div>
+      <div class="rs-jogfoot"><span class="rs-muted" id="jog-note">Держите кнопку — рука едет; отпустили — стоит.</span></div>
+    </div>
+
+    <div class="rs-box"><div class="h">Скорость и ускорение</div><div class="in">
+      <div class="rs-row" style="margin-top:0"><span class="rs-muted">Скорость, на ходу</span>
+        <input type="range" id="ovr" min="1" max="100" value="30" style="flex:1"><b id="ovr-v">30%</b></div>
+      <div class="rs-muted">Ползунок меняет скорость контроллера (override) сразу, в том числе во время программы.</div>
+      <table class="lim">
+        <tr><td>Подача, не быстрее</td><td><input class="rs-inp num" id="lim-feed" type="number" min="1" max="100" step="1"></td><td class="rs-muted">мм/с</td>
+          <td><input type="range" id="lim-feed-r" min="1" max="100"></td></tr>
+        <tr><td>Холостой ход</td><td><input class="rs-inp num" id="lim-rapid" type="number" min="1" max="150" step="1"></td><td class="rs-muted">мм/с</td>
+          <td><input type="range" id="lim-rapid-r" min="1" max="150"></td></tr>
+        <tr><td>Ускорение</td><td><input class="rs-inp num" id="lim-acc" type="number" min="50" max="3000" step="50"></td><td class="rs-muted">мм/с²</td>
+          <td><input type="range" id="lim-acc-r" min="50" max="3000" step="50"></td></tr>
+      </table>
+      <div class="rs-row"><button class="rs-b small" id="lim-set">Применить</button>
+        <span class="rs-muted">для следующего запуска</span></div>
+    </div></div>
+  </div>
+</div>
+
+<script src="/mill/static/mill.js"></script>
 </body>
 </html>

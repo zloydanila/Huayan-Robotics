@@ -53,7 +53,9 @@ COMMANDS = {
     "resume": set(),                # после паузы / просьбы включить шпиндель
     "stop": set(),
     "speed": {"pct"},               # override контроллера, 1..100 %
+    "limits": {"feed", "rapid", "acc"},  # макс. подача и холостой ход (мм/с), ускорение (мм/с²) -- для запуска
 }
+LIMITS = dict(feed=(1.0, 100.0), rapid=(1.0, 150.0), acc=(50.0, 3000.0))   # допустимые диапазоны
 
 
 class Machine:
@@ -107,6 +109,7 @@ class Machine:
         d.setdefault("tool_len_mm", 0.0)
         d.setdefault("tcp_mm", [0.0, 0.0, float(d["tool_len_mm"])])   # кончик на оси фланца; tcp_try.py уточняет
         d.setdefault("ucs", {})
+        d.setdefault("limits", dict(feed=S.RUN_MAX_MM_S, rapid=C.RUN_RAPID_MM_S, acc=S.ACC_MM_S2))
         return d
 
     def _save_store(self):
@@ -152,7 +155,27 @@ class Machine:
             raise RuntimeError(f"неизвестная команда {name}")
         kw = {k: v for k, v in kw.items() if k in COMMANDS[name]}
         return getattr(self, {"tool": "set_tool", "program": "open_program", "speed": "set_speed",
-                              "check": "start_check"}.get(name, name))(**kw)
+                              "check": "start_check", "limits": "set_limits"}.get(name, name))(**kw)
+
+    @property
+    def limits_run(self):
+        return dict(self._store["limits"])
+
+    def set_limits(self, feed=None, rapid=None, acc=None):
+        """Макс. подача, скорость холостых ходов (мм/с), ускорение (мм/с²) -- для следующего запуска. Во время
+        программы скорость меняет только ползунок % (override контроллера)."""
+        lim = self._store["limits"]
+        for k, v in (("feed", feed), ("rapid", rapid), ("acc", acc)):
+            if v is None:
+                continue
+            lo, hi = LIMITS[k]
+            v = float(v)
+            if not lo <= v <= hi:
+                raise RuntimeError(f"{ {'feed': 'подача', 'rapid': 'холостой ход', 'acc': 'ускорение'}[k]}: {lo:g}…{hi:g}")
+            lim[k] = round(v, 1)
+        self._save_store()
+        self.msg(f"Запуск: подача до {lim['feed']:g} мм/с, холостой ход {lim['rapid']:g} мм/с, "
+                 f"ускорение {lim['acc']:g} мм/с²" + (" (для следующего запуска)" if self.job else ""))
 
     def set_tool(self, length=0.0):
         length = float(length)
@@ -358,7 +381,9 @@ class Machine:
         arm = self.arm
         pose = self._read_pose()
         rpy = C.tool_rpy(self.ucs, pose[3:6])
-        cmds, pauses = S.build(prog, self.ucs, self.zero, rpy, self.tcp_offset, self._tip(pose), lift)
+        lim = self._store["limits"]
+        cmds, pauses = S.build(prog, self.ucs, self.zero, rpy, self.tcp_offset, self._tip(pose), lift,
+                               max_feed=lim["feed"], rapid=lim["rapid"])
         if not cmds:
             raise RuntimeError("в программе нет перемещений")
         if not self._long_move_ok(cmds[min(1, len(cmds) - 1)]["to"], "к началу программы"):
@@ -367,7 +392,7 @@ class Machine:
         arm.wait_until_ready()
         self._set_override(self._speed_pct)
         seed = list(arm.read_joint_pose()) if hasattr(arm, "read_joint_pose") else [0.0] * 6
-        self.job = dict(cmds=cmds, pauses=pauses, asked=set(), sent=0, cur=0, start_pose=tuple(pose), seed=seed,
+        self.job = dict(acc=lim["acc"], cmds=cmds, pauses=pauses, asked=set(), sent=0, cur=0, start_pose=tuple(pose), seed=seed,
                         t0=time.monotonic(), t_last=0.0, rej_since=None, paused=False, held=False, pause_k=None,
                         prompt="", program=self.program, lift=lift)
         n_arc = sum(1 for c in cmds if c["kind"] == "C")
@@ -433,9 +458,9 @@ class Machine:
             c = cmds[k]
             if c["kind"] == "C":
                 start = cmds[k - 1]["to"] if k > 0 else s["start_pose"]
-                ret = arm.queue_arc(start, c["via"], c["to"], c["speed"], S.ACC_MM_S2, c["radius"], k + 1)
+                ret = arm.queue_arc(start, c["via"], c["to"], c["speed"], s["acc"], c["radius"], k + 1)
             else:
-                ret = arm.queue_line(c["to"], s["seed"], c["speed"], S.ACC_MM_S2, c["radius"], k + 1)
+                ret = arm.queue_line(c["to"], s["seed"], c["speed"], s["acc"], c["radius"], k + 1)
             if ret != 0:                          # очередь полна -- подложу позже; рука стоит -- это не очередь
                 s["rej_since"] = s["rej_since"] if s["rej_since"] is not None else now
                 if idle and now - s["rej_since"] > 1.5:
@@ -508,7 +533,7 @@ class Machine:
             paused=r["paused"] or r["held"], prompt=r["prompt"],
             line=r["cmds"][min(r["cur"], len(r["cmds"]) - 1)]["line"] if r["cmds"] else 0,
             elapsed_s=round(time.monotonic() - r["t0"]))
-        return dict(connected=self.arm is not None, run=run, speed_pct=self._speed_pct,
+        return dict(connected=self.arm is not None, run=run, speed_pct=self._speed_pct, limits=self.limits_run,
                     tool_len_mm=self.tool_len, tcp_mm=self.tcp_offset, tcp_at=self._store.get("tcp_at"),
                     tcp_rms_mm=self._store.get("tcp_rms_mm"), points=self.points, ucs=self.ucs,
                     ucs_name=self.ucs_name, zero=self.zero,

@@ -15,13 +15,15 @@ from fastapi import FastAPI, Request  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
  
-from apps.mill.service import MillService  # noqa: E402
+from apps.mill.service import JOG_DIRS, SERVICE_COMMANDS, MillService  # noqa: E402
 from rawshan.processes.milling import programs as P  # noqa: E402
 from rawshan.processes.milling.machine import COMMANDS  # noqa: E402
  
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+SHARED = os.path.join(ROOT, "apps", "web", "static")       # gcode3d.js и three.js -- общие с панелью Rawshan
 PORT = 8100
 NAME_ARGS = {"program", "ucs"}                 # текстовые аргументы: имя, не путь
+ALL_COMMANDS = {**COMMANDS, **SERVICE_COMMANDS}
 NO_STORE = {"Cache-Control": "no-store"}
 log = logging.getLogger("rawshan.mill.web")
  
@@ -40,9 +42,12 @@ def command_args(name, body):
     if not isinstance(body, dict):
         return args
     for k, v in body.items():
-        if k not in COMMANDS.get(name, set()):
+        if k not in ALL_COMMANDS.get(name, set()):
             continue
-        if k in NAME_ARGS:
+        if k == "dir":
+            if v in JOG_DIRS:
+                args[k] = v
+        elif k in NAME_ARGS:
             if isinstance(v, str) and len(v) <= 120 and not any(c in v for c in "/\\\0"):
                 args[k] = v.strip()
         elif isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -55,6 +60,7 @@ def create_app(service=None):
     app.state.svc = service or MillService()
     os.makedirs(STATIC, exist_ok=True)
     app.mount("/mill/static", StaticFiles(directory=STATIC), name="mill-static")
+    app.mount("/mill/shared", StaticFiles(directory=SHARED), name="mill-shared")
  
     def _err(e, code=400):
         return JSONResponse({"error": str(e)}, status_code=code)
@@ -79,7 +85,7 @@ def create_app(service=None):
  
     @app.post("/mill/api/cmd/{name}")
     async def cmd(name: str, request: Request):
-        if name not in COMMANDS and name not in ("connect", "disconnect"):
+        if name not in ALL_COMMANDS:
             return JSONResponse({"ok": False, "error": f"unknown command {name}"}, status_code=404)
         body = await _json(request)
         svc = request.app.state.svc
