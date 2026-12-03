@@ -202,6 +202,14 @@ def report(title, xy, p0, radius, log, t_start, t_push, t_calc, seen):
         ab = b - a
         u = np.clip(((q - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-9), 0, 1)
         dev.append(float(np.min(np.linalg.norm(a + ab * u[:, None] - q, axis=1))))
+    # углы фигуры (поворот больше 30°) -- отклонение у углов (ближе 10 мм) и на сторонах отдельно
+    corners = []
+    for k in range(1, len(poly) - 1):
+        a, b = poly[k] - poly[k - 1], poly[k + 1] - poly[k]
+        na, nb = np.linalg.norm(a), np.linalg.norm(b)
+        if na > 1e-9 and nb > 1e-9 and np.dot(a, b) / na / nb < math.cos(math.radians(30)):
+            corners.append(poly[k])
+    near = [min((np.linalg.norm(q - c) for c in corners), default=1e9) < 10 for q in (rel[moved] if moved else [])]
     mid = [i for i in moved if 0.05 < mv[i]["frac"] < 0.95]
     slow = sum(1 for i in mid if v[i] < 0.2 * P["vel"])
     print(f"\n  ИТОГ «{title}»: движение {dur:.1f} с (при постоянной {P['vel']} мм/с было бы {L / P['vel']:.1f} с)")
@@ -209,7 +217,16 @@ def report(title, xy, p0, radius, log, t_start, t_push, t_calc, seen):
           f"замеров почти стоя в середине пути: {slow} из {len(mid)}")
     if dev:
         print(f"  отклонение от заданной фигуры: среднее {np.mean(dev):.2f}, макс {np.max(dev):.2f} мм"
-              + ("  (углы срезаны радиусом -- так и должно быть)" if radius > 0 else ""))
+)
+        dc = [d for d, n in zip(dev, near) if n]
+        ds = [d for d, n in zip(dev, near) if not n]
+        if corners:
+            print(f"    у углов (ближе 10 мм, {len(corners)} шт.): среднее {np.mean(dc) if dc else 0:.2f}, "
+                  f"макс {max(dc, default=0):.2f} мм;  на сторонах: среднее {np.mean(ds) if ds else 0:.2f}, "
+                  f"макс {max(ds, default=0):.2f} мм")
+        far = int(np.argmax(dev))
+        q = rel[moved][far]
+        print(f"    дальше всего от фигуры в точке X {q[0]:.1f} Y {q[1]:.1f} (от начала)")
     print(f"  ReadTrackProcess: последнее {mv[-1]['frac']:.4f}, индекс {mv[-1]['idx']}; "
           f"конец в Z {xyz[-1][2] - p0[2]:+.2f} мм от начала")
     os.makedirs(OUT, exist_ok=True)
@@ -250,6 +267,8 @@ MENU = [
     ("квадрат 50 мм, radius минимальный (углы почти точно)", lambda: run("квадрат r=0", square(), 0.0)),
     ("квадрат 50 мм, radius 2 мм (углы скруглены)", lambda: run("квадрат r=2", square(), 2.0)),
     ("окружность R25 из отрезков по 1 мм", lambda: run("окружность", circle(), 0.0)),
+    ("квадрат только по 5 точкам в углах (стороны не дроблёные)",
+     lambda: run("квадрат 5 точек", [(0, 0), (50, 0), (50, 50), (0, 50), (0, 0)], 0.0)),
     ("окружность, скорость на ходу: 30 % на 30 %, 100 % на 60 %",
      lambda: run("окружность override", circle(), 0.0, [(0.3, override(0.3), "override 30 %"),
                                                           (0.6, override(1.0), "override 100 %")])),
