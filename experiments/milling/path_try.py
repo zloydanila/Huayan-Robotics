@@ -1,0 +1,298 @@
+r"""Фрезеровка: проба движения «траекторией целиком» (InitPath / MovePathL) вместо MoveL по точкам.
+
+Зачем: сейчас станция шлёт MoveL на каждую точку G-code и ждёт остановки -- рука встаёт в каждой точке.
+Здесь контроллер получает весь путь сразу, сам планирует скорость (разгон, торможение перед углами) и
+идёт без остановок. Скрипт проверяет это на простых фигурах В ВОЗДУХЕ и пишет, что получилось.
+
+РУКА ДВИГАЕТСЯ. Фигуры строятся от текущей позы, в горизонтальной плоскости базы, ориентация не меняется:
+    зона: X от 0 до +50 мм, Y от -25 до +50 мм от текущего положения, Z тот же.
+Поставьте руку джогом в свободное место (над столом не ниже 5 см), рука на аварийной кнопке.
+
+Запуск из корня репо, сервер Rawshan ЗАКРЫТЬ (два клиента на один контроллер нельзя):
+    .\.venv\Scripts\python.exe experiments\milling\path_try.py
+Журнал каждого прогона: data/milling/path_try_*.json
+"""
+import json
+import math
+import os
+import time
+
+import numpy as np
+
+import rawshan.hw.arm  # noqa: F401  (puts vendor/elfin-sdk on sys.path for CPS)
+from CPS import CPSClient  # noqa: E402
+from rawshan.core.paths import DATA_DIR, REPO as ROOT  # noqa: E402
+
+HOST, BOX, RBT = "192.168.157.2", 0, 0
+UCS, TCP = "Base", "TCP"          # те же имена, что в нашем MoveL (elfin_arm.move_to_pose)
+OUT = os.path.join(DATA_DIR, "milling")
+STANDBY, MOVING = 33, 25          # коды ReadCurFSM
+cps = CPSClient()
+P = dict(vel=20.0, acc=100.0, jerk=500.0)      # мм/с, мм/с², мм/с³ -- можно менять пунктом 9
+
+
+def call(fn, *args, what=""):
+    res = []
+    n = fn(*args, res)
+    if n != 0:
+        err = []
+        cps.HRIF_GetErrorCodeStr(BOX, n, err)
+        raise RuntimeError(f"{what or fn.__name__}: код {n} {err[0] if err else ''}")
+    return res
+
+
+def do(fn, *args, what=""):
+    """A command without a result list."""
+    n = fn(*args)
+    if n != 0:
+        err = []
+        cps.HRIF_GetErrorCodeStr(BOX, n, err)
+        raise RuntimeError(f"{what or fn.__name__}: код {n} {err[0] if err else ''}")
+
+
+def pose():
+    return [float(v) for v in call(cps.HRIF_ReadActTcpPos, BOX, RBT, what="ReadActTcpPos")[:6]]
+
+
+def joints():
+    return [float(v) for v in call(cps.HRIF_ReadActJointPos, BOX, RBT, what="ReadActJointPos")[:6]]
+
+
+def fsm():
+    r = call(cps.HRIF_ReadCurFSM, BOX, RBT, what="ReadCurFSM")
+    return int(float(r[0])), (r[1] if len(r) > 1 else "")
+
+
+def fmt(p, k=6):
+    return "[" + ", ".join(f"{v:8.2f}" for v in p[:k]) + "]"
+
+
+# --- фигуры: точки X,Y в мм от текущей позы ------------------------------------------------------
+
+def dense(xy, step=1.0):
+    """Ломаная -> точки не реже step мм (как у нас в G-code)."""
+    out = [xy[0]]
+    for a, b in zip(xy, xy[1:]):
+        n = max(1, int(math.ceil(math.dist(a, b) / step)))
+        out += [(a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n) for i in range(1, n + 1)]
+    return out
+
+
+def square(step=1.0):
+    return dense([(0, 0), (50, 0), (50, 50), (0, 50), (0, 0)], step)
+
+
+def circle(r=25.0, step=1.0):
+    n = max(8, int(math.ceil(2 * math.pi * r / step)))      # центр (r, 0): начинается и кончается в (0, 0)
+    return [(r - r * math.cos(2 * math.pi * i / n), r * math.sin(2 * math.pi * i / n)) for i in range(n + 1)]
+
+
+def length(xy):
+    return sum(math.dist(a, b) for a, b in zip(xy, xy[1:]))
+
+
+# --- один прогон ----------------------------------------------------------------------------------
+
+def run(title, xy, radius, events=()):
+    """events: [(доля пути 0..1, что сделать, описание)] -- override, пауза, стоп на ходу."""
+    code, txt = fsm()
+    if code != STANDBY:
+        print(f"робот не готов: состояние {code} {txt} (нужно {STANDBY} StandBy)")
+        return
+    p0, j0 = pose(), joints()
+    pts = [[p0[0] + x, p0[1] + y, p0[2], *p0[3:6]] for x, y in xy]
+    L = length(xy)
+    name = "rs_try"
+    print(f"\n=== {title}: {len(pts)} точек, путь {L:.0f} мм, radius {radius} мм, "
+          f"vel {P['vel']} acc {P['acc']} jerk {P['jerk']} ===")
+    t = time.monotonic()
+    do(cps.HRIF_InitPath, BOX, RBT, 1, name, 1.0, radius, P["vel"], P["acc"], P["jerk"], UCS, TCP, what="InitPath")
+    try:
+        do(cps.HRIF_SetPathRefJoints, BOX, RBT, name, j0, what="SetPathRefJoints")
+    except RuntimeError as e:
+        print("  (SetPathRefJoints не принят:", e, "-- продолжаю без него)")
+    flat = [round(v, 4) for p in pts for v in p]
+    for i in range(0, len(flat), 6 * 300):                     # пачками по 300 точек
+        do(cps.HRIF_PushPathPoints, BOX, RBT, name, flat[i:i + 6 * 300], what="PushPathPoints")
+    do(cps.HRIF_EndPushPathPoints, BOX, RBT, name, what="EndPushPathPoints")
+    t_push = time.monotonic() - t
+    # расчёт: ждём состояние L = 3 (готов); 5 -- ошибка; 4 подолгу -- значит MovePathL посчитает сам
+    seen, t_calc0, since4 = [], time.monotonic(), None
+    while True:
+        r = call(cps.HRIF_ReadPathState, BOX, RBT, name, what="ReadPathState")
+        sj, ej, sl, el = (int(float(v)) for v in (list(r) + [0, 0, 0, 0])[:4])
+        if not seen or seen[-1] != (sj, sl):
+            seen.append((sj, sl))
+            print(f"  состояние пути: J={sj} L={sl}" + (f"  ошибки J={ej} L={el}" if ej or el else ""))
+        if sl == 3:
+            break
+        if sl == 5:
+            print("  ОШИБКА расчёта пути (L=5), код", el, "-- путь не выполняю")
+            cleanup(name)
+            return
+        since4 = (since4 or time.monotonic()) if sl == 4 else None
+        if since4 and time.monotonic() - since4 > 2.0:
+            print("  L=4 (обучение завершено), расчёта не видно -- запускаю, MovePathL должна посчитать сама")
+            break
+        if time.monotonic() - t_calc0 > 120:
+            print("  расчёт дольше 2 минут -- бросаю")
+            cleanup(name)
+            return
+        time.sleep(0.2)
+    t_calc = time.monotonic() - t_calc0
+    print(f"  загрузка {t_push:.2f} с, расчёт {t_calc:.2f} с")
+    if input("  Enter -- ПОЕХАЛИ (рука на аварийной кнопке), n -- отмена: ").strip().lower() == "n":
+        cleanup(name)
+        return
+    log, todo = [], sorted(events, key=lambda e: e[0])
+    t0 = time.monotonic()
+    do(cps.HRIF_MovePathL, BOX, RBT, name, what="MovePathL")
+    t_start = None
+    try:
+        while True:
+            now = time.monotonic() - t0
+            pr = call(cps.HRIF_ReadTrackProcess, BOX, RBT, what="ReadTrackProcess")
+            frac = float(pr[0]) if pr else 0.0
+            idx = int(float(pr[1])) if len(pr) > 1 else -1
+            code, _ = fsm()
+            p = pose()
+            log.append(dict(t=round(now, 3), frac=frac, idx=idx, fsm=code, pose=[round(v, 3) for v in p]))
+            if t_start is None and math.dist(p[:3], p0[:3]) > 0.2:
+                t_start = now
+            while todo and frac >= todo[0][0]:
+                _, fn, what = todo.pop(0)
+                print(f"  [{now:6.2f} с, {frac * 100:4.0f} %] {what}")
+                fn()
+                log.append(dict(t=round(time.monotonic() - t0, 3), event=what))
+            if now > 2.0 and code == STANDBY and (frac > 0.999 or t_start is not None):
+                break
+            if now > L / P["vel"] * 4 + 60:
+                print("  слишком долго -- СТОП")
+                cps.HRIF_GrpStop(BOX, RBT)
+                break
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        cps.HRIF_GrpStop(BOX, RBT)
+        print("  Ctrl+C -- СТОП")
+    report(title, xy, p0, radius, log, t_start, t_push, t_calc, seen)
+    cleanup(name)
+
+
+def report(title, xy, p0, radius, log, t_start, t_push, t_calc, seen):
+    mv = [e for e in log if "pose" in e]
+    if len(mv) < 3:
+        print("  мало данных")
+        return
+    t = np.array([e["t"] for e in mv])
+    xyz = np.array([e["pose"][:3] for e in mv])
+    v = np.r_[0, np.linalg.norm(np.diff(xyz, axis=0), axis=1) / np.maximum(np.diff(t), 1e-3)]
+    moved = [i for i in range(len(mv)) if math.dist(xyz[i], p0[:3]) > 0.2]
+    t_end = mv[moved[-1]]["t"] if moved else 0
+    dur = t_end - (t_start or 0)
+    L = length(xy)
+    # отклонение от заданной ломаной (в плоскости XY) -- грубо: опрос ~10-20 раз в секунду по сети
+    poly = np.array(xy, float)
+    rel = xyz[:, :2] - np.array(p0[:2])
+    dev = []
+    for q in rel[moved] if moved else []:
+        a, b = poly[:-1], poly[1:]
+        ab = b - a
+        u = np.clip(((q - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-9), 0, 1)
+        dev.append(float(np.min(np.linalg.norm(a + ab * u[:, None] - q, axis=1))))
+    mid = [i for i in moved if 0.05 < mv[i]["frac"] < 0.95]
+    slow = sum(1 for i in mid if v[i] < 0.2 * P["vel"])
+    print(f"\n  ИТОГ «{title}»: движение {dur:.1f} с (при постоянной {P['vel']} мм/с было бы {L / P['vel']:.1f} с)")
+    print(f"  скорость: средняя {L / max(dur, 1e-3):.1f}, макс {v.max():.1f} мм/с; "
+          f"замеров почти стоя в середине пути: {slow} из {len(mid)}")
+    if dev:
+        print(f"  отклонение от заданной фигуры: среднее {np.mean(dev):.2f}, макс {np.max(dev):.2f} мм"
+              + ("  (углы срезаны радиусом -- так и должно быть)" if radius > 0 else ""))
+    print(f"  ReadTrackProcess: последнее {mv[-1]['frac']:.4f}, индекс {mv[-1]['idx']}; "
+          f"конец в Z {xyz[-1][2] - p0[2]:+.2f} мм от начала")
+    os.makedirs(OUT, exist_ok=True)
+    fn = os.path.join(OUT, "path_try_" + time.strftime("%Y%m%d_%H%M%S") + ".json")
+    with open(fn, "w", encoding="utf-8") as f:
+        json.dump(dict(title=title, params=P, radius=radius, start=p0, figure=xy, states=seen, push_s=t_push,
+                       calc_s=t_calc, log=log), f, ensure_ascii=False)
+    print("  журнал:", os.path.relpath(fn, ROOT))
+
+
+def cleanup(name):
+    try:
+        do(cps.HRIF_DelPath, BOX, RBT, name, what="DelPath")
+    except RuntimeError as e:
+        print("  (путь не удалён:", e, ")")
+
+
+def override(x):
+    return lambda: do(cps.HRIF_SetMovePathOverride, BOX, RBT, x, what="SetMovePathOverride")
+
+
+def pause_continue():
+    do(cps.HRIF_GrpInterrupt, BOX, RBT, what="GrpInterrupt")
+    t = time.monotonic()
+    p = pose()
+    time.sleep(2.0)
+    q = pose()
+    print(f"     пауза: за 2 с сдвинулась на {math.dist(p[:3], q[:3]):.2f} мм, состояние {fsm()}")
+    do(cps.HRIF_GrpContinue, BOX, RBT, what="GrpContinue")
+    print(f"     продолжить через {time.monotonic() - t:.1f} с")
+
+
+def stop():
+    cps.HRIF_GrpStop(BOX, RBT)
+
+
+MENU = [
+    ("квадрат 50 мм, radius 0 (углы точно)", lambda: run("квадрат r=0", square(), 0.0)),
+    ("квадрат 50 мм, radius 2 мм (углы скруглены)", lambda: run("квадрат r=2", square(), 2.0)),
+    ("окружность R25 из отрезков по 1 мм", lambda: run("окружность", circle(), 0.0)),
+    ("окружность, скорость на ходу: 30 % на 30 %, 100 % на 60 %",
+     lambda: run("окружность override", circle(), 0.0, [(0.3, override(0.3), "override 30 %"),
+                                                          (0.6, override(1.0), "override 100 %")])),
+    ("окружность, пауза на 40 % (GrpInterrupt), 2 с, продолжить (GrpContinue)",
+     lambda: run("окружность пауза", circle(), 0.0, [(0.4, pause_continue, "пауза")])),
+    ("окружность, СТОП на 50 % (GrpStop)", lambda: run("окружность стоп", circle(), 0.0, [(0.5, stop, "СТОП")])),
+]
+
+
+def main():
+    n = cps.HRIF_Connect(BOX, HOST, 10003)
+    try:
+        ok = n == 0 and cps.HRIF_IsConnected(BOX) and len(call(cps.HRIF_ReadCurFSM, BOX, RBT, what="ReadCurFSM")) > 0
+    except Exception:            # noqa: BLE001 -- the SDK throws all sorts on a dead socket
+        ok = False
+    if not ok:
+        print(f"\nНЕТ СВЯЗИ с контроллером {HOST}:10003 (connect={n}). Сервер Rawshan закрыт? ping {HOST}? "
+              "На маке sudo ~/rawshan-nat.sh.")
+        cps.HRIF_DisConnect(BOX)
+        return
+    print("связь есть. Состояние:", fsm(), "\nпоза:", fmt(pose()), "\nсуставы:", fmt(joints()))
+    print("Фигуры от текущей позы: X 0..+50, Y -25..+50 мм, Z тот же. Проверьте, что там свободно.")
+    try:
+        while True:
+            print()
+            for i, (t, _) in enumerate(MENU, 1):
+                print(f"{i} -- {t}")
+            print(f"9 -- параметры (сейчас vel {P['vel']} мм/с, acc {P['acc']}, jerk {P['jerk']})   0 -- выход")
+            c = input("> ").strip()
+            if c == "0":
+                break
+            if c == "9":
+                for k in ("vel", "acc", "jerk"):
+                    s = input(f"  {k} [{P[k]}]: ").strip()
+                    if s:
+                        P[k] = float(s)
+                continue
+            if c.isdigit() and 1 <= int(c) <= len(MENU):
+                try:
+                    MENU[int(c) - 1][1]()
+                except RuntimeError as e:
+                    print("  ОШИБКА:", e)
+                    cps.HRIF_GrpStop(BOX, RBT)
+    finally:
+        cps.HRIF_DisConnect(BOX)
+
+
+if __name__ == "__main__":
+    main()
