@@ -315,25 +315,26 @@ def _judge(joints, limits, point: ReachPoint, where: str = ""):
                 point.flag("warn", f"{where}J{n + 1} в {margin:.0f}° от предела")
 
 
-def judge_turn(rate: float, j: int, point: ReachPoint, where: str = ""):
+def judge_turn(rate: float, j: int, point: ReachPoint, where: str = "", detail: str = ""):
     """A joint turning fast per 5 mm of path (rate, deg) = the path passes near a singularity.
     J4-J6 (the wrist): yellow above JUMP_WARN_DEG, red above JUMP_BAD_DEG, as always.
     J1-J3 (base, shoulder, elbow): red already above JUMP_WARN_DEG. Measured on the robot
     2026-11-27 (E10-L, max-area scan): the step up to the last row was only yellow -- "fast turn
     of J3" -- and the controller stopped there with 49503: the arm was almost straight (elbow
     singularity at the edge of the reach), where a linear move is refused long before the IK
-    stops giving a solution."""
+    stops giving a solution.
+    detail: appended to the text, e.g. " (J2 0.03° на 0.02 мм)" -- shows a real swing from IK noise."""
     n = j + 1
     if j <= 2:
         if rate > JUMP_WARN_DEG:
             what = ("запястье над осью основания (сингулярность плеча)" if j == 0 else
                     "рука почти выпрямлена -- край досягаемости (сингулярность локтя)")
-            point.flag("bad", f"{where}быстрый поворот J{n}: {what}, контроллер встанет с 49503")
+            point.flag("bad", f"{where}быстрый поворот J{n}: {what}, контроллер встанет с 49503{detail}")
         return
     if rate > JUMP_BAD_DEG:
-        point.flag("bad", f"{where}резкий поворот J{n} -- рядом сингулярность запястья")
+        point.flag("bad", f"{where}резкий поворот J{n} -- рядом сингулярность запястья{detail}")
     elif rate > JUMP_WARN_DEG:
-        point.flag("warn", f"{where}быстрый поворот J{n} -- запястье близко к сингулярности")
+        point.flag("warn", f"{where}быстрый поворот J{n} -- запястье близко к сингулярности{detail}")
 
 
 def _judge_space(pose, space, point: ReachPoint, where: str = ""):

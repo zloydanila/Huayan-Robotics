@@ -20,6 +20,7 @@ import numpy as np
 STANDOFF_MM = 260.0                 # camera to the surface (the scan distance)
 MOVE_TO_START_SPEED_MM_S = 30.0     # the station's moves to a route's first point
 CONFIRM_WINDOW_S = 10.0             # a long / red first move needs a 2nd press within this
+MIN_RATE_STEP_MM = 1.0              # a joint's turn rate is measured over at least this much path (IK scatter)
 
 
 CLIP_MARGIN_MM = 10.0      # strokes are cut to where the flange WAS during the scan, + this
@@ -181,10 +182,14 @@ def route_check(route, ik, start_pose, start_joints, limits=None, joint_vmax=Non
             j = max(range(6), key=lambda q: turn[q])
             # joint turn per 5 mm of path -- or per 1 deg of the tool's own turn (5 mm ~ 1 deg): a tool turning
             # on the spot makes the wrist turn about as much, which is not a singularity; 5x more is
-            rate = turn[j] * SR.REACH_STEP_MM / max(step, turn_deg / n * SR.REACH_STEP_MM / SR.REACH_STEP_DEG, 1e-6)
-            SR.judge_turn(rate, j, pt)
+            # ... and never per less than MIN_RATE_STEP_MM: a CAM program has many 0.01-0.1 mm segments, and the
+            # IK's own scatter (hundredths of a degree) divided by such a step looked like a singularity
+            # (2026-12-03: 10 red points scattered over a 1870-line program, the arm drove through them all)
+            span = max(step, turn_deg / n * SR.REACH_STEP_MM / SR.REACH_STEP_DEG, MIN_RATE_STEP_MM)
+            rate = turn[j] * SR.REACH_STEP_MM / span
+            SR.judge_turn(rate, j, pt, detail=f" (J{j + 1} {turn[j]:.2f}° на {step:.2f} мм)")
             if joint_vmax is not None and step > 0:
-                fr = max(turn[q] / step * v / max(joint_vmax[q], 1e-6) for q in range(6))
+                fr = max(turn[q] / max(step, MIN_RATE_STEP_MM) * v / max(joint_vmax[q], 1e-6) for q in range(6))
                 if fr > SR.SPEED_BAD_FRAC:
                     pt.flag("bad", f"суставу нужно {fr * 100:.0f}% макс. скорости")
                 elif fr > SR.SPEED_WARN_FRAC:

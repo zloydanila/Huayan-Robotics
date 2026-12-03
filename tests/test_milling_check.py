@@ -86,6 +86,39 @@ class Check(unittest.TestCase):
         self.assertIn("строка 4", rep["issues"][0][1])
 
 
+
+class RouteCheckTinySegments(unittest.TestCase):
+    """2026-12-03: CAM program with 0.01-0.1 mm segments -- IK scatter (hundredths of a degree) divided by such a
+    step looked like «быстрый поворот J2/J3»; the arm drove through all of them."""
+
+    def run_check(self, route, ik):
+        from rawshan.motion.arm_route import route_check
+        job = route_check(route, ik, route[0][0], [0, 0, 90, 0, 60, 0])
+        try:
+            while True:
+                next(job)
+        except StopIteration as e:
+            return e.value
+
+    def test_ik_scatter_on_tiny_segments_is_not_a_singularity(self):
+        k = [0]
+
+        def ik(pose, seed):
+            k[0] += 1
+            noise = 0.03 if k[0] % 2 else -0.03                  # разброс решения кинематики
+            return [pose[0] * 0.1, 10 + noise, 90 - noise, 0, 60, pose[1] * 0.05]
+        route = [((300 + 0.02 * i, 0, 100, 180, 0, 0), 20.0, f"строка {i}") for i in range(200)]
+        rep = self.run_check(route, ik)
+        self.assertEqual(rep["worst"], "ok", rep["issues"][:3])
+
+    def test_real_swing_is_still_red(self):
+        def ik(pose, seed):                                      # J3 разворачивается на 20° за 5 мм -- настоящее
+            return [0, 10, 90 + 4.0 * (pose[0] - 300), 0, 60, 0]
+        route = [((300 + 5 * i, 0, 100, 180, 0, 0), 20.0, f"строка {i}") for i in range(1, 4)]
+        rep = self.run_check(route, ik)
+        self.assertEqual(rep["worst"], "bad")
+        self.assertIn("J3", rep["issues"][0][1])
+
 if __name__ == "__main__":
     unittest.main()
 
