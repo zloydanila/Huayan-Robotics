@@ -71,7 +71,7 @@ class MachineTest(unittest.TestCase):
 
     def test_ucs_zero_save_load(self):
         self.teach()
-        self.assertIn("UCS по фрезе", self.last())
+        self.assertIn("UCS по трём касаниям", self.last())
         snap = self.m.snapshot()
         self.assertAlmostEqual(snap["ucs_points"][1][0], 100.0, places=3)
         self.arm.p[:3] = (60, 20, 5)
@@ -229,7 +229,7 @@ class MachineTest(unittest.TestCase):
         p1 = np.array([500.0, 100.0, 300.0])
         self.tool_ucs(rpy, p1, p1 + 150 * side / np.linalg.norm(side))
         u = self.m.ucs
-        np.testing.assert_allclose(U.rot(*u[3:6])[:, 2], -fz, atol=1e-6)          # Z против фрезы
+        np.testing.assert_allclose(U.rot(*u[3:6])[:, 2], -fz, atol=1e-4)          # Z против фрезы
         self.assertEqual(self.m.snapshot()["ucs_mode"], "tool")
         np.testing.assert_allclose(U.to_ucs(u, self.m.points[0]), [0, 0, 0], atol=1e-3)
         self.assertEqual(self.m._tool_rpy(self.arm.p), tuple(self.m.fixed_rpy))   # программа -- с углом нуля
@@ -287,6 +287,27 @@ class MachineTest(unittest.TestCase):
         self.m.tick()
         with self.assertRaises(RuntimeError):
             self.m.command("align_down")
+
+    def test_ucs_plane_through_the_touches(self):
+        """2026-12-03: картон в конце поля (X 294) на 2.9 мм ниже, чем у нуля -- плоскость XY по касаниям."""
+        from rawshan.processes.milling import ucs as U
+        rpy = (180.0, 0.0, 0.0)                                  # фреза вертикально вниз
+        p1 = np.array([500.0, 100.0, 50.0])
+        p2, p3 = p1 + [294.0, 0.0, -2.9], p1 + [0.0, 50.0, -0.2]
+        self.tool_ucs(rpy, p1, p2, p3)
+        u = self.m.ucs
+        np.testing.assert_allclose(U.to_ucs(u, p2)[1:], [0, 0], atol=1e-3)    # точка 2 -- на оси X, Z = 0
+        self.assertAlmostEqual(U.to_ucs(u, p3)[2], 0.0, places=3)              # точка 3 -- в плоскости
+        np.testing.assert_allclose(U.from_ucs(u, (294.0, 0, -1.0))[2], 50 - 2.9 - 1.0, atol=0.01)   # глубина 1 мм там
+        self.assertAlmostEqual(self.m.snapshot()["tool_to_part_deg"], 0.61, delta=0.02)   # 0.57° по X и 0.23° по Y
+        self.assertEqual(self.m._tool_rpy(self.arm.p), tuple(self.m.fixed_rpy))   # фреза -- как в нуле
+
+    def test_ucs_points_on_one_line(self):
+        rpy = (180.0, 0.0, 0.0)
+        p1 = np.array([500.0, 100.0, 50.0])
+        with self.assertRaises(RuntimeError) as e:
+            self.tool_ucs(rpy, p1, p1 + [200.0, 0, 0], p1 + [100.0, 1.0, 0])
+        self.assertIn("одной прямой", str(e.exception))
 
     def test_unknown_command(self):
         with self.assertRaises(RuntimeError):

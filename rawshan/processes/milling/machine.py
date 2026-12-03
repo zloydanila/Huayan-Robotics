@@ -36,6 +36,7 @@ LONG_MOVE_MM = 150.0                 # дальше -- нужно второе �
 CONFIRM_WINDOW_S = 10.0
 TILT_STEP_DEG = 1.0                  # поворот фрезы -- шагами по градусу, кончик на месте
 TILT_MM_S = 10.0                     # скорость фланца при повороте
+TOOL_TO_PART_WARN_DEG = 2.0          # фреза к плоскости детали (по трём касаниям) -- предупредить
 ALIGN_MAX_DEG = 30.0                 # «Выровнять вниз» -- только если фреза уже почти вертикальна
 STREAM_AHEAD = 30                    # команд в очереди контроллера наперёд
 _UCS_NAME = re.compile(r"^[\w\- .Ѐ-ӿ]{1,40}$")
@@ -223,50 +224,62 @@ class Machine:
                     if self.fixed_rpy is not None or any(self.points) else "Теперь снимайте точки UCS"))
 
     def ucs_tool(self):
-        """UCS «по фрезе»: начало -- кончик в точке 1, Z -- против оси фрезы (фреза смотрит в −Z), X -- к точке 2
-        (в плоскости, поперёк Z), Y -- поперёк X в сторону точки 3 (точка 3 должна быть с той стороны, куда Y
-        выходит по правилу правой руки; иначе система была бы зеркальной -- ошибка с подсказкой). Программа пойдёт с той ориентацией фрезы, что в точке 1: длина фрезы и угол
-        кронштейна на путь кончика не влияют (кончик смещён от фланца на один и тот же вектор)."""
+        """UCS по трём касаниям: начало -- кончик в точке 1, плоскость XY -- через касания 1, 2, 3 (Z -- нормаль к
+        ней, от детали к фрезе), X -- к точке 2 (в плоскости), Y -- поперёк X в сторону точки 3 (иначе система была
+        бы зеркальной -- ошибка с подсказкой). Высота поверхности в крайних точках фигуры попадает в UCS: наклон
+        стола или просадка руки между ними учтены. Фреза всю программу под той ориентацией, что в точке 1 (к
+        плоскости она может стоять чуть наклонно -- это показывается), поэтому длина фрезы не нужна."""
         p1, p2, p3 = self.points
         q1, q2 = self.point_poses[0], self.point_poses[1]
         if p1 is None or p2 is None or p3 is None or q1 is None:
             raise RuntimeError("нужны точка 1 (ноль), точка 2 (вдоль +X) и точка 3 (вдоль +Y)")
-        z = -self._cutter_dir(q1[3:6])
-        v = np.subtract(p2, p1)
-        x = v - z * float(v @ z)
-        if np.linalg.norm(x) < 20.0:
-            raise RuntimeError("точка 2 ближе 2 см к нулю (поперёк оси фрезы) -- отведите её дальше вдоль края")
-        x = x / np.linalg.norm(x)
-        y = np.cross(z, x)
-        w = np.subtract(p3, p1)
-        wy = float(w @ y)
-        wp = w - z * float(w @ z)
-        if np.linalg.norm(wp) < 20.0:
-            raise RuntimeError("точка 3 ближе 2 см к нулю (поперёк оси фрезы) -- отведите её дальше вдоль края")
-        if wy <= 0:
-            raise RuntimeError("точка 3 не с той стороны: при таком X и фрезе ось +Y смотрит в другую сторону (иначе "
+        v, w = np.subtract(p2, p1), np.subtract(p3, p1)
+        if np.linalg.norm(v) < 20.0:
+            raise RuntimeError("точка 2 ближе 2 см к нулю -- отведите её дальше вдоль края")
+        if np.linalg.norm(w) < 20.0:
+            raise RuntimeError("точка 3 ближе 2 см к нулю -- отведите её дальше вдоль края")
+        n = np.cross(v, w)
+        if np.linalg.norm(n) < 0.05 * np.linalg.norm(v) * np.linalg.norm(w):        # меньше ~3° между 0→2 и 0→3
+            raise RuntimeError("точки 1, 2, 3 почти на одной прямой -- точку 3 снимите вдоль другого края")
+        up = -self._cutter_dir(q1[3:6])                                   # от детали к фрезе
+        z = n / np.linalg.norm(n)
+        if float(z @ up) < 0:                                             # точка 3 справа от 0→2: зеркально
+            raise RuntimeError("точка 3 не с той стороны: при таком X ось +Y смотрит в другую сторону (иначе "
                                "деталь вырежется зеркально). Поменяйте края местами: точку 2 снимите вдоль края, где "
                                "была точка 3, а точку 3 -- вдоль края, где была точка 2. Или возьмите ноль в другом углу")
-        edge = math.degrees(math.atan2(abs(float(wp @ x)), wy))      # отклонение края 0→3 от оси Y
+        x = v - z * float(v @ z)
+        x = x / np.linalg.norm(x)
+        y = np.cross(z, x)
+        wy = float(w @ y)
+        edge = math.degrees(math.atan2(abs(float(w @ x)), wy))          # отклонение края 0→3 от оси Y
         u = [*[float(a) for a in p1], *U.rpy(np.column_stack([x, y, z]))]
         self.ucs, self.ucs_name, self.zero = [round(a, 4) for a in u], "", [0.0, 0.0, 0.0]
         self.fixed_rpy = [round(float(a), 4) for a in q1[3:6]]
         self._changed()
-        off = float(v @ z)
-        self.msg(f"UCS по фрезе: начало в точке 1, X к точке 2 ({np.linalg.norm(v - z * off):.1f} мм), +Y к точке 3 "
-                 f"({wy:.1f} мм), Z против оси фрезы. Фреза всю программу -- под тем же углом, что в точке 1")
+        tool_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(z @ up)))))
+        self.msg(f"UCS по трём касаниям: начало в точке 1, X к точке 2 ({float(v @ x):.1f} мм), +Y к точке 3 "
+                 f"({wy:.1f} мм), плоскость XY -- через касания. Фреза к ней под {tool_deg:.2f}°, весь путь -- под тем "
+                 "же углом, что в точке 1")
         if edge > 3.0:
             self.msg(f"Край 0→3 отходит от оси Y на {edge:.1f}°: края детали не под прямым углом (или точки сняты "
                      "неточно). X -- точно по краю 0→2, Y -- перпендикулярно ему", "warn")
-        if abs(off) > 2.0:
-            self.msg(f"Точка 2 на {abs(off):.1f} мм {'выше' if off > 0 else 'ниже'} нуля по оси фрезы: край не поперёк "
-                     "фрезы -- плоскость детали наклонена к ней или фреза стоит не перпендикулярно", "warn")
+        if tool_deg > TOOL_TO_PART_WARN_DEG:
+            self.msg(f"Фреза стоит к плоскости детали под {tool_deg:.1f}° -- сильно для торцевой фрезеровки: "
+                     "проверьте касания или выровняйте деталь", "warn")
         if q2 is not None:
             from rawshan.scan.scan_region import rotation_diff_deg
             turn = rotation_diff_deg(q1, q2)
             if turn > 1.0:
-                self.msg(f"Между точками 1 и 2 фреза повернулась на {turn:.1f}° -- для X это не важно, но двигайте "
-                         "джойстиком, не поворачивая", "warn")
+                self.msg(f"Между точками 1 и 2 фреза повернулась на {turn:.1f}° -- двигайте джойстиком, не поворачивая",
+                         "warn")
+
+    @property
+    def tool_to_part_deg(self):
+        """Угол оси фрезы к нормали плоскости UCS (как фреза пойдёт по программе)."""
+        if self.ucs is None or self.fixed_rpy is None:
+            return None
+        z = U.rot(*self.ucs[3:6])[:, 2]
+        return math.degrees(math.acos(max(-1.0, min(1.0, float(z @ -self._cutter_dir(self.fixed_rpy))))))
 
     def align_down(self):
         """Довернуть фрезу строго вертикально вниз (по оси фрезы к фланцу) кратчайшим поворотом."""
@@ -656,7 +669,9 @@ class Machine:
             line=r["cmds"][min(r["cur"], len(r["cmds"]) - 1)]["line"] if r["cmds"] else 0,
             elapsed_s=round(time.monotonic() - r["t0"]))
         return dict(connected=self.arm is not None, run=run, speed_pct=self._speed_pct, limits=self.limits_run,
-                    tool_axis=list(self.tool_axis), ucs_mode=None if self.ucs is None else ("tool" if self.fixed_rpy else "3pt"),
+                    tool_axis=list(self.tool_axis),
+                    tool_to_part_deg=None if self.tool_to_part_deg is None else round(self.tool_to_part_deg, 2),
+                    ucs_mode=None if self.ucs is None else ("tool" if self.fixed_rpy else "3pt"),
                     points=self.points, ucs=self.ucs,
                     ucs_name=self.ucs_name, zero=self.zero,
                     ucs_points=[U.to_ucs(self.ucs, p) if (self.ucs and p) else None for p in self.points],
