@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Фрезеровщик</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 16px; background: #1e2227; color: #ddd; }
+  button { padding: 6px 14px; margin-right: 6px; }
+  pre { background: #111; padding: 10px; font-size: 12px; max-height: 80vh; overflow: auto; }
+</style>
+</head>
+<body>
+<h1>Фрезеровщик</h1>
+<p>
+  <button onclick="cmd('connect')">Подключить</button>
+  <button onclick="cmd('disconnect')">Отключить</button>
+  <button onclick="cmd('stop')" style="background:#c33;color:#fff">СТОП</button>
+</p>
+<pre id="s">загрузка…</pre>
+<script>
+  // временная страница: показывает снимок состояния; потом её заменит нормальная
+  async function cmd(name, args) {
+    await fetch('/mill/api/cmd/' + name, {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(args || {})
+    });
+  }
+  async function poll() {
+    try {
+      const s = await (await fetch('/mill/api/state')).json();
+      document.getElementById('s').textContent = JSON.stringify(s, null, 1);
+    } catch (e) {
+      document.getElementById('s').textContent = 'нет связи с сервером';
+    }
+  }
+  setInterval(poll, 500);
+  setInterval(() => fetch('/mill/api/heartbeat', {method: 'POST'}), 500);
+  poll();
+</script>
+</body>
+</html>
