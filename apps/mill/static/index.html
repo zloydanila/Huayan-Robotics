@@ -36,6 +36,13 @@
       </div>
       <div class="rs-muted" id="tool-info"></div>
       <div class="rs-row">
+        <span class="rs-muted" title="шпиндель на кронштейне под углом: поворот оси фрезы от оси фланца -- вокруг X фланца, потом Y. 0 и 0 -- соосно">Ось фрезы к фланцу</span>
+        <span class="rs-muted">X</span><input class="rs-inp num" id="axis-x" type="number" min="-180" max="180" step="1">
+        <span class="rs-muted">Y</span><input class="rs-inp num" id="axis-y" type="number" min="-180" max="180" step="1">
+        <span class="rs-muted">°</span>
+        <button class="rs-b small" id="axis-set">Задать</button>
+      </div>
+      <div class="rs-row">
         <span class="rs-muted" title="A -- наклон вокруг оси X детали, B -- вокруг оси Y детали; 0 и 0 -- фреза перпендикулярно детали">Угол к детали</span>
         <span class="rs-muted">A</span><input class="rs-inp num" id="tilt-a" type="number" min="-45" max="45" step="0.5">
         <span class="rs-muted">B</span><input class="rs-inp num" id="tilt-b" type="number" min="-45" max="45" step="0.5">
@@ -102,6 +109,10 @@
   <!-- ===== вкладка «Настройка UCS»: мастер по шагам (джойстик и координаты -- справа, общие) ===== -->
   <div class="rs-col" id="col-wiz">
     <div class="rs-box"><div class="h">Настройка UCS детали — по шагам</div>
+      <div class="wz-mode">
+        <span class="rs-seg" id="wz-mode"><button data-wzmode="tool" class="on">От нуля фрезы — 2 точки</button><button data-wzmode="3pt">По трём точкам</button></span>
+        <span class="rs-muted" id="wz-mode-note"></span>
+      </div>
       <div class="wz-steps" id="wz-steps">
         <button data-wz="0"><i>0</i>Инструмент</button>
         <button data-wz="1"><i>1</i>Ноль детали</button>
@@ -123,7 +134,7 @@
           <div id="wz-pt" class="wz-part"><div id="wz-pt-info"></div></div>
           <div id="wz-p4" class="wz-part">
             <div id="wz-res"></div>
-            <div class="rs-row"><button class="rs-b small" data-cmd="ucs_compute" id="wz-recalc">Посчитать заново</button></div>
+            <div class="rs-row"><button class="rs-b small" id="wz-recalc">Посчитать заново</button></div>
             <div class="rs-row"><input class="rs-inp" id="ucs-name" placeholder="Имя, напр. «Стол 1»">
               <button class="rs-b small primary" id="ucs-save">Сохранить</button></div>
           </div>

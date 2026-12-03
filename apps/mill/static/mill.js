@@ -7,7 +7,7 @@
   var C = { green: "#4cc192", red: "#ff4066", orange: "#e6a23c" };
   var state = {};
   var view = null, viewLoading = null, shown = "", marksKey = "", resyncAt = 0, runLine = 0;
-  var ucsKey = null, logKey = "", tiltEdited = false;
+  var ucsKey = null, logKey = "", tiltEdited = false, axisEdited = false;
   var frame = 0, jmode = "hold", jspeed = 10, jstep = 1;
   try {
     frame = +localStorage.getItem("mill.frame") || 0;
@@ -127,13 +127,18 @@
 
   // --- инструмент, UCS ----------------------------------------------------------------------------
   $("tool-set").addEventListener("click", function () { send("tool", { length: +$("tool-len").value || 0 }); });
+  $("axis-set").addEventListener("click", function () {
+    send("tool_axis", { ax: +$("axis-x").value || 0, ay: +$("axis-y").value || 0 }).then(function () { axisEdited = false; });
+  });
+  ["axis-x", "axis-y"].forEach(function (id) { $(id).addEventListener("input", function () { axisEdited = true; }); });
   $("tilt-set").addEventListener("click", function () {
     send("tilt", { a: +$("tilt-a").value || 0, b: +$("tilt-b").value || 0 }).then(function () { tiltEdited = false; });
   });
   ["tilt-a", "tilt-b"].forEach(function (id) { $(id).addEventListener("input", function () { tiltEdited = true; }); });
   $("tilt-go").addEventListener("click", function () {
     var t = (state.machine || {}).tilt || [0, 0];
-    if (window.confirm("Повернуть фрезу на A " + t[0] + "°, B " + t[1] + "°?\nКончик останется на месте, фланец и шпиндель " +
+    var toolMode = (state.machine || {}).ucs_mode === "tool";
+    if (window.confirm((toolMode ? "Вернуть фрезу к углу нуля?" : "Повернуть фрезу на A " + t[0] + "°, B " + t[1] + "°?") + "\nКончик останется на месте, фланец и шпиндель " +
         "повернутся. Проверьте, что вокруг свободно.")) send("tilt_go");
   });
   document.addEventListener("click", function (e) {
@@ -261,19 +266,30 @@
       ((m.tool_len_mm || 0) === 0 ? " — кончик = фланец; задайте длину фрезы" : "");
     if (document.activeElement !== $("tool-len") && $("tool-len").value === "") $("tool-len").value = m.tool_len_mm || 0;
 
+    // ось фрезы к фланцу
+    var axv = m.tool_axis || [0, 0];
+    if (!axisEdited && document.activeElement !== $("axis-x") && document.activeElement !== $("axis-y")) {
+      $("axis-x").value = axv[0]; $("axis-y").value = axv[1];
+    }
     // угол фрезы
-    var tl = m.tilt || [0, 0], lvt = (m.live || {}).tilt;
+    var tl = m.tilt || [0, 0], lvt = (m.live || {}).tilt, toolMode = m.ucs_mode === "tool";
     if (!tiltEdited && document.activeElement !== $("tilt-a") && document.activeElement !== $("tilt-b")) {
       $("tilt-a").value = tl[0]; $("tilt-b").value = tl[1];
     }
-    $("tilt-here").disabled = !free || !m.ucs;
+    $("tilt-a").disabled = $("tilt-b").disabled = $("tilt-set").disabled = toolMode;
+    $("tilt-here").disabled = !free || !m.ucs || toolMode;
     $("tilt-go").disabled = !free || !m.ucs || !!chk;
+    $("tilt-go").textContent = toolMode ? "Вернуть угол нуля" : "Поставить под угол";
+    var lvturn = (m.live || {}).turn;
     $("tilt-info").textContent = !m.ucs ? "Угол считается от детали — сначала задайте UCS." :
+      toolMode ? "UCS «по фрезе»: программа идёт с тем углом, под которым фреза стояла в нуле" +
+        (lvturn != null ? " · сейчас повёрнута от него на " + fx(lvturn) + "°" : "") + "." :
       "Задано: A " + fx(tl[0]) + "°, B " + fx(tl[1]) + "°" + (tl[0] === 0 && tl[1] === 0 ? " (перпендикулярно)" : "") +
       (lvt ? " · сейчас: A " + fx(lvt[0]) + "°, B " + fx(lvt[1]) + "°" : "") + ". Программа идёт с заданным углом.";
 
     // UCS
-    setHtml($("ucs-info"), m.ucs ? '<span class="rs-tag ok">UCS' + (m.ucs_name ? ": " + esc(m.ucs_name) : "") + "</span> начало " +
+    setHtml($("ucs-info"), m.ucs ? '<span class="rs-tag ok">UCS' + (m.ucs_name ? ": " + esc(m.ucs_name) : "") + "</span> " +
+      (m.ucs_mode === "tool" ? "по фрезе, " : "по 3 точкам, ") + "начало " +
       xyz(m.ucs.slice(0, 3), 0) + " мм, углы " + xyz(m.ucs.slice(3), 1) + "°" : "UCS не задан");
     $("zero").textContent = m.ucs ? "X " + fx(m.zero[0]) + "  Y " + fx(m.zero[1]) + "  Z " + fx(m.zero[2]) + " мм в UCS" : "—";
     $("zero-here").disabled = !free || !m.ucs;
@@ -361,8 +377,14 @@
   loadList();
 
   // --- вкладки и мастер UCS -----------------------------------------------------------------------
-  var tab = "mill", wz = 0, wzTake = 0, wzTakeKey = "", wzComputed = "";
-  try { tab = localStorage.getItem("mill.tab") === "ucs" ? "ucs" : "mill"; wz = Math.min(4, +localStorage.getItem("mill.wz") || 0); } catch (e) { /* ничего */ }
+  var tab = "mill", wz = 0, wzTake = 0, wzTakeKey = "", wzComputed = "", wzMode = "tool";
+  try {
+    tab = localStorage.getItem("mill.tab") === "ucs" ? "ucs" : "mill";
+    wz = Math.min(4, +localStorage.getItem("mill.wz") || 0);
+    wzMode = localStorage.getItem("mill.wzmode") === "3pt" ? "3pt" : "tool";
+  } catch (e) { /* ничего */ }
+  function wzSteps() { return wzMode === "tool" ? [0, 1, 2, 4] : [0, 1, 2, 3, 4]; }
+  function wzMove(d) { var l = wzSteps(), i = l.indexOf(wz); setWz(l[Math.max(0, Math.min(l.length - 1, (i < 0 ? 0 : i) + d))]); }
   function setTab(t) {
     tab = t; save("mill.tab", t);
     document.body.classList.toggle("tab-ucs", t === "ucs");
@@ -375,11 +397,18 @@
     if (t) { setTab(t.getAttribute("data-tab")); return; }
     var w = e.target.closest("[data-wz]");
     if (w) setWz(+w.getAttribute("data-wz"));
+    var md = e.target.closest("[data-wzmode]");
+    if (md) {
+      wzMode = md.getAttribute("data-wzmode"); save("mill.wzmode", wzMode); wzComputed = "";
+      if (wzSteps().indexOf(wz) < 0) wz = 4;
+      setWz(wz);
+    }
   });
-  $("wz-back").addEventListener("click", function () { setWz(wz - 1); });
+  $("wz-back").addEventListener("click", function () { wzMove(-1); });
+  $("wz-recalc").addEventListener("click", function () { send(wzMode === "tool" ? "ucs_tool" : "ucs_compute"); });
   $("wz-next").addEventListener("click", function () {
     if (wz === 4) { setTab("mill"); return; }
-    setWz(wz + 1);
+    wzMove(1);
   });
   $("wz-take").addEventListener("click", function () {
     if (wz < 1 || wz > 3) return;
@@ -389,10 +418,12 @@
   });
   $("wz-tool-set").addEventListener("click", function () { send("tool", { length: +$("wz-tool-len").value || 0 }); });
   function ptsKey(m) { return JSON.stringify(m.points || []); }
-  function ucsFromPoints(m) {          // UCS посчитан из нынешних точек: 1 -- в нуле, 2 -- на оси X, 3 -- в плоскости XY
+  function ucsFromPoints(m) {          // UCS посчитан из нынешних точек: 1 -- в нуле, 2 -- на оси X (3 -- в плоскости XY)
     var u = m.ucs_points || [], e = 0.05;
-    return !!(m.ucs && u[0] && u[1] && u[2] && Math.abs(u[0][0]) < e && Math.abs(u[0][1]) < e && Math.abs(u[0][2]) < e &&
-      Math.abs(u[1][1]) < e && Math.abs(u[1][2]) < e && Math.abs(u[2][2]) < e);
+    var base = !!(m.ucs && u[0] && u[1] && Math.abs(u[0][0]) < e && Math.abs(u[0][1]) < e && Math.abs(u[0][2]) < e &&
+      Math.abs(u[1][1]) < e);
+    if (wzMode === "tool") return base && m.ucs_mode === "tool";
+    return base && m.ucs_mode === "3pt" && !!u[2] && Math.abs(u[1][2]) < e && Math.abs(u[2][2]) < e;
   }
 
   function vsub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
@@ -431,11 +462,26 @@
       '<path d="M0 0L10 5L0 10z" fill="#e8eaed"/></marker></defs>' +
       '<text x="226" y="188" fill="#ff4066" font-size="13" font-weight="700">+X</text>' +
       '<text x="14" y="26" fill="#4cc192" font-size="13" font-weight="700">+Y</text>' +
-      dot(1, 40, 170) + dot(2, 170, 170) + dot(3, 40, 70) +
+      dot(1, 40, 170) + dot(2, 170, 170) + (wzMode === "tool" ? "" : dot(3, 40, 70)) +
       '<text x="40" y="205" fill="#b9bfc8" font-size="11" text-anchor="middle">ноль</text>' +
       '<text x="105" y="160" fill="#b9bfc8" font-size="10" text-anchor="middle">10–30 см</text></svg>';
   }
 
+  var WZ_TOOL_TEXT = {
+    0: ["Фреза", "<p>В этом способе <b>длина фрезы и угол шпинделя на путь не влияют</b>: фреза всю программу стоит под тем же " +
+      "углом, что в нуле, и кончик идёт ровно туда, куда фланец.</p><span class=\"rs-muted\">Нужно одно: панель должна знать, " +
+      "куда смотрит фреза относительно фланца, — по ней считается ось Z детали. Соосный шпиндель — 0 и 0. На кронштейне под " +
+      "углом — задайте угол в блоке «Инструмент» на вкладке «Фрезеровка».</span>"],
+    1: ["Ноль — кончик фрезы в начало детали", "<p>Поставьте фрезу <b>под тем углом, под которым она будет резать</b> " +
+      "(обычно перпендикулярно поверхности), и подведите <b>кончик к углу детали</b>, до касания поверхности. Это X0 Y0 Z0, " +
+      "ось Z — против оси фрезы.</p><span class=\"rs-muted\">Джойстик справа, у детали — режим «шаг» 0.1 мм. Повороты делайте " +
+      "до касания, на пульте; потом только джойстиком (он не поворачивает).</span>"],
+    2: ["Точка 2 — вдоль края, +X", "<p>Отведите фрезу от детали, переведите " +
+      "<b>вдоль края детали</b> на 10–30 см <b>не поворачивая</b> и опустите до касания. Направление 0 → 2 станет <b>+X</b>, " +
+      "+Y — влево от него, если смотреть со стороны фрезы.</p><span class=\"rs-muted\">Высота точки 2 не важна для оси X, " +
+      "но если край «уходит» от фрезы больше чем на 2 мм, панель предупредит: фреза стоит не перпендикулярно детали.</span>"],
+    4: ["Итог", ""]
+  };
   var WZ_TEXT = [
     ["Инструмент", "<p>Сначала — <b>длина инструмента</b>: от фланца до кончика фрезы. Робот считает точку там, где кончик, " +
       "поэтому точки UCS снимаются кончиком.</p><span class=\"rs-muted\">Меняли фрезу или вылет — задайте длину и снимите точки заново.</span>"],
@@ -455,26 +501,35 @@
     var pts = m.points || [], have = pts.filter(Boolean).length;
     // точка запомнена -> дальше сам
     if (wzTake && pts[wzTake - 1] && JSON.stringify(pts[wzTake - 1]) !== wzTakeKey) {
-      var n = wzTake; wzTake = 0;
-      setTimeout(function () { setWz(n + 1); }, 0);
+      wzTake = 0;
+      setTimeout(function () { wzMove(1); }, 0);
     }
     // на «Итог»: UCS не из этих точек -- посчитать (один раз на набор точек)
-    if (wz === 4 && have === 3 && !ucsFromPoints(m) && wzComputed !== ptsKey(m)) {
-      wzComputed = ptsKey(m);
-      send("ucs_compute");
+    var enough = wzMode === "tool" ? !!(pts[0] && pts[1]) : have === 3;
+    if (wz === 4 && enough && !ucsFromPoints(m) && wzComputed !== wzMode + ptsKey(m)) {
+      wzComputed = wzMode + ptsKey(m);
+      send(wzMode === "tool" ? "ucs_tool" : "ucs_compute");
     }
     $("wz-steps").querySelectorAll("button").forEach(function (b) {
       var k = +b.getAttribute("data-wz");
-      var done = k === 0 ? (m.tool_len_mm || 0) > 0 : k <= 3 ? !!pts[k - 1] : !!m.ucs;
-      b.className = (k === wz ? "cur" : "") + (done ? " done" : "");
+      var done = k === 0 ? (wzMode === "tool" || (m.tool_len_mm || 0) > 0) : k <= 3 ? !!pts[k - 1] : ucsFromPoints(m);
+      b.className = (k === wz ? "cur" : "") + (done ? " done" : "") + (wzSteps().indexOf(k) < 0 ? " hide" : "");
+      var lab = b.lastChild;
+      if (k === 0) lab.textContent = wzMode === "tool" ? "Фреза" : "Инструмент";
+      if (k === 4) b.querySelector("i").textContent = wzMode === "tool" ? "3" : "4";
     });
     setHtml($("wz-pic"), wzPic(wz, m));
-    $("wz-title").textContent = WZ_TEXT[wz][0];
-    setHtml($("wz-text"), WZ_TEXT[wz][1]);
+    var tx = (wzMode === "tool" ? WZ_TOOL_TEXT : WZ_TEXT)[wz];
+    $("wz-title").textContent = tx[0];
+    setHtml($("wz-text"), tx[1]);
+    $("wz-mode").querySelectorAll("button").forEach(function (b) { b.classList.toggle("on", b.getAttribute("data-wzmode") === wzMode); });
+    $("wz-mode-note").textContent = wzMode === "tool" ? "фреза держит угол, под которым её поставили; длина не нужна" :
+      "фреза — перпендикулярно плоскости трёх точек (или под углом A/B); нужна длина";
     $("wz-p0").classList.toggle("on", wz === 0);
     $("wz-pt").classList.toggle("on", wz >= 1 && wz <= 3);
     $("wz-p4").classList.toggle("on", wz === 4);
     $("wz-back").disabled = wz === 0;
+    $("wz-p0").style.display = wzMode === "tool" ? "none" : "";
     $("wz-take").style.display = wz >= 1 && wz <= 3 ? "" : "none";
     $("wz-take").textContent = "Запомнить точку " + wz;
     $("wz-take").disabled = !free;
@@ -496,6 +551,27 @@
       setHtml($("wz-pt-info"), h);
     } else {
       var r = "";
+      if (wzMode === "tool") {
+        if (!(pts[0] && pts[1])) r = '<span class="wz-warn">Не хватает точек: ' + [1, 2].filter(function (k) { return !pts[k - 1]; }).join(", ") + ".</span>";
+        else {
+          var dv = vsub(pts[1], pts[0]), dd = vlen(dv), up = (m.ucs_points || [])[1];
+          var off = up && ucsFromPoints(m) ? up[2] : null;
+          r = '<table class="wz-res"><tr><td>0 → 2 (ось X)</td><td><b>' + fx(dd / 10, 1) + ' см</b></td><td class="' +
+            (dd >= 100 ? "wz-ok" : dd >= 40 ? "wz-warn" : "wz-bad") + '">' + (dd >= 100 ? "хорошо" : "близко — ось неточная, лучше 10–30 см") + "</td></tr>" +
+            (off != null ? "<tr><td>Точка 2 по оси фрезы</td><td><b>" + fx(off, 1) + ' мм</b></td><td class="' +
+              (Math.abs(off) <= 2 ? "wz-ok" : "wz-warn") + '">' + (Math.abs(off) <= 2 ? "край поперёк фрезы" :
+              "край не поперёк фрезы — фреза не перпендикулярна детали?") + "</td></tr>" : "") +
+            "<tr><td>Ось фрезы к фланцу</td><td><b>" + fx((m.tool_axis || [0, 0])[0], 0) + "°, " + fx((m.tool_axis || [0, 0])[1], 0) +
+            '°</b></td><td class="rs-muted">' + ((m.tool_axis || [0, 0]).every(function (v) { return !v; }) ? "соосно" : "кронштейн") + "</td></tr></table>";
+          r += ucsFromPoints(m) ? '<div><span class="rs-tag ok">UCS' + (m.ucs_name ? ": " + esc(m.ucs_name) : " по фрезе") +
+            "</span> Ноль — в точке 1, фреза всю программу под углом, как там.</div>" +
+            '<div class="rs-muted">Сохраните под именем, чтобы потом загрузить без снятия точек.</div>' :
+            '<span class="wz-warn">UCS ещё не посчитан — «Посчитать заново».</span>';
+        }
+        setHtml($("wz-res"), r);
+        $("wz-recalc").disabled = !(pts[0] && pts[1]);
+        return;
+      }
       if (have < 3) r = '<span class="wz-warn">Не хватает точек: ' + [1, 2, 3].filter(function (k) { return !pts[k - 1]; }).join(", ") + ".</span>";
       else {
         var a = vsub(pts[1], pts[0]), b = vsub(pts[2], pts[0]), d12 = vlen(a), d13 = vlen(b);

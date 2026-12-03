@@ -238,6 +238,57 @@ class MachineTest(unittest.TestCase):
             self.assertAlmostEqual(SR.rotation_diff_deg(p, b), whole * (1 - t), places=4)
         self.assertEqual(SR._lerp_pose(a, (5, 5, 5, *a[3:]), 0.5)[3:], a[3:])   # та же ориентация -- те же углы
 
+    # --- UCS «по фрезе» -------------------------------------------------------------------------------
+    def tool_ucs(self, rpy, p1, p2):
+        self.arm.p[:3] = p1
+        self.arm.p[3:] = rpy
+        self.m.tick()
+        self.m.command("ucs_point", n=1)
+        self.arm.p[:3] = p2
+        self.m.tick()
+        self.m.command("ucs_point", n=2)
+        self.m.command("ucs_tool")
+
+    def test_ucs_from_the_cutter_horizontal_tool(self):
+        from rawshan.processes.milling import ucs as U
+        rpy = (92.6, -82.0, -82.5)                              # фреза почти горизонтально (вертикальная деталь)
+        fz = U.rot(*rpy)[:, 2]
+        side = np.cross(fz, [0, 0, 1.0])
+        p1 = np.array([500.0, 100.0, 300.0])
+        self.tool_ucs(rpy, p1, p1 + 150 * side / np.linalg.norm(side))
+        u = self.m.ucs
+        np.testing.assert_allclose(U.rot(*u[3:6])[:, 2], -fz, atol=1e-6)          # Z против фрезы
+        self.assertEqual(self.m.snapshot()["ucs_mode"], "tool")
+        np.testing.assert_allclose(U.to_ucs(u, self.m.points[0]), [0, 0, 0], atol=1e-3)
+        self.assertEqual(self.m._tool_rpy(self.arm.p), tuple(self.m.fixed_rpy))   # программа -- с углом нуля
+        with self.assertRaises(RuntimeError):
+            self.m.command("tilt", a=5, b=0)
+        self.m.command("ucs_save", ucs="стена")
+        self.m.fixed_rpy = None
+        self.m.command("ucs_load", ucs="стена")
+        self.assertIsNotNone(self.m.fixed_rpy)
+
+    def test_ucs_from_the_cutter_on_a_bracket(self):
+        from rawshan.processes.milling import ucs as U
+        self.m.command("tool_axis", ax=0, ay=90)                 # фреза по X фланца
+        rpy = (180.0, 0.0, 0.0)
+        p1 = np.array([400.0, 0.0, 200.0])
+        fx_ = U.rot(*rpy)[:, 0]
+        self.tool_ucs(rpy, p1, p1 + [0, 120.0, 0])
+        np.testing.assert_allclose(U.rot(*self.m.ucs[3:6])[:, 2], -fx_, atol=1e-6)
+
+    def test_ucs_from_the_cutter_runs_with_fixed_angle(self):
+        rpy = (170.0, 5.0, 30.0)
+        p1 = np.array([450.0, 50.0, 100.0])
+        self.tool_ucs(rpy, p1, p1 + [100.0, 10.0, 0.0])
+        self.m.command("program", program="sq.nc")
+        self.m.command("check")
+        self.assertTrue(self.ticks(lambda: self.m.check is not None, 30), self.last())
+        self.m.command("run", lift=10)
+        for cmd in self.m.job["cmds"]:
+            np.testing.assert_allclose(cmd["to"][3:6], rpy, atol=1e-3)
+        self.m.command("stop")
+
     def test_unknown_command(self):
         with self.assertRaises(RuntimeError):
             self.m.command("format_disk")

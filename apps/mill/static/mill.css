@@ -146,3 +146,5 @@ table.wz-res { border-collapse: collapse; margin: 4px 0 6px; }
 table.wz-res td { padding: 4px 12px 4px 0; font-size: 14px; color: var(--text2); }
 table.wz-res td b { color: #fff; font-variant-numeric: tabular-nums; }
 .wz-ok { color: var(--green); } .wz-warn { color: var(--orange); } .wz-bad { color: var(--red); }
+.wz-mode { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.wz-steps button.hide { display: none; }
