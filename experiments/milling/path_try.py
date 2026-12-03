@@ -5,7 +5,7 @@ r"""Фрезеровка: проба движения «траекторией �
 идёт без остановок. Скрипт проверяет это на простых фигурах В ВОЗДУХЕ и пишет, что получилось.
 
 РУКА ДВИГАЕТСЯ. Фигуры строятся от текущей позы, в горизонтальной плоскости базы, ориентация не меняется:
-    зона: X от 0 до +50 мм, Y от -25 до +50 мм от текущего положения, Z тот же.
+    зона: X от -15 до +50 мм, Y от -25 до +50 мм от текущего положения, Z тот же.
 Поставьте руку джогом в свободное место (над столом не ниже 5 см), рука на аварийной кнопке.
 
 Запуск из корня репо, сервер Rawshan ЗАКРЫТЬ (два клиента на один контроллер нельзя):
@@ -159,17 +159,6 @@ def track_progress():
     return (float(pr[0]) if pr else 0.0), (int(float(pr[1])) if len(pr) > 1 else -1)
 
 
-def waypoint_progress(n):
-    def f():
-        r = call(cps.HRIF_ReadCurWaypointID, BOX, RBT, what="ReadCurWaypointID")
-        try:
-            k = int(float(r[0]))
-        except (ValueError, IndexError):
-            k = -1
-        return (max(k, 0) / n if n else 0.0), k
-    return f
-
-
 def watch(t0, p0, L, events, progress):
     """Poll progress / state / pose until the arm is back in StandBy after moving."""
     log, todo, t_start, still = [], sorted(events, key=lambda e: e[0]), None, None
@@ -202,33 +191,130 @@ def watch(t0, p0, L, events, progress):
     return log, t_start
 
 
-def run_movel(title, corners, radius):
-    """Обычные MoveL на каждую вершину, отправленные ПОДРЯД, не дожидаясь прихода, со скруглением radius:
-    примет ли контроллер очередь и пройдёт ли без остановок (вариант 2)."""
+def arc_pts(a, b, c, step=1.0):
+    """Дуга через три точки a -> b -> c (как MoveC) -- точки не реже step мм, для сравнения с фигурой."""
+    (ax, ay), (bx, by), (cx, cy) = a, b, c
+    d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    ux = ((ax * ax + ay * ay) * (by - cy) + (bx * bx + by * by) * (cy - ay) + (cx * cx + cy * cy) * (ay - by)) / d
+    uy = ((ax * ax + ay * ay) * (cx - bx) + (bx * bx + by * by) * (ax - cx) + (cx * cx + cy * cy) * (bx - ax)) / d
+    r = math.hypot(ax - ux, ay - uy)
+    ta, tb, tc = (math.atan2(y - uy, x - ux) for x, y in (a, b, c))
+    ccw = (tb - ta) % (2 * math.pi) < (tc - ta) % (2 * math.pi)      # b лежит на пути от a к c против часовой
+    sweep = (tc - ta) % (2 * math.pi) if ccw else -((ta - tc) % (2 * math.pi))
+    n = max(4, int(math.ceil(abs(sweep) * r / step)))
+    return [(ux + r * math.cos(ta + sweep * k / n), uy + r * math.sin(ta + sweep * k / n)) for k in range(1, n + 1)]
+
+
+def lines(xy):
+    """Ломаная -> команды MoveL на каждую вершину после первой."""
+    return [dict(kind="L", to=q) for q in xy[1:]]
+
+
+def run_queue(title, items, radius, events=()):
+    """Команды MoveL / MoveC в ОЧЕРЕДИ контроллера: шлём, пока принимает, остальное подкладываем по ходу.
+    items: [dict(kind="L", to=(x, y)) | dict(kind="C", via=(x, y), to=(x, y))] от текущей позы.
+    Показывает: сколько команд контроллер держит наперёд, есть ли остановки, точность, пауза / СТОП."""
     code, txt = fsm()
     if code != STANDBY:
         print(f"робот не готов: состояние {code} {txt}")
         return
     p0, j0 = pose(), joints()
-    L = length(corners)
-    print(f"\n=== {title}: {len(corners) - 1} команд MoveL подряд, путь {L:.0f} мм, radius {radius} мм, "
-          f"vel {P['vel']} acc {P['acc']} ===")
+    n = len(items)
+    fig, cur = [(0.0, 0.0)], (0.0, 0.0)
+    for it in items:
+        fig += arc_pts(cur, it["via"], it["to"]) if it["kind"] == "C" else [tuple(it["to"])]
+        cur = tuple(it["to"])
+    L = length(fig)
+    kinds = "".join(it["kind"] for it in items)
+    print(f"\n=== {title}: {n} команд ({kinds.count('L')} MoveL, {kinds.count('C')} MoveC), путь {L:.0f} мм, "
+          f"radius {radius} мм, vel {P['vel']} acc {P['acc']} ===")
     if input("  Enter -- ПОЕХАЛИ (рука на аварийной кнопке), n -- отмена: ").strip().lower() == "n":
         return
+
+    def full(q):
+        return [p0[0] + q[0], p0[1] + q[1], p0[2], *p0[3:6]]
+
     t0 = time.monotonic()
-    sent = []
-    for k, (x, y) in enumerate(corners[1:], 1):
-        pt = [p0[0] + x, p0[1] + y, p0[2], *p0[3:6]]
-        r = radius if k < len(corners) - 1 else 0.0          # последняя -- с остановкой
-        n = cps.HRIF_MoveL(BOX, RBT, pt, j0, TCP, UCS, P["vel"], P["acc"], r, 0, 0, 0, str(k))
-        sent.append((k, n, round(time.monotonic() - t0, 3)))
-        if n != 0:
-            err = []
-            cps.HRIF_GetErrorCodeStr(BOX, n, err)
-            print(f"  команда {k} НЕ принята: код {n} {err[0] if err else ''}")
-    print("  отправка:", ", ".join(f"№{k} {'ок' if n == 0 else 'код ' + str(n)} за {t:.2f} с" for k, n, t in sent))
-    log, t_start = watch(t0, p0, L, (), progress=waypoint_progress(len(corners) - 1))
-    report(title, corners, p0, radius, log, t_start, 0.0, 0.0, [("movel", sent)])
+    log, todo, t_start, still = [], sorted(events, key=lambda e: e[0]), None, None
+    k, prev, rej, first_rej, ahead, stopped, rej_since = 0, (0.0, 0.0), 0, None, 0, None, None
+    try:
+        while True:
+            now = time.monotonic() - t0
+            # 1) подложить команды, пока контроллер их принимает
+            while k < n and stopped is None:
+                it = items[k]
+                r = radius if k < n - 1 else 0.0              # последняя -- с остановкой
+                if it["kind"] == "L":
+                    ret = cps.HRIF_MoveL(BOX, RBT, full(it["to"]), j0, TCP, UCS, P["vel"], P["acc"], r,
+                                         0, 0, 0, str(k + 1))
+                else:   # fixedPosure 1 (ориентация везде одна и та же -- смысл флага тут не важен), 1 = дуга
+                    ret = cps.HRIF_MoveC(BOX, RBT, full(prev), full(it["via"]), full(it["to"]), 1, 1, 0,
+                                         P["vel"], P["acc"], r, TCP, UCS, str(k + 1))
+                if ret != 0:
+                    rej += 1
+                    if first_rej is None:
+                        err = []
+                        cps.HRIF_GetErrorCodeStr(BOX, ret, err)
+                        first_rej = (k + 1, ret, err[0] if err else "", round(now, 2))
+                        print(f"  [{now:6.2f} с] команда {k + 1} не принята: код {ret} {first_rej[2]} "
+                              f"-- буду подкладывать по ходу")
+                    rej_since = rej_since if rej_since is not None else now
+                    break
+                rej_since = None
+                prev = tuple(it["to"])
+                k += 1
+            # 2) где рука
+            r_id = call(cps.HRIF_ReadCurWaypointID, BOX, RBT, what="ReadCurWaypointID")
+            try:
+                cid = int(float(r_id[0]))
+            except (ValueError, IndexError):
+                cid = -1
+            ahead = max(ahead, k - max(cid, 0))
+            code, _ = fsm()
+            p = pose()
+            frac = max(cid, 0) / n
+            log.append(dict(t=round(now, 3), frac=frac, idx=cid, sent=k, fsm=code, pose=[round(v, 3) for v in p]))
+            if t_start is None and (math.dist(p[:3], p0[:3]) > 0.2 or cid >= 2):
+                t_start = now
+            while todo and frac >= todo[0][0] and stopped is None:
+                _, fn, what = todo.pop(0)
+                print(f"  [{now:6.2f} с, команда {cid}/{n}] {what}")
+                fn()
+                log.append(dict(t=round(time.monotonic() - t0, 3), event=what))
+                if fn is stop:
+                    stopped = (time.monotonic() - t0, pose())
+            # 3) конец
+            still = (still if still is not None else now) if code == STANDBY else None
+            if stopped is not None:
+                if time.monotonic() - t0 - stopped[0] > 3.0:          # 3 с после СТОП: поехала ли дальше?
+                    q = pose()
+                    print(f"     после СТОП за 3 с рука сдвинулась на {math.dist(stopped[1][:3], q[:3]):.2f} мм "
+                          f"(0 -- очередь очищена), состояние {fsm()}")
+                    break
+            elif k >= n and still is not None and now - still >= 0.4 and t_start is not None:
+                break
+            if stopped is None and rej_since is not None and now - rej_since > 30:
+                print("  команды не принимаются 30 с -- СТОП")
+                cps.HRIF_GrpStop(BOX, RBT)
+                break
+            if stopped is None and k < n and still is not None and now - still >= 1.0 and rej_since is not None:
+                print(f"  рука стоит, а команда {k + 1} всё не принимается (код {first_rej[1] if first_rej else '?'})"
+                      " -- это не переполнение очереди, СТОП")
+                cps.HRIF_GrpStop(BOX, RBT)
+                break
+            if now > L / P["vel"] * 4 + 60:
+                print("  слишком долго -- СТОП")
+                cps.HRIF_GrpStop(BOX, RBT)
+                break
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        cps.HRIF_GrpStop(BOX, RBT)
+        print("  Ctrl+C -- СТОП")
+    print(f"  очередь: отправлено {k} из {n}; наперёд контроллер держал до {ahead} команд; "
+          + (f"первый отказ на команде {first_rej[0]} (код {first_rej[1]} {first_rej[2]}), отказов всего {rej}"
+             if first_rej else "отказов не было -- все команды приняты"))
+    report(title, fig, p0, radius, log, t_start, 0.0, 0.0, [("queue", dict(n=n, sent=k, ahead=ahead,
+                                                                             first_reject=first_rej, rejects=rej))])
 
 
 def report(title, xy, p0, radius, log, t_start, t_push, t_calc, seen):
@@ -313,6 +399,11 @@ def stop():
     cps.HRIF_GrpStop(BOX, RBT)
 
 
+# окружность R25 с центром (25, 0) двумя дугами; «стадион» 25 x 25 с полукругами R12.5 по бокам
+STADIUM_CIRCLE = [dict(kind="C", via=(25, 25), to=(50, 0)), dict(kind="C", via=(25, -25), to=(0, 0))]
+STADIUM = [dict(kind="L", to=(25, 0)), dict(kind="C", via=(37.5, 12.5), to=(25, 25)),
+           dict(kind="L", to=(0, 25)), dict(kind="C", via=(-12.5, 12.5), to=(0, 0))]
+
 MENU = [
     ("квадрат 50 мм, radius минимальный (углы почти точно)", lambda: run("квадрат r=0", square(), 0.0)),
     ("квадрат 50 мм, radius 2 мм (углы скруглены)", lambda: run("квадрат r=2", square(), 2.0)),
@@ -327,7 +418,17 @@ MENU = [
     ("окружность, СТОП на 50 % (GrpStop)", lambda: run("окружность стоп", circle(), 0.0, [(0.5, stop, "СТОП")])),
     ("прямая 50 мм по X одним путём (точки через 1 мм)", lambda: run("прямая", dense([(0, 0), (50, 0)]), 0.0)),
     ("квадрат: 4 MoveL подряд без ожидания, radius 1 мм (вариант 2)",
-     lambda: run_movel("квадрат MoveL r=1", [(0, 0), (50, 0), (50, 50), (0, 50), (0, 0)], 1.0)),
+     lambda: run_queue("квадрат MoveL r=1", lines([(0, 0), (50, 0), (50, 50), (0, 50), (0, 0)]), 1.0)),
+    ("окружность R25 из 158 MoveL подряд (отрезки 1 мм), radius 0.3 мм",
+     lambda: run_queue("окружность MoveL", lines(circle()), 0.3)),
+    ("окружность R25 из двух дуг MoveC, radius 0.3 мм",
+     lambda: run_queue("окружность MoveC", STADIUM_CIRCLE, 0.3)),
+    ("«стадион»: прямая + дуга MoveC + прямая + дуга (стыки прямая-дуга), radius 0.5 мм",
+     lambda: run_queue("стадион MoveL+MoveC", STADIUM, 0.5)),
+    ("окружность из MoveL, пауза на 40 % (GrpInterrupt), 2 с, продолжить",
+     lambda: run_queue("окружность MoveL пауза", lines(circle()), 0.3, [(0.4, pause_continue, "пауза")])),
+    ("окружность из MoveL, СТОП на 50 % -- очищается ли очередь",
+     lambda: run_queue("окружность MoveL стоп", lines(circle()), 0.3, [(0.5, stop, "СТОП")])),
 ]
 
 
@@ -343,7 +444,7 @@ def main():
         cps.HRIF_DisConnect(BOX)
         return
     print("связь есть. Состояние:", fsm(), "\nпоза:", fmt(pose()), "\nсуставы:", fmt(joints()))
-    print("Фигуры от текущей позы: X 0..+50, Y -25..+50 мм, Z тот же. Проверьте, что там свободно.")
+    print("Фигуры от текущей позы: X -15..+50, Y -25..+50 мм, Z тот же. Проверьте, что там свободно.")
     try:
         while True:
             print()
