@@ -147,16 +147,36 @@ def run(title, xy, radius, events=()):
     if input("  Enter -- ПОЕХАЛИ (рука на аварийной кнопке), n -- отмена: ").strip().lower() == "n":
         cleanup(name)
         return
-    log, todo = [], sorted(events, key=lambda e: e[0])
     t0 = time.monotonic()
     do(cps.HRIF_MovePathL, BOX, RBT, name, what="MovePathL")
-    t_start = None
+    log, t_start = watch(t0, p0, L, events, progress=track_progress)
+    report(title, xy, p0, radius, log, t_start, t_push, t_calc, seen)
+    cleanup(name)
+
+
+def track_progress():
+    pr = call(cps.HRIF_ReadTrackProcess, BOX, RBT, what="ReadTrackProcess")
+    return (float(pr[0]) if pr else 0.0), (int(float(pr[1])) if len(pr) > 1 else -1)
+
+
+def waypoint_progress(n):
+    def f():
+        r = call(cps.HRIF_ReadCurWaypointID, BOX, RBT, what="ReadCurWaypointID")
+        try:
+            k = int(float(r[0]))
+        except (ValueError, IndexError):
+            k = -1
+        return (max(k, 0) / n if n else 0.0), k
+    return f
+
+
+def watch(t0, p0, L, events, progress):
+    """Poll progress / state / pose until the arm is back in StandBy after moving."""
+    log, todo, t_start, still = [], sorted(events, key=lambda e: e[0]), None, None
     try:
         while True:
             now = time.monotonic() - t0
-            pr = call(cps.HRIF_ReadTrackProcess, BOX, RBT, what="ReadTrackProcess")
-            frac = float(pr[0]) if pr else 0.0
-            idx = int(float(pr[1])) if len(pr) > 1 else -1
+            frac, idx = progress()
             code, _ = fsm()
             p = pose()
             log.append(dict(t=round(now, 3), frac=frac, idx=idx, fsm=code, pose=[round(v, 3) for v in p]))
@@ -167,7 +187,9 @@ def run(title, xy, radius, events=()):
                 print(f"  [{now:6.2f} с, {frac * 100:4.0f} %] {what}")
                 fn()
                 log.append(dict(t=round(time.monotonic() - t0, 3), event=what))
-            if now > 2.0 and code == STANDBY and (frac > 0.999 or t_start is not None):
+            # конец: StandBy держится 0,4 с (между командами MoveL он может мелькнуть на миг)
+            still = (still if still is not None else now) if code == STANDBY else None
+            if now > 2.0 and still is not None and now - still >= 0.4 and (frac > 0.999 or t_start is not None):
                 break
             if now > L / P["vel"] * 4 + 60:
                 print("  слишком долго -- СТОП")
@@ -177,8 +199,36 @@ def run(title, xy, radius, events=()):
     except KeyboardInterrupt:
         cps.HRIF_GrpStop(BOX, RBT)
         print("  Ctrl+C -- СТОП")
-    report(title, xy, p0, radius, log, t_start, t_push, t_calc, seen)
-    cleanup(name)
+    return log, t_start
+
+
+def run_movel(title, corners, radius):
+    """Обычные MoveL на каждую вершину, отправленные ПОДРЯД, не дожидаясь прихода, со скруглением radius:
+    примет ли контроллер очередь и пройдёт ли без остановок (вариант 2)."""
+    code, txt = fsm()
+    if code != STANDBY:
+        print(f"робот не готов: состояние {code} {txt}")
+        return
+    p0, j0 = pose(), joints()
+    L = length(corners)
+    print(f"\n=== {title}: {len(corners) - 1} команд MoveL подряд, путь {L:.0f} мм, radius {radius} мм, "
+          f"vel {P['vel']} acc {P['acc']} ===")
+    if input("  Enter -- ПОЕХАЛИ (рука на аварийной кнопке), n -- отмена: ").strip().lower() == "n":
+        return
+    t0 = time.monotonic()
+    sent = []
+    for k, (x, y) in enumerate(corners[1:], 1):
+        pt = [p0[0] + x, p0[1] + y, p0[2], *p0[3:6]]
+        r = radius if k < len(corners) - 1 else 0.0          # последняя -- с остановкой
+        n = cps.HRIF_MoveL(BOX, RBT, pt, j0, TCP, UCS, P["vel"], P["acc"], r, 0, 0, 0, str(k))
+        sent.append((k, n, round(time.monotonic() - t0, 3)))
+        if n != 0:
+            err = []
+            cps.HRIF_GetErrorCodeStr(BOX, n, err)
+            print(f"  команда {k} НЕ принята: код {n} {err[0] if err else ''}")
+    print("  отправка:", ", ".join(f"№{k} {'ок' if n == 0 else 'код ' + str(n)} за {t:.2f} с" for k, n, t in sent))
+    log, t_start = watch(t0, p0, L, (), progress=waypoint_progress(len(corners) - 1))
+    report(title, corners, p0, radius, log, t_start, 0.0, 0.0, [("movel", sent)])
 
 
 def report(title, xy, p0, radius, log, t_start, t_push, t_calc, seen):
@@ -275,6 +325,9 @@ MENU = [
     ("окружность, пауза на 40 % (GrpInterrupt), 2 с, продолжить (GrpContinue)",
      lambda: run("окружность пауза", circle(), 0.0, [(0.4, pause_continue, "пауза")])),
     ("окружность, СТОП на 50 % (GrpStop)", lambda: run("окружность стоп", circle(), 0.0, [(0.5, stop, "СТОП")])),
+    ("прямая 50 мм по X одним путём (точки через 1 мм)", lambda: run("прямая", dense([(0, 0), (50, 0)]), 0.0)),
+    ("квадрат: 4 MoveL подряд без ожидания, radius 1 мм (вариант 2)",
+     lambda: run_movel("квадрат MoveL r=1", [(0, 0), (50, 0), (50, 50), (0, 50), (0, 0)], 1.0)),
 ]
 
 
@@ -296,12 +349,12 @@ def main():
             print()
             for i, (t, _) in enumerate(MENU, 1):
                 print(f"{i} -- {t}")
-            print(f"9 -- параметры (сейчас vel {P['vel']} мм/с, acc {P['acc']}, jerk {P['jerk']}, "
+            print(f"p -- параметры (сейчас vel {P['vel']} мм/с, acc {P['acc']}, jerk {P['jerk']}, "
                   f"radius вместо 0: {P['rmin']} мм)   0 -- выход")
             c = input("> ").strip()
             if c == "0":
                 break
-            if c == "9":
+            if c.lower() in ("p", "р"):
                 for k in ("vel", "acc", "jerk", "rmin"):
                     s = input(f"  {k} [{P[k]}]: ").strip()
                     if s:
