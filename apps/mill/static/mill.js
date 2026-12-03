@@ -383,7 +383,7 @@
     wz = Math.min(4, +localStorage.getItem("mill.wz") || 0);
     wzMode = localStorage.getItem("mill.wzmode") === "3pt" ? "3pt" : "tool";
   } catch (e) { /* ничего */ }
-  function wzSteps() { return wzMode === "tool" ? [0, 1, 2, 4] : [0, 1, 2, 3, 4]; }
+  function wzSteps() { return [0, 1, 2, 3, 4]; }
   function wzMove(d) { var l = wzSteps(), i = l.indexOf(wz); setWz(l[Math.max(0, Math.min(l.length - 1, (i < 0 ? 0 : i) + d))]); }
   function setTab(t) {
     tab = t; save("mill.tab", t);
@@ -422,7 +422,7 @@
     var u = m.ucs_points || [], e = 0.05;
     var base = !!(m.ucs && u[0] && u[1] && Math.abs(u[0][0]) < e && Math.abs(u[0][1]) < e && Math.abs(u[0][2]) < e &&
       Math.abs(u[1][1]) < e);
-    if (wzMode === "tool") return base && m.ucs_mode === "tool";
+    if (wzMode === "tool") return base && m.ucs_mode === "tool" && !!u[2] && u[2][1] > 0;
     return base && m.ucs_mode === "3pt" && !!u[2] && Math.abs(u[1][2]) < e && Math.abs(u[2][2]) < e;
   }
 
@@ -462,7 +462,7 @@
       '<path d="M0 0L10 5L0 10z" fill="#e8eaed"/></marker></defs>' +
       '<text x="226" y="188" fill="#ff4066" font-size="13" font-weight="700">+X</text>' +
       '<text x="14" y="26" fill="#4cc192" font-size="13" font-weight="700">+Y</text>' +
-      dot(1, 40, 170) + dot(2, 170, 170) + (wzMode === "tool" ? "" : dot(3, 40, 70)) +
+      dot(1, 40, 170) + dot(2, 170, 170) + dot(3, 40, 70) +
       '<text x="40" y="205" fill="#b9bfc8" font-size="11" text-anchor="middle">ноль</text>' +
       '<text x="105" y="160" fill="#b9bfc8" font-size="10" text-anchor="middle">10–30 см</text></svg>';
   }
@@ -480,6 +480,10 @@
       "<b>вдоль края детали</b> на 10–30 см <b>не поворачивая</b> и опустите до касания. Направление 0 → 2 станет <b>+X</b>, " +
       "+Y — влево от него, если смотреть со стороны фрезы.</p><span class=\"rs-muted\">Высота точки 2 не важна для оси X, " +
       "но если край «уходит» от фрезы больше чем на 2 мм, панель предупредит: фреза стоит не перпендикулярно детали.</span>"],
+    3: ["Точка 3 — вдоль другого края, +Y", "<p>Так же, <b>не поворачивая</b>, переведите фрезу вдоль <b>другого края</b> " +
+      "детали на 10–30 см и коснитесь. Направление 0 → 3 станет <b>+Y</b>.</p><span class=\"rs-muted\">Если смотреть со " +
+      "стороны фрезы, точка 3 должна быть слева от направления 0 → 2 (против часовой стрелки). Справа — панель не примет: " +
+      "деталь вырезалась бы зеркально; тогда поменяйте края местами или возьмите ноль в другом углу.</span>"],
     4: ["Итог", ""]
   };
   var WZ_TEXT = [
@@ -505,7 +509,7 @@
       setTimeout(function () { wzMove(1); }, 0);
     }
     // на «Итог»: UCS не из этих точек -- посчитать (один раз на набор точек)
-    var enough = wzMode === "tool" ? !!(pts[0] && pts[1]) : have === 3;
+    var enough = have === 3;
     if (wz === 4 && enough && !ucsFromPoints(m) && wzComputed !== wzMode + ptsKey(m)) {
       wzComputed = wzMode + ptsKey(m);
       send(wzMode === "tool" ? "ucs_tool" : "ucs_compute");
@@ -516,7 +520,6 @@
       b.className = (k === wz ? "cur" : "") + (done ? " done" : "") + (wzSteps().indexOf(k) < 0 ? " hide" : "");
       var lab = b.lastChild;
       if (k === 0) lab.textContent = wzMode === "tool" ? "Фреза" : "Инструмент";
-      if (k === 4) b.querySelector("i").textContent = wzMode === "tool" ? "3" : "4";
     });
     setHtml($("wz-pic"), wzPic(wz, m));
     var tx = (wzMode === "tool" ? WZ_TOOL_TEXT : WZ_TEXT)[wz];
@@ -552,12 +555,18 @@
     } else {
       var r = "";
       if (wzMode === "tool") {
-        if (!(pts[0] && pts[1])) r = '<span class="wz-warn">Не хватает точек: ' + [1, 2].filter(function (k) { return !pts[k - 1]; }).join(", ") + ".</span>";
+        if (have < 3) r = '<span class="wz-warn">Не хватает точек: ' + [1, 2, 3].filter(function (k) { return !pts[k - 1]; }).join(", ") + ".</span>";
         else {
           var dv = vsub(pts[1], pts[0]), dd = vlen(dv), up = (m.ucs_points || [])[1];
-          var off = up && ucsFromPoints(m) ? up[2] : null;
+          var off = up && ucsFromPoints(m) ? up[2] : null, u3 = (m.ucs_points || [])[2];
+          var d3 = vlen(vsub(pts[2], pts[0])), skew = u3 && ucsFromPoints(m) ? deg(Math.atan2(Math.abs(u3[0]), u3[1])) : null;
           r = '<table class="wz-res"><tr><td>0 → 2 (ось X)</td><td><b>' + fx(dd / 10, 1) + ' см</b></td><td class="' +
             (dd >= 100 ? "wz-ok" : dd >= 40 ? "wz-warn" : "wz-bad") + '">' + (dd >= 100 ? "хорошо" : "близко — ось неточная, лучше 10–30 см") + "</td></tr>" +
+            "<tr><td>0 → 3 (ось Y)</td><td><b>" + fx(d3 / 10, 1) + ' см</b></td><td class="' +
+            (d3 >= 100 ? "wz-ok" : d3 >= 40 ? "wz-warn" : "wz-bad") + '">' + (d3 >= 100 ? "хорошо" : "близко — лучше 10–30 см") + "</td></tr>" +
+            (skew != null ? "<tr><td>Край 0→3 от оси Y</td><td><b>" + fx(skew, 1) + '°</b></td><td class="' +
+              (skew <= 3 ? "wz-ok" : "wz-warn") + '">' + (skew <= 3 ? "края под прямым углом" :
+              "X — точно по 0→2, Y — перпендикулярно ему") + "</td></tr>" : "") +
             (off != null ? "<tr><td>Точка 2 по оси фрезы</td><td><b>" + fx(off, 1) + ' мм</b></td><td class="' +
               (Math.abs(off) <= 2 ? "wz-ok" : "wz-warn") + '">' + (Math.abs(off) <= 2 ? "край поперёк фрезы" :
               "край не поперёк фрезы — фреза не перпендикулярна детали?") + "</td></tr>" : "") +
@@ -569,7 +578,7 @@
             '<span class="wz-warn">UCS ещё не посчитан — «Посчитать заново».</span>';
         }
         setHtml($("wz-res"), r);
-        $("wz-recalc").disabled = !(pts[0] && pts[1]);
+        $("wz-recalc").disabled = have < 3;
         return;
       }
       if (have < 3) r = '<span class="wz-warn">Не хватает точек: ' + [1, 2, 3].filter(function (k) { return !pts[k - 1]; }).join(", ") + ".</span>";

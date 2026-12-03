@@ -239,15 +239,27 @@ class MachineTest(unittest.TestCase):
         self.assertEqual(SR._lerp_pose(a, (5, 5, 5, *a[3:]), 0.5)[3:], a[3:])   # та же ориентация -- те же углы
 
     # --- UCS «по фрезе» -------------------------------------------------------------------------------
-    def tool_ucs(self, rpy, p1, p2):
-        self.arm.p[:3] = p1
-        self.arm.p[3:] = rpy
-        self.m.tick()
-        self.m.command("ucs_point", n=1)
-        self.arm.p[:3] = p2
-        self.m.tick()
-        self.m.command("ucs_point", n=2)
+    def tool_ucs(self, rpy, p1, p2, p3=None):
+        from rawshan.processes.milling import ucs as U
+        if p3 is None:                                          # +Y по правилу правой руки: Z (против фрезы) x X
+            z = -self.m._cutter_dir(rpy)
+            p3 = np.asarray(p1) + 100.0 * np.cross(z, np.subtract(p2, p1)) / np.linalg.norm(np.subtract(p2, p1))
+        for n, p in ((1, p1), (2, p2), (3, p3)):
+            self.arm.p[:3] = p
+            self.arm.p[3:] = rpy
+            self.m.tick()
+            self.m.command("ucs_point", n=n)
         self.m.command("ucs_tool")
+
+    def test_ucs_from_the_cutter_needs_y_on_the_right_side(self):
+        rpy = (180.0, 0.0, 0.0)                                  # фреза вниз: Z вверх, X по +X базы -> +Y по +Y базы
+        p1 = np.array([400.0, 0.0, 100.0])
+        with self.assertRaises(RuntimeError) as e:
+            self.tool_ucs(rpy, p1, p1 + [150.0, 0, 0], p1 + [0, -100.0, 0])
+        self.assertIn("не с той стороны", str(e.exception))
+        self.tool_ucs(rpy, p1, p1 + [150.0, 0, 0], p1 + [10.0, 100.0, 0])   # край чуть косой -- предупреждение
+        self.assertEqual(self.m.snapshot()["ucs_mode"], "tool")
+        self.assertIn("не под прямым углом", self.last(3))
 
     def test_ucs_from_the_cutter_horizontal_tool(self):
         from rawshan.processes.milling import ucs as U
