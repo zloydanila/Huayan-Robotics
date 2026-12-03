@@ -317,6 +317,109 @@ def run_queue(title, items, radius, events=()):
                                                                              first_reject=first_rej, rejects=rej))])
 
 
+def run_pieces(title, pieces):
+    """Куски по очереди: ("L", (x, y)) -- MoveL с остановкой в конце (острый угол), ("P", [(x, y), ...]) --
+    плавный участок одним MovePathL (первая точка -- где рука будет к его началу). Пути MovePathL
+    считаются ЗАРАНЕЕ, до старта, чтобы на стыках не ждать расчёта. Показывает точность и сколько рука
+    стоит на каждом стыке."""
+    code, txt = fsm()
+    if code != STANDBY:
+        print(f"робот не готов: состояние {code} {txt}")
+        return
+    p0, j0 = pose(), joints()
+    fig = [(0.0, 0.0)]
+    for kind, arg in pieces:
+        fig += [tuple(arg)] if kind == "L" else [tuple(q) for q in arg[1:]]
+    L = length(fig)
+    print(f"\n=== {title}: {len(pieces)} кусков ({''.join(k for k, _ in pieces)}), путь {L:.0f} мм, "
+          f"vel {P['vel']} acc {P['acc']} jerk {P['jerk']} ===")
+
+    def full(q):
+        return [p0[0] + q[0], p0[1] + q[1], p0[2], *p0[3:6]]
+
+    names = {}
+    for i, (kind, arg) in enumerate(pieces):          # заранее посчитать все MovePathL
+        if kind != "P":
+            continue
+        nm = f"rs_p{i}"
+        do(cps.HRIF_InitPath, BOX, RBT, 1, nm, 1.0, P["rmin"], P["vel"], P["acc"], P["jerk"], UCS, TCP,
+           what="InitPath")
+        try:
+            do(cps.HRIF_SetPathRefJoints, BOX, RBT, nm, j0, what="SetPathRefJoints")
+        except RuntimeError as e:
+            print("  (SetPathRefJoints не принят:", e, ")")
+        flat = [round(v, 4) for q in arg for v in full(q)]
+        for k in range(0, len(flat), 6 * 300):
+            do(cps.HRIF_PushPathPoints, BOX, RBT, nm, flat[k:k + 6 * 300], what="PushPathPoints")
+        do(cps.HRIF_EndPushPathPoints, BOX, RBT, nm, what="EndPushPathPoints")
+        names[i] = nm
+    t_calc0 = time.monotonic()
+    for i, nm in names.items():
+        while True:
+            r = call(cps.HRIF_ReadPathState, BOX, RBT, nm, what="ReadPathState")
+            sl, el = (int(float(v)) for v in (list(r) + [0, 0, 0, 0])[2:4])
+            if sl in (3, 4) and time.monotonic() - t_calc0 > 0.5:
+                break
+            if sl == 5:
+                print(f"  ОШИБКА расчёта куска {i + 1} (L=5), код {el} -- не еду")
+                for n2 in names.values():
+                    cleanup(n2)
+                return
+            if time.monotonic() - t_calc0 > 120:
+                print("  расчёт дольше 2 минут -- бросаю")
+                for n2 in names.values():
+                    cleanup(n2)
+                return
+            time.sleep(0.2)
+    print(f"  пути посчитаны за {time.monotonic() - t_calc0:.1f} с")
+    if input("  Enter -- ПОЕХАЛИ (рука на аварийной кнопке), n -- отмена: ").strip().lower() == "n":
+        for n2 in names.values():
+            cleanup(n2)
+        return
+    t0 = time.monotonic()
+    log, t_start, gaps = [], None, []
+    try:
+        for i, (kind, arg) in enumerate(pieces):
+            t_cmd = time.monotonic() - t0
+            if kind == "L":
+                n = cps.HRIF_MoveL(BOX, RBT, full(arg), j0, TCP, UCS, P["vel"], P["acc"], 0.0, 0, 0, 0, str(i + 1))
+                if n != 0:
+                    raise RuntimeError(f"MoveL куска {i + 1}: код {n}")
+            else:
+                do(cps.HRIF_MovePathL, BOX, RBT, names[i], what="MovePathL")
+            started, still, t_move = False, None, None
+            while True:                                   # ждать, пока кусок пройдёт и рука встанет
+                now = time.monotonic() - t0
+                code, _ = fsm()
+                p = pose()
+                log.append(dict(t=round(now, 3), frac=(i + 1) / len(pieces), idx=i + 1, fsm=code,
+                                pose=[round(v, 3) for v in p]))
+                if code != STANDBY:
+                    started = True
+                    t_move = t_move if t_move is not None else now
+                if t_start is None and math.dist(p[:3], p0[:3]) > 0.2:
+                    t_start = now
+                still = (still if still is not None else now) if code == STANDBY else None
+                if started and still is not None and now - still >= 0.3:
+                    break
+                if not started and now - t_cmd > 15:
+                    raise RuntimeError(f"кусок {i + 1} не тронулся за 15 с")
+                if now > L / P["vel"] * 4 + 90:
+                    raise RuntimeError("слишком долго")
+                time.sleep(0.04)
+            gaps.append((i + 1, kind, round(t_move - t_cmd, 2) if t_move is not None else None))
+    except KeyboardInterrupt:
+        cps.HRIF_GrpStop(BOX, RBT)
+        print("  Ctrl+C -- СТОП")
+    except RuntimeError as e:
+        cps.HRIF_GrpStop(BOX, RBT)
+        print("  ОШИБКА:", e, "-- СТОП")
+    print("  от команды до начала движения:", ", ".join(f"кусок {k} ({kd}) {g} с" for k, kd, g in gaps))
+    report(title, fig, p0, 0.0, log, t_start, 0.0, 0.0, [("pieces", gaps)])
+    for n2 in names.values():
+        cleanup(n2)
+
+
 def report(title, xy, p0, radius, log, t_start, t_push, t_calc, seen):
     mv = [e for e in log if "pose" in e]
     if len(mv) < 3:
@@ -401,6 +504,8 @@ def stop():
 
 # окружность R25 с центром (25, 0) двумя дугами; «стадион» 25 x 25 с полукругами R12.5 по бокам
 STADIUM_CIRCLE = [dict(kind="C", via=(25, 25), to=(50, 0)), dict(kind="C", via=(25, -25), to=(0, 0))]
+STADIUM_PTS = (dense([(0, 0), (25, 0)]) + arc_pts((25, 0), (37.5, 12.5), (25, 25))
+               + dense([(25, 25), (0, 25)])[1:] + arc_pts((0, 25), (-12.5, 12.5), (0, 0)))
 STADIUM = [dict(kind="L", to=(25, 0)), dict(kind="C", via=(37.5, 12.5), to=(25, 25)),
            dict(kind="L", to=(0, 25)), dict(kind="C", via=(-12.5, 12.5), to=(0, 0))]
 
@@ -429,6 +534,10 @@ MENU = [
      lambda: run_queue("окружность MoveL пауза", lines(circle()), 0.3, [(0.4, pause_continue, "пауза")])),
     ("окружность из MoveL, СТОП на 50 % -- очищается ли очередь",
      lambda: run_queue("окружность MoveL стоп", lines(circle()), 0.3, [(0.5, stop, "СТОП")])),
+    ("«стадион» одним MovePathL: прямые + дуги по касательной, острых углов нет",
+     lambda: run("стадион MovePathL", STADIUM_PTS, 0.0)),
+    ("«D»: прямая MoveL (стоп в углу) + полукруг MovePathL (стоп в углу) -- схема для острых углов",
+     lambda: run_pieces("D: MoveL + MovePathL", [("L", (50, 0)), ("P", [(50, 0)] + arc_pts((50, 0), (25, 25), (0, 0)))])),
 ]
 
 
