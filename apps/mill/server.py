@@ -1,7 +1,11 @@
 
-"""Сервер фрезеровщика: страница + API. Только рука, без камеры и станции.
-Запуск из корня репо:  .\\.venv\\Scripts\\python.exe apps\\mill\\server.py   ->  http://localhost:8100/mill/"""
+"""Сервер фрезеровщика: родной пульт контроллера с плиткой «Milling» + API. Только рука, без камеры и станции.
+Запуск из корня репо:  .\\.venv\\Scripts\\python.exe apps\\mill\\server.py
+  http://localhost:8100/ui/    -> пульт контроллера (Готовность, Управление, Программа, Движение) + плитка Milling
+  http://localhost:8100/mill/  -> только страница фрезеровщика
+Пульту нужны порты контроллера 7001/9999/9977 -- общий сервер (apps/web/server.py) в это время не запускать."""
 import asyncio
+import contextlib
 import logging
 import os
 import sys
@@ -12,9 +16,11 @@ if ROOT not in sys.path:
  
 import uvicorn  # noqa: E402
 from fastapi import FastAPI, Request  # noqa: E402
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse  # noqa: E402
+import httpx  # noqa: E402
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
  
+from apps.web.server import _SKIP_HEADERS, CONTROLLER_HOST, _RevalidatedStatic, FORWARD_PORTS, start_forwarders  # noqa: E402
 from apps.mill.service import JOG_DIRS, SERVICE_COMMANDS, MillService  # noqa: E402
 from rawshan.processes.milling import programs as P  # noqa: E402
 from rawshan.processes.milling.machine import COMMANDS  # noqa: E402
@@ -55,11 +61,31 @@ def command_args(name, body):
     return args
  
  
-def create_app(service=None):
-    app = FastAPI(title="Rawshan -- фрезеровщик")
-    app.state.svc = service or MillService()
+def tile_tag():
+    """Скрипт плитки с версией файла: после git pull браузер берёт новый, а не из кэша."""
+    try:
+        v = int(os.path.getmtime(os.path.join(STATIC, "mill-tile.js")))
+    except OSError:
+        v = 0
+    return f'<script src="/mill/static/mill-tile.js?v={v}" defer></script>'
+
+
+def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
+    upstream = f"http://{controller}"
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.client = httpx.AsyncClient(base_url=upstream, timeout=20.0, follow_redirects=False)
+        app.state.forwarders = await start_forwarders(controller, FORWARD_PORTS) if pendant else []
+        yield
+        for srv in app.state.forwarders:
+            srv.close()
+        await app.state.client.aclose()
+
+    app = FastAPI(title="Rawshan -- фрезеровщик", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.svc = service or MillService(host=controller)
     os.makedirs(STATIC, exist_ok=True)
-    app.mount("/mill/static", StaticFiles(directory=STATIC), name="mill-static")
+    app.mount("/mill/static", _RevalidatedStatic(directory=STATIC), name="mill-static")
     app.mount("/mill/shared", StaticFiles(directory=SHARED), name="mill-shared")
  
     def _err(e, code=400):
@@ -67,7 +93,7 @@ def create_app(service=None):
  
     @app.get("/")
     async def root():
-        return RedirectResponse("/mill/")
+        return RedirectResponse("/ui/")
  
     @app.get("/mill/")
     async def page():
@@ -126,11 +152,57 @@ def create_app(service=None):
             return _err(e, 500)
         return JSONResponse(out, headers=NO_STORE)
  
+    # --- родной пульт контроллера (как в apps/web/server.py) + плитка Milling -----------------
+    async def proxy(request: Request, upstream_path: str) -> Response:
+        client: httpx.AsyncClient = request.app.state.client
+        headers = {k: v for k, v in request.headers.items() if k.lower() not in _SKIP_HEADERS}
+        try:
+            r = await client.request(request.method, upstream_path, params=request.query_params,
+                                     headers=headers, content=await request.body())
+        except httpx.HTTPError as e:
+            return Response(f"Rawshan: controller {controller} not reachable ({e.__class__.__name__})",
+                            status_code=502, media_type="text/plain; charset=utf-8")
+        out_headers = {k: v for k, v in r.headers.items() if k.lower() not in _SKIP_HEADERS}
+        return Response(content=r.content, status_code=r.status_code, headers=out_headers)
+
+    @app.get("/ui")
+    async def ui_redirect():
+        return RedirectResponse("/ui/")
+
+    @app.get("/ui/")
+    @app.get("/ui/index.html")
+    async def ui_index(request: Request):
+        try:
+            r = await request.app.state.client.get("/dist/")
+        except httpx.HTTPError as e:
+            return HTMLResponse(f"<h3>Rawshan: контроллер {controller} недоступен ({e.__class__.__name__})</h3>"
+                                '<p><a href="/mill/">Страница фрезеровщика без пульта</a></p>', status_code=502)
+        html = r.text
+        if "/mill/static/mill-tile.js" not in html:
+            tag = tile_tag()
+            html = html.replace("</body>", tag + "\n</body>", 1) if "</body>" in html else html + tag
+        return HTMLResponse(html, status_code=r.status_code, headers={"Cache-Control": "no-store"})
+
+    @app.api_route("/ui/{path:path}", methods=["GET", "HEAD"])
+    async def ui_assets(path: str, request: Request):
+        return await proxy(request, f"/dist/{path}")
+
+    # всё остальное -- контроллеру (API пульта); регистрируется последним
+    @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
+    async def passthrough(path: str, request: Request):
+        return await proxy(request, f"/{path}")
+
     return app
  
  
 if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="Rawshan: фрезеровщик (пульт + плитка Milling)")
+    ap.add_argument("--controller", default=CONTROLLER_HOST)
+    ap.add_argument("--port", type=int, default=PORT)
+    args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
                         datefmt="%H:%M:%S")
-    print(f"Фрезеровщик: http://localhost:{PORT}/mill/  (старый сервер Rawshan закройте)")
-    uvicorn.run(create_app(), host="0.0.0.0", port=PORT)
+    print(f"Фрезеровщик: http://localhost:{args.port}/ui/  (пульт + Milling), "
+          f"http://localhost:{args.port}/mill/  (только фрезеровщик). Общий сервер Rawshan закройте.")
+    uvicorn.run(create_app(controller=args.controller), host="0.0.0.0", port=args.port, log_level="warning")

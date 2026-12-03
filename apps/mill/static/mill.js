@@ -207,6 +207,7 @@
   ["pointerup", "pointercancel", "lostpointercapture"].forEach(function (t) { document.addEventListener(t, stopJog); });
   window.addEventListener("blur", stopJog);
   document.addEventListener("visibilitychange", function () { if (document.hidden) stopJog(); });
+  window.millStopJog = stopJog;          // плитка Milling в пульте останавливает джог, когда страницу закрывают
 
   // --- отрисовка состояния ------------------------------------------------------------------------
   function render(s) {
