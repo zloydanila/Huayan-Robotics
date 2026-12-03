@@ -62,6 +62,7 @@ COMMANDS = {
     "tilt_here": set(),             # наклон = как фреза стоит сейчас
     "tilt_go": set(),               # повернуть фрезу на заданный наклон вокруг кончика
     "tool_axis": {"ax", "ay"},      # ось фрезы к фланцу: поворот вокруг X, потом Y фланца, градусы (0, 0 = соосно)
+    "tool_axis_down": set(),        # фреза сейчас смотрит строго вниз -- посчитать ось фрезы к фланцу
     "ucs_tool": set(),              # UCS «по фрезе»: начало -- точка 1, Z против оси фрезы, X -- к точке 2, +Y -- в сторону точки 3;
                                     # ориентация фрезы всю программу -- как в точке 1
 }
@@ -219,6 +220,21 @@ class Machine:
         self._changed()
         self.msg("Ось фрезы " + ("соосна фланцу" if ax == ay == 0 else f"к фланцу: {ax:g}° вокруг X, {ay:g}° вокруг Y") +
                  (" -- UCS «по фрезе» снимите заново" if self.fixed_rpy is not None else ""))
+
+    def tool_axis_down(self):
+        """Фреза сейчас смотрит строго вниз (по уровню): направление вниз в осях фланца -> углы ax, ay оси фрезы."""
+        if self.arm is None:
+            raise RuntimeError("сначала подключитесь к роботу")
+        d = U.rot(*self._read_pose()[3:6]).T @ np.array([0.0, 0.0, -1.0])
+        ay = math.degrees(math.asin(max(-1.0, min(1.0, float(d[0])))))
+        ax = math.degrees(math.atan2(-float(d[1]), float(d[2])))
+        self._store["tool_axis"] = [round(ax, 2), round(ay, 2)]
+        self._save_store()
+        self._changed()
+        tilt = math.degrees(math.acos(max(-1.0, min(1.0, float(d[2])))))
+        self.msg(f"Ось фрезы взята: к оси фланца {tilt:.1f}° (X {ax:.1f}°, Y {ay:.1f}°). "
+                 + ("UCS «по фрезе» -- «Посчитать заново» (точки снимать не нужно, если фрезу между ними не поворачивали)"
+                    if self.fixed_rpy is not None or any(self.points) else "Теперь снимайте точки UCS"))
 
     def ucs_tool(self):
         """UCS «по фрезе»: начало -- кончик в точке 1, Z -- против оси фрезы (фреза смотрит в −Z), X -- к точке 2

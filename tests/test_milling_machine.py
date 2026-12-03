@@ -301,6 +301,17 @@ class MachineTest(unittest.TestCase):
             np.testing.assert_allclose(cmd["to"][3:6], rpy, atol=1e-3)
         self.m.command("stop")
 
+    def test_tool_axis_from_a_cutter_pointing_down(self):
+        rpy = (92.6, -82.0, -82.5)                              # фланец горизонтально, фреза на кронштейне -- вниз
+        self.arm.p[3:] = rpy
+        self.m.tick()
+        self.m.command("tool_axis_down")
+        np.testing.assert_allclose(self.m._cutter_dir(rpy), [0, 0, -1], atol=1e-3)
+        p1 = np.array([500.0, 100.0, 50.0])
+        self.tool_ucs(rpy, p1, p1 + [104.0, 0, 0], p1 + [0, 125.0, 0])   # как у пользователя: 10.4 и 12.5 см по базе
+        from rawshan.processes.milling import ucs as U
+        np.testing.assert_allclose(U.rot(*self.m.ucs[3:6])[:, 2], [0, 0, 1], atol=1e-3)
+
     def test_unknown_command(self):
         with self.assertRaises(RuntimeError):
             self.m.command("format_disk")
