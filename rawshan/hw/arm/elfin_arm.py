@@ -354,6 +354,48 @@ class ElfinArm:
             f"MoveL(target={['%.1f' % v for v in point]})",
         )
 
+    # --- command queue (milling): MoveL / MoveC sent ahead, the controller blends them ------------------
+    # Checked on the robot 2026-12-03 (experiments/milling/path_try.py): 158 MoveL accepted at once,
+    # MoveL + MoveC in one queue blend without stopping, GrpInterrupt / GrpContinue pause and resume the
+    # queue, GrpStop clears it. These return the controller code instead of raising: a refusal may only
+    # mean a full queue -- the caller retries later.
+
+    def queue_line(self, pose, seed, speed_mm_s: float, acc_mm_s2: float, radius_mm: float, cmd_id: int) -> int:
+        """MoveL to `pose` without waiting (radius_mm > 0: blend into the next command)."""
+        return self.cps.HRIF_MoveL(self.box_id, self.rbt_id, list(pose[:6]), list(seed), "TCP", "Base",
+                                   speed_mm_s, acc_mm_s2, radius_mm, 0, 0, 0, str(int(cmd_id)))
+
+    def queue_arc(self, start, via, end, speed_mm_s: float, acc_mm_s2: float, radius_mm: float, cmd_id: int) -> int:
+        """MoveC: arc start -> via -> end without waiting. fixedPosure 0 = orientation kept (with 1 the arc
+        crawls at ~2 mm/s -- the CPS.py docstring has 0/1 swapped), nMoveCType 1 = arc (not a full circle)."""
+        return self.cps.HRIF_MoveC(self.box_id, self.rbt_id, list(start[:6]), list(via[:6]), list(end[:6]),
+                                   0, 1, 0, speed_mm_s, acc_mm_s2, radius_mm, "TCP", "Base", str(int(cmd_id)))
+
+    def current_cmd_id(self) -> int:
+        """cmd_id of the queued command being executed now (-1 when the queue is empty)."""
+        result = []
+        self._check(self.cps.HRIF_ReadCurWaypointID(self.box_id, self.rbt_id, result), "ReadCurWaypointID")
+        try:
+            return int(float(result[0]))
+        except (ValueError, IndexError):
+            return -1
+
+    def hold(self):
+        """Pause the motion (GrpInterrupt): decelerate on the path, the queue is kept."""
+        self._check(self.cps.HRIF_GrpInterrupt(self.box_id, self.rbt_id), "GrpInterrupt")
+
+    def resume(self):
+        """Continue after hold() (GrpContinue)."""
+        self._check(self.cps.HRIF_GrpContinue(self.box_id, self.rbt_id), "GrpContinue")
+
+    def error_text(self, code: int) -> str:
+        result = []
+        try:
+            self.cps.HRIF_GetErrorCodeStr(self.box_id, code, result)
+        except Exception:
+            pass
+        return result[0] if result else ""
+
     def set_speed_along_axis(self, axis: int, speed_mm_s: float, linear_acc: float = 500.0,
                               angular_acc: float = 150.0, runtime_s: float = 0.5):
         """Continuous velocity-mode motion along one base/UCS-frame axis

@@ -47,6 +47,25 @@ HTTP_PORT = 8000
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 INJECT_TAG = '<script src="/rawshan/static/panel.js" defer></script>'
 
+
+def inject_tag() -> str:
+    """The panel's script tag with the file's version (mtime): a new panel.js after `git pull` is fetched at
+    once instead of the browser's cached one (2026-12-02: Edge kept the old panel even after Ctrl+F5)."""
+    try:
+        v = int(os.path.getmtime(os.path.join(STATIC_DIR, "panel.js")))
+    except OSError:
+        v = 0
+    return f'<script src="/rawshan/static/panel.js?v={v}" defer></script>'
+
+
+class _RevalidatedStatic(StaticFiles):
+    """Our own files (panel, 3D views): the browser must ask every time (a cheap 304 if unchanged)."""
+
+    async def get_response(self, path, scope):
+        resp = await super().get_response(path, scope)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
 # Commands the panel may send to the robot service (anything else -> 404): the station's own ...
 STATION_COMMANDS = {"connect", "disconnect", "stop", "cal_distance_start", "cal_x_start", "cal_y_start",
                     "cal_confirm", "cal_cancel", "save_calibration", "load_calibration", "hold_start", "reset_fault",
@@ -68,6 +87,35 @@ JOG_DIRECTIONS = {"x+", "x-", "y+", "y-", "z+", "z-", "toward", "away", "left", 
 RUNS_DIR = _paths.RUNS_DIR
 WALLS_DIR = _paths.WALLS_DIR
 RUN_NAME_RE = _paths.RUN_NAME_RE
+
+# Names a process keeps itself (a G-code file, a saved UCS): a plain short name, never a path.
+_NAME_ARGS = {"program", "ucs"}
+
+
+def command_args(name: str, body) -> dict:
+    """The arguments of a command from its JSON body: only the ones COMMAND_ARGS lists, each checked."""
+    args = {}
+    if name not in COMMAND_ARGS or not isinstance(body, dict):
+        return args
+    for k, v in body.items():
+        if k not in COMMAND_ARGS[name]:
+            continue
+        if k == "dir":
+            if v in JOG_DIRECTIONS:
+                args[k] = v
+        elif k == "run":            # a scan folder name, nothing else (no paths)
+            if isinstance(v, str) and RUN_NAME_RE.match(v):
+                args[k] = v
+        elif k == "process":        # a process id from the registry, nothing else
+            if v in _processes.names():
+                args[k] = v
+        elif k in _NAME_ARGS:       # the process checks the name itself; here only: short, no path
+            if isinstance(v, str) and len(v) <= 120 and not any(c in v for c in "/\\\0") and v.strip() not in (".", ".."):
+                args[k] = v.strip()
+        elif isinstance(v, (int, float)) and not isinstance(v, bool):
+            args[k] = v
+    return args
+
 
 # Hop-by-hop headers (RFC 7230) and ones httpx/uvicorn recompute -- never copied through.
 _SKIP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
@@ -141,7 +189,7 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
         await app.state.client.aclose()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.mount("/rawshan/static", StaticFiles(directory=STATIC_DIR), name="rawshan-static")
+    app.mount("/rawshan/static", _RevalidatedStatic(directory=STATIC_DIR), name="rawshan-static")
     os.makedirs(RUNS_DIR, exist_ok=True)
     app.mount("/rawshan/runs", StaticFiles(directory=RUNS_DIR), name="rawshan-runs")  # scan results (heightmap.png, ...)
     os.makedirs(WALLS_DIR, exist_ok=True)
@@ -264,27 +312,13 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
             return JSONResponse({"ok": False, "error": f"unknown command {name}"}, status_code=404)
         if svc is None:
             return JSONResponse({"ok": False, "error": "no robot service"}, status_code=503)
-        args = {}
+        body = {}
         if name in COMMAND_ARGS:
             try:
                 body = await request.json()
             except Exception:
                 body = {}
-            if isinstance(body, dict):
-                for k, v in body.items():
-                    if k not in COMMAND_ARGS[name]:
-                        continue
-                    if k == "dir":
-                        if v in JOG_DIRECTIONS:
-                            args[k] = v
-                    elif k == "run":            # a scan folder name, nothing else (no paths)
-                        if isinstance(v, str) and RUN_NAME_RE.match(v):
-                            args[k] = v
-                    elif k == "process":        # a process id from the registry, nothing else
-                        if v in _processes.names():
-                            args[k] = v
-                    elif isinstance(v, (int, float)) and not isinstance(v, bool):
-                        args[k] = v
+        args = command_args(name, body)
         svc.heartbeat()
         svc.command(name, **args)
         return {"ok": True}
@@ -331,8 +365,9 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
             return HTMLResponse(f"<h3>Rawshan: контроллер {controller} недоступен ({e.__class__.__name__})</h3>",
                                 status_code=502)
         html = r.text
-        if INJECT_TAG not in html:
-            html = html.replace("</body>", INJECT_TAG + "\n</body>", 1) if "</body>" in html else html + INJECT_TAG
+        if "/rawshan/static/panel.js" not in html:
+            tag = inject_tag()
+            html = html.replace("</body>", tag + "\n</body>", 1) if "</body>" in html else html + tag
         return HTMLResponse(html, status_code=r.status_code, headers={"Cache-Control": "no-store"})
 
     @app.api_route("/ui/{path:path}", methods=["GET", "HEAD"])

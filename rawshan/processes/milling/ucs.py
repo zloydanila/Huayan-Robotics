@@ -79,3 +79,15 @@ def axis_angle_deg(ucs_a, ucs_b):
     """How far apart two UCS orientations are, degrees (to compare ours with the controller's)."""
     d = rot(*ucs_a[3:6]).T @ rot(*ucs_b[3:6])
     return math.degrees(math.acos(max(-1.0, min(1.0, (np.trace(d) - 1) / 2))))
+
+
+def face_tool(ucs, tool_dir):
+    """Make the UCS Z point OUT of the material, towards the tool: against `tool_dir` (the direction the
+    tool points, e.g. the flange's Z). Three points give Z by the right-hand rule of their order; taken
+    the other way round it points into the part, and G-code's "Z5 = above the part" would drive into it.
+    Flips by 180 deg about X (X stays along p1 -> p2, Y and Z turn over). -> (ucs, flipped)."""
+    r = rot(*ucs[3:6])
+    if float(r[:, 2] @ np.asarray(tool_dir, float)) <= 0:
+        return list(ucs), False
+    return [*ucs[:3], *rpy(r @ np.diag([1.0, -1.0, -1.0]))], True
+

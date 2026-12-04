@@ -82,3 +82,21 @@ class MillingApi(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(HAVE_FASTAPI, "FastAPI is not installed here")
+class CommandArgs(unittest.TestCase):
+    """The web layer used to drop every string argument but run/process/dir -- mill_program came empty."""
+
+    def test_names_pass_paths_do_not(self):
+        from apps.web import server
+        a = server.command_args
+        self.assertEqual(a("mill_program", {"program": "square_circle.nc"}), {"program": "square_circle.nc"})
+        self.assertEqual(a("mill_ucs_save", {"ucs": " Стол 1 "}), {"ucs": "Стол 1"})
+        self.assertEqual(a("mill_ucs_load", {"ucs": "Стол 1"}), {"ucs": "Стол 1"})
+        self.assertEqual(a("mill_program", {"program": "../x.nc"}), {})
+        self.assertEqual(a("mill_program", {"program": "a\\b.nc"}), {})
+        self.assertEqual(a("mill_program", {"program": 5, "other": "x"}), {})
+        self.assertEqual(a("mill_run", {"lift": 10}), {"lift": 10})
+        self.assertEqual(a("mill_speed", {"pct": 40}), {"pct": 40})
+        self.assertEqual(a("jog", {"dir": "x+", "speed": 20}), {"dir": "x+", "speed": 20})
