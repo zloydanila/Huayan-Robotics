@@ -55,6 +55,34 @@ class SimWorld:
         hi = cls._box((160.0, 260.0, 90.0), (at[0] + 130.0, at[1]), z0=60.0)
         return cls([(cls.table_mesh(), False), (lo, True), (hi, True)])
 
+    @classmethod
+    def hood_on_table(cls, size=(460.0, 320.0), edge_mm=50.0, crown_mm=130.0, at=(550.0, 0.0)):
+        """A curved part like a small hood / fender: a solid whose top is a dome, crown_mm in the middle and
+        edge_mm at the sides (curved across y, less along x), straight walls down to the table."""
+        import open3d as o3d
+        L, W = size
+        nx, ny = 47, 33
+        xs, ys = np.linspace(-L / 2, L / 2, nx), np.linspace(-W / 2, W / 2, ny)
+        X, Y = np.meshgrid(xs, ys, indexing="ij")
+        Z = edge_mm + (crown_mm - edge_mm) * (1 - (Y / (W / 2)) ** 2) * (1 - 0.35 * (X / (L / 2)) ** 2)
+        top = np.c_[X.ravel() + at[0], Y.ravel() + at[1], Z.ravel()]
+        bot = np.c_[X.ravel() + at[0], Y.ravel() + at[1], np.zeros(nx * ny)]
+        V = np.vstack([top, bot])
+        off = nx * ny
+        idx = lambda i, j: i * ny + j
+        F = []
+        for i in range(nx - 1):
+            for j in range(ny - 1):
+                a, b, c, d = idx(i, j), idx(i + 1, j), idx(i + 1, j + 1), idx(i, j + 1)
+                F += [(a, b, c), (a, c, d), (a + off, c + off, b + off), (a + off, d + off, c + off)]
+        ring = [idx(i, 0) for i in range(nx)] + [idx(nx - 1, j) for j in range(1, ny)] + \
+               [idx(i, ny - 1) for i in range(nx - 2, -1, -1)] + [idx(0, j) for j in range(ny - 2, 0, -1)]
+        for a, b in zip(ring, ring[1:] + ring[:1]):
+            F += [(a, b + off, b), (a, a + off, b + off)]       # outward
+        m = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(V), o3d.utility.Vector3iVector(np.array(F)))
+        m.compute_triangle_normals()
+        return cls([(cls.table_mesh(), False), (m, True)])
+
     def render(self, T_base_depth, intr=SIM_INTR) -> np.ndarray:
         """Depth image (mm along the optical axis, 0 = nothing) seen by a camera at T_base_depth."""
         import open3d as o3d

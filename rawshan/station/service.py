@@ -43,6 +43,7 @@ from rawshan.hw.arm.elfin_arm import ElfinArm, ElfinError  # noqa: E402
 from rawshan.hw.arm.modbus_bridge import ModbusBridge  # noqa: E402
 from rawshan.hw.tool.quicklink import QuickLink  # noqa: E402
 from rawshan.hw.tool import tool_station as TS  # noqa: E402
+from rawshan.hw.tool.actuators import ToolIO  # noqa: E402
 TOOL_MODBUS_TRIES = 4      # lock / read attempts before giving up
 TOOL_RETRY_S = 0.5
 TOOL_SETTLE_S = 0.5        # after a move, before talking to the lock
@@ -216,6 +217,7 @@ class RawshanService:
         self._shift = [0.0, 0.0]               # total "shift area" since the corners were marked (mm)
         self._confirm = None                   # pending long first move: dict(kind, dist_mm, until)
         self._resumable = None                 # interrupted scan that can be continued: dict(cp, run_dir, t0, plan)
+        self.tool_io = ToolIO()                # box outputs of tools (spray valve): all off whenever a job ends
         self._last_pose = None
         self._ql: Optional[QuickLink] = None   # tool changer on the arm's RS485 (created on connect)
         self._ql_state: Optional[dict] = None  # last read: dict(locked, powered, temp_c) or dict(error)
@@ -354,11 +356,13 @@ class RawshanService:
         self._update_ahead(frame.depth_mm, pose)
         if self._scan is None:
             self._jog_guard_tick(self._ahead_mm, pose)
+            if self.tool_io.maybe_on:          # a job ended without closing its valve (done, any path): close
+                self._tools_off()
 
         if self._scan is not None:
             # A scan owns the arm: no free distance hold / calibration sampling meanwhile.
             ahead = self._scan_guard_tick(frame, dist_mm)
-            if prot is not None and prot.is_protruding and self._scan["kind"] not in ("tool", "object", "mill"):
+            if prot is not None and prot.is_protruding and self._scan["kind"] not in ("tool", "object", "mill", "paint"):
                 self._abort_scan(protrusion_text)   # (docking a tool: the table / tool is near the camera by design)
             elif ahead is not None:
                 kind = self._scan["kind"]
@@ -1293,9 +1297,20 @@ class RawshanService:
         self._confirm = None
         return True
 
+    def _tools_off(self):
+        """Every tool output (valve, ...) off -- best effort, never raises (called on every way a job ends)."""
+        try:
+            if self.arm is not None:
+                self.tool_io.all_off(self.arm)
+        except Exception as e:
+            log.exception("tool outputs off failed")
+            self._msg(f"Не удалось выключить выходы инструмента: {e} -- проверьте клапан!", "error")
+
     def _park_scan(self):
         """Keep an interrupted real scan (frames taken so far) so it can be continued. An object scan saves
-        what it has scanned (its own thread)."""
+        what it has scanned (its own thread). Tool outputs (the spray valve) go off first."""
+        if self.tool_io.maybe_on:
+            self._tools_off()
         s = self._scan
         if s and s.get("kind") == "object":
             s["job"].abort("СТОП / ошибка / отключение")

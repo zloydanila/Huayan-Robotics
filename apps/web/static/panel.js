@@ -366,6 +366,34 @@
     '     <div id="rs-obj-3d-view" style="border-radius:4px;overflow:hidden;background:#fff"></div>' +
     '     <div class="rs-muted" style="margin-top:4px">Мышь: левая — вращать, колесо — зум, правая — сдвиг. Цвет — высота над столом.</div></div>' +
     '    <div id="rs-obj-hist"></div></div></div>' +
+    '   <div class="rs-step" id="rs-paint-card" style="display:none"><div class="h"><span class="n">3</span>' +
+    '    <span class="t">Покраска — траектория и запуск</span><span id="rs-paint-tag"></span></div><div class="in">' +
+    '    <div class="rs-row" style="margin-top:0"><span class="rs-muted">Дистанция</span><input class="rs-inp" id="rs-p-standoff" type="number" min="80" max="400" style="width:64px">' +
+    '     <span class="rs-muted">факел</span><input class="rs-inp" id="rs-p-fan" type="number" min="30" max="500" style="width:64px">' +
+    '     <span class="rs-muted">перекр. %</span><input class="rs-inp" id="rs-p-ov" type="number" min="0" max="90" style="width:52px">' +
+    '     <span class="rs-muted">мм/с</span><input class="rs-inp" id="rs-p-speed" type="number" min="20" max="800" style="width:64px">' +
+    '     <button class="rs-b small" id="rs-p-set">Задать</button></div>' +
+    '    <div class="rs-muted" id="rs-p-film"></div>' +
+    '    <div class="rs-row"><button class="rs-b primary" id="rs-p-plan" title="по последнему скану детали (model.ply)">Траектория</button>' +
+    '     <span class="rs-muted" id="rs-p-plansum"></span></div>' +
+    '    <div class="rs-row"><button class="rs-b warn" id="rs-p-check" title="весь путь через кинематику контроллера. Рука не двигается">Проверить</button>' +
+    '     <span class="rs-muted">отступ</span><input class="rs-inp" id="rs-p-away" type="number" min="0" max="200" value="50" style="width:56px"><span class="rs-muted">мм</span>' +
+    '     <button class="rs-b" id="rs-p-air" title="тот же путь дальше от детали на отступ, клапан закрыт">Прогон в воздухе</button></div>' +
+    '    <div id="rs-p-cres" style="font-size:13px"></div>' +
+    '    <div class="rs-row"><button class="rs-b primary" id="rs-p-start">Покрасить</button>' +
+    '     <button class="rs-b small" data-cmd="paint_pause" id="rs-p-pause" style="display:none">Пауза</button>' +
+    '     <button class="rs-b small warn" data-cmd="paint_continue" id="rs-p-cont" style="display:none">Продолжить</button>' +
+    '     <span class="rs-muted" id="rs-p-why"></span></div>' +
+    '    <div id="rs-p-run"></div>' +
+    '    <details class="rs-more"><summary>Пистолет на фланце и клапан</summary>' +
+    '     <div class="rs-row"><span class="rs-muted">сопло X Y Z, мм</span><input class="rs-inp" id="rs-p-gx" type="number" style="width:60px">' +
+    '      <input class="rs-inp" id="rs-p-gy" type="number" style="width:60px"><input class="rs-inp" id="rs-p-gz" type="number" style="width:60px"></div>' +
+    '     <div class="rs-row"><span class="rs-muted">клапан: открыть за</span><input class="rs-inp" id="rs-p-lo" type="number" min="0" max="200" style="width:52px">' +
+    '      <span class="rs-muted">закрыть за</span><input class="rs-inp" id="rs-p-lc" type="number" min="0" max="200" style="width:52px"><span class="rs-muted">мм</span>' +
+    '      <select class="rs-inp" id="rs-p-mode" style="width:auto"><option value="pose">станция по позе</option><option value="target">контроллер (SetIOBeforeTarget)</option></select>' +
+    '      <button class="rs-b small" id="rs-p-gset">Задать</button></div>' +
+    '     <div class="rs-muted">Крепление пистолета не измерено: по умолчанию сопло 200 мм по оси фланца, распыл вдоль неё. Клапан — DO бокса из calib/tool_io.json (по умолчанию DO1).</div>' +
+    '    </details></div></div>' +
     '   <div class="rs-step" id="rs-mill-card" style="display:none"><div class="h"><span class="n">1</span>' +
     '    <span class="t">Фрезеровка — программа G-code</span><span id="rs-mill-tag"></span></div><div class="in">' +
     '    <div class="rs-row" style="margin-top:0"><span class="rs-muted">Режим</span><span class="rs-seg">' +
@@ -1143,11 +1171,14 @@
     if (!wall && tab !== "scan") setTab("scan");
     $("rs-obj-card").style.display = obj ? "" : "none";
     if (obj) renderObject(s, busy, cur);
+    var paintOn = !!(cur && cur.name === "paint");
+    $("rs-paint-card").style.display = paintOn ? "" : "none";
+    if (paintOn) renderPaint(s, busy);
     var mill = !!(cur && cur.name === "milling");
     $("rs-mill-card").style.display = mill ? "" : "none";
     if (mill && !millListed) { millListed = true; loadMillList(); }
     if (mill) renderMill(s, busy);
-    $("rs-proc-card").style.display = wall || obj || mill ? "none" : "";
+    $("rs-proc-card").style.display = wall || obj || mill || paintOn ? "none" : "";
     if (!wall && !obj && !mill) {
       $("rs-proc-title").textContent = cur.title;
       guard($("rs-proc-in")).innerHTML = "<div>" + esc(cur.summary) + "</div>" +
@@ -1410,6 +1441,59 @@
           (r.mesh ? ' · <a href="#" data-obj3d="' + esc(r.mesh) + '" data-obj3d-name="' + esc(r.name) + '" style="color:' + C.blue + '">3D</a>' : "") + "</div>";
       }).join("") + "</details>" : "";
   }
+
+  // painting: spray path over the last object scan, IK check, air run, paint (state.paint, scan.kind "paint")
+  function setIf(id, v) { var n = $(id); if (document.activeElement !== n && v != null) n.value = v; }
+  function renderPaint(s, busy) {
+    var m = s.paint || {}, rd = ready_(s), st = m.settings || {}, g = m.gun_tcp || [];
+    setIf("rs-p-standoff", st.standoff); setIf("rs-p-fan", st.fan); setIf("rs-p-ov", st.overlap != null ? Math.round(st.overlap * 100) : null);
+    setIf("rs-p-speed", st.speed); setIf("rs-p-gx", g[0]); setIf("rs-p-gy", g[1]); setIf("rs-p-gz", g[2]);
+    setIf("rs-p-lo", m.open_lead_mm); setIf("rs-p-lc", m.close_lead_mm); setIf("rs-p-mode", m.io_mode);
+    $("rs-p-film").textContent = st.film_um ? "мокрая плёнка ~" + st.film_um + " мкм (расход " + st.flow + " мл/мин)" : "";
+    var pl = m.plan, sum = pl ? pl.stats : null;
+    $("rs-p-plan").disabled = !!m.planning || !(m.scans || []).length;
+    $("rs-p-plansum").textContent = m.planning ? "считаю по скану " + m.planning.scan + "… " + m.planning.elapsed_s + " с" :
+      sum ? "скан " + pl.scan + ": " + sum.patches + " участков, " + sum.stripes + " полос, " + Math.round(sum.time_s) + " с, ~" + Math.round(sum.paint_ml) + " мл" :
+      (m.scans || []).length ? "" : "нет скана детали";
+    var c = m.check, chk = m.checking, r = m.run, free = rd && !busy && !s.scan;
+    $("rs-p-check").disabled = !free || !pl || !!chk;
+    var h = "";
+    if (chk) h = '<div class="rs-muted">Проверяю… ' + chk.pct + "%</div>" + bar(chk.pct);
+    else if (c) {
+      var col = c.worst === "ok" ? C.green : c.worst === "warn" ? C.orange : C.red;
+      h = '<div style="color:' + col + '">' + (c.worst === "ok" ? "Проверка: путь в порядке ✓" : "Проверка: красных " + c.counts.bad +
+        ", жёлтых " + c.counts.warn + (c.worst === "bad" ? " — запускать нельзя" : "")) + " (отступ " + c.away + " мм)</div>" +
+        (c.issues || []).map(function (it) { return '<div style="color:' + (it[0] === "bad" ? C.red : C.orange) + '">' + esc(it[1]) + "</div>"; }).join("");
+    }
+    guard($("rs-p-cres")).innerHTML = h;
+    var okc = c && c.current && c.worst !== "bad";
+    var why = r ? "" : !rd ? "подключите робота" : !pl ? "сначала «Траектория»" : !okc ? "сначала «Проверить»" : busy || s.scan ? "рука занята" : "";
+    $("rs-p-air").disabled = !!why || !!r;
+    $("rs-p-start").disabled = !!why || !!r || !(c && c.away === 0);
+    $("rs-p-why").textContent = why || (c && c.away !== 0 && !r ? "покраска — после проверки с отступом 0" : "");
+    $("rs-p-pause").style.display = r && !r.paused ? "" : "none";
+    $("rs-p-cont").style.display = r && r.paused ? "" : "none";
+    var tg = $("rs-paint-tag");
+    if (r) tag(tg, r.air ? "info" : "warn", r.air ? "прогон" : "красит"); else { tg.className = ""; tg.textContent = ""; }
+    guard($("rs-p-run")).innerHTML = r ? "<div>" + (r.air ? "Прогон в воздухе" + (r.away ? " (+" + r.away + " мм)" : "") : "Покраска") + ": " +
+      r.done + " / " + r.total + ", " + Math.round(r.elapsed_s || 0) + " с" + (r.air ? "" : " · клапан " + (r.valve ? "<b>открыт</b>" : "закрыт")) +
+      (r.paused ? " — <b>пауза</b>" : "") + "</div>" + bar(r.total ? 100 * r.done / r.total : 0) : "";
+  }
+  root.addEventListener("click", function (e) {
+    var num = function (id) { return +$(id).value; };
+    if (e.target.closest("#rs-p-set")) send("paint_settings", { standoff: num("rs-p-standoff"), fan: num("rs-p-fan"),
+      overlap: num("rs-p-ov") / 100, speed: num("rs-p-speed") });
+    if (e.target.closest("#rs-p-gset")) send("paint_gun", { x: num("rs-p-gx"), y: num("rs-p-gy"), z: num("rs-p-gz"),
+      open_lead: num("rs-p-lo"), close_lead: num("rs-p-lc"), io_mode: $("rs-p-mode").value });
+    if (e.target.closest("#rs-p-plan")) send("paint_plan", { scan: "" });
+    if (e.target.closest("#rs-p-check")) send("paint_check", { away: Math.max(0, num("rs-p-away") || 0) });
+    if (e.target.closest("#rs-p-air")) {
+      var c = ((state || {}).paint || {}).check;
+      send("paint_run", { air: 1, away: c ? c.away : 0 });
+    }
+    if (e.target.closest("#rs-p-start") && window.confirm("ПОКРАСКА: рука пойдёт по траектории, клапан пистолета будет открываться на полосах.\n" +
+        "Сначала — прогон в воздухе. Держите руку на «СТОП». Начать?")) send("paint_run", { air: 0, away: 0 });
+  });
 
   function renderTile() {
     if (!tile) return;

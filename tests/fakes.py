@@ -62,6 +62,8 @@ class FakeArm:
         self.queue_max = 1000
         self.servo = None        # ServoEsJ: dict(dt, pts [joints], t0) -- the arm at pts[(now - t0) / dt]
         self.servo_log = []      # every pushed joint point -- for tests
+        self.do = {}             # box DO bit -> state
+        self.io_log = []         # (time, "now" | "armed", bit, state, xyz of the flange, cmd id running, dist mm)
 
     def physics(self):
         now = time.monotonic()
@@ -160,6 +162,18 @@ class FakeArm:
         self.queued.append(("C", int(cmd_id), radius_mm))
         self.physics()
         return 0
+
+    def set_box_do(self, bit, on):
+        self.physics()
+        self.do[int(bit)] = bool(on)
+        self.io_log.append((time.monotonic(), "now", int(bit), bool(on), tuple(self.p[:3]), self.cur_id, 0.0))
+
+    def read_box_do(self, bit):
+        return self.do.get(int(bit), False)
+
+    def box_do_before_target(self, bit, on, dist_mm):
+        self.physics()
+        self.io_log.append((time.monotonic(), "armed", int(bit), bool(on), tuple(self.p[:3]), self.cur_id, dist_mm))
 
     def current_cmd_id(self):
         self.physics()
