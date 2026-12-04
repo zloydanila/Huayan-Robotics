@@ -106,6 +106,8 @@ JOG_WATCHDOG_S = 0.3  # SpeedL runtime for jog commands: release / lost connecti
 SHIFT_MAX_MM = 300.0      # "shift area" buttons: max TOTAL shift from the marked corners
 LONG_MOVE_MM = 150.0      # dry run / scan whose first leg is longer than this needs a second click
 REACH_CALLS_PER_TICK = 8   # IK calls (~1.1 ms each on the controller) per control tick for the reachability check
+REACH_IDLE_BUDGET_S = 0.022  # ...and while the arm stands still: IK calls for this long per tick (~20 calls) -- the
+                             # check / the max-area map finish ~2.5x sooner; the 30 fps loop still keeps its pace
 LIVE_PROBE_PERIOD_S = 0.0  # pause between live probes (camera view edges): none -- a probe takes ~4 ticks anyway
 GUARD_ACCEPT_MAX_MM = 100.0  # "it's part of the wall": the look-ahead threshold is never raised above this
                              # (the camera would come nearer than ~16 cm, where the depth stops measuring)
@@ -152,6 +154,8 @@ ELFIN_HOST = "192.168.157.2"
 ELFIN_PORT = 10003
 WARMUP_SECONDS = 8.0
 HEARTBEAT_TIMEOUT_S = 3.0  # no browser ping for this long while the service drives the arm -> stop
+CAMERA_STALL_S = 1.5       # no camera frame for this long while the service drives the arm -> stop: every check
+                           # (obstacle in frame, guard ahead, heartbeat) and every job step runs on a frame
 PREVIEW_EVERY_N_FRAMES = 3  # ~10fps preview
 PREVIEW_W = 480
 MOTION_STATES = (STATE_RUNNING, STATE_RECOVERING, STATE_AVOIDING)
@@ -247,6 +251,19 @@ class RawshanService:
     def heartbeat(self):
         self._last_heartbeat = time.monotonic()
 
+    def stop_now(self):
+        """СТОП from the page, called from the web server's thread: the arm is stopped AT ONCE (the controller
+        SDK serialises calls with its own lock), not after whatever the service thread is busy with (a route
+        check through IK, waiting for the arm to settle -- seconds), and the "stop" command then tidies the
+        station's state in order. A move the busy thread sends right after this is stopped again by that command."""
+        arm = self.arm
+        if arm is not None:
+            try:
+                arm.stop()
+            except Exception:
+                log.exception("immediate stop failed (the queued stop follows)")
+        self.command("stop")
+
     def snapshot(self) -> dict:
         with self._lock:
             return dict(self._snapshot)
@@ -329,7 +346,9 @@ class RawshanService:
     def _tick(self):
         frame = self.cam.read(timeout_ms=200)
         if frame is None:
+            self._camera_silent()
             return
+        self._no_frame_since = None
         pose = self.arm.read_tcp_pose().as_tuple()
         self._last_pose = pose
         if self._demo.run is not None:
@@ -408,6 +427,29 @@ class RawshanService:
         if self._frame_no % PREVIEW_EVERY_N_FRAMES == 0:
             self._encode_preview(frame, prot)
         self._update_snapshot(pose, dist_mm, protrusion_text)
+
+    def _camera_silent(self):
+        """No frame this tick. A MoveL / a queued route already sent goes on by itself on the controller, but
+        without frames nothing here watches it: no obstacle check, no guard ahead, no heartbeat, no job step
+        (a pause of the program is never taken). So a silence over CAMERA_STALL_S while the service drives the
+        arm stops it. (SpeedL -- the hold, a jog -- also stops by its own watchdog; here it is told.)"""
+        now = time.monotonic()
+        since = self.__dict__.get("_no_frame_since")
+        if since is None:
+            self._no_frame_since = now
+            return
+        if now - since < CAMERA_STALL_S:
+            return
+        text = f"камера не присылает кадры {now - since:.1f} с"
+        if self._scan is not None:
+            self._abort_scan(text)
+        elif self.controller.state in MOTION_STATES:
+            self.arm.stop()
+            self.controller.state = STATE_READY
+            self._msg(f"Удержание остановлено: {text}, рука стоит", "error")
+        else:
+            return
+        self._update_snapshot(self._last_pose, None, "")
 
     def _safe_hook(self, name, fn, *args):
         """A process's per-frame hook: an error there is logged once and never stops the control loop
@@ -657,7 +699,7 @@ class RawshanService:
             self._reach = None
             return
         try:
-            for _ in range(REACH_CALLS_PER_TICK):
+            for _ in self._ik_calls():
                 r["done"], r["total"] = next(r["job"])
         except StopIteration as stop:
             self._reach = None
@@ -673,6 +715,18 @@ class RawshanService:
         except ElfinError as e:   # a failed calculation is not a robot fault: the arm is not moving for it
             self._reach = None
             self._msg(f"Проверка досягаемости прервана: {e}", "warn")
+
+    def _ik_calls(self):
+        """How many IK steps a background job may take this tick: REACH_CALLS_PER_TICK while the arm moves
+        (the hold / a jog need the loop), as many as fit in REACH_IDLE_BUDGET_S while it stands still."""
+        if self._arm_moving():
+            yield from range(REACH_CALLS_PER_TICK)
+            return
+        end = time.monotonic() + REACH_IDLE_BUDGET_S
+        n = 0
+        while n < REACH_CALLS_PER_TICK or time.monotonic() < end:
+            yield n
+            n += 1
 
     def _process_idle_tick(self) -> bool:
         """The active process's own calculation (Process.idle_tick); an error there never stops the loop."""
@@ -2091,7 +2145,7 @@ class RawshanService:
             self._msg("Поиск максимальной области прерван: рука поехала", "warn")
             return
         try:
-            for _ in range(REACH_CALLS_PER_TICK):
+            for _ in self._ik_calls():
                 step = next(a["job"])
                 if step is not None:
                     a["done"], a["total"] = step

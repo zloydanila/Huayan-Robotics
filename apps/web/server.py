@@ -321,7 +321,10 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
                 body = {}
         args = command_args(name, body)
         svc.heartbeat()
-        svc.command(name, **args)
+        if name == "stop":
+            svc.stop_now()            # the arm stops now, not after the service thread's current work
+        else:
+            svc.command(name, **args)
         return {"ok": True}
 
     @app.get("/rawshan/api/stream.mjpg")

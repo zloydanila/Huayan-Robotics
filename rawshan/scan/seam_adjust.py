@@ -68,14 +68,15 @@ def _frame_cells(pts_cam_m: np.ndarray, pose: np.ndarray, o, n, u, v, intr, lo, 
     iv = np.floor((t - lo[1]) / cell_mm).astype(np.int64)
     ok = (iu >= 0) & (iu < shape[1]) & (iv >= 0) & (iv < shape[0])
     flat = iv[ok] * shape[1] + iu[ok]
-    order = np.argsort(flat, kind="stable")
+    order = np.lexsort((h[ok], flat))          # by cell, then by height: a cell's median is one or two reads
     flat = flat[order]
     cols = [x[ok][order] for x in (h, s, t, pu, pv)]
     uniq, start, counts = np.unique(flat, return_index=True, return_counts=True)
     keep = counts >= MIN_POINTS_PER_CELL
     out = {}
     hs = cols[0]
-    med = np.array([np.median(hs[a:a + c]) for a, c in zip(start[keep], counts[keep])])
+    a, c = start[keep], counts[keep]
+    med = 0.5 * (hs[a + (c - 1) // 2] + hs[a + c // 2])
     sums = [np.add.reduceat(x, start)[keep] / counts[keep] for x in cols[1:]]
     for k, idx in enumerate(uniq[keep]):
         out[int(idx)] = (med[k], sums[0][k], sums[1][k], sums[2][k], sums[3][k])

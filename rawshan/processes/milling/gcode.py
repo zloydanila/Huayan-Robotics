@@ -160,6 +160,7 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
     prog = Program()
     pos = list(map(float, start))
     motion, plane, scale, absolute, arc_abs, feed = None, 17, 1.0, True, False, None
+    spindle_s, tool = None, 0             # modal: S and T stay set until changed ("S12000" then "M3" a line later)
     ended = False
     src = text.splitlines()
     prog.lines = len(src)
@@ -223,13 +224,19 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
                     prog.warnings.append((ln, f"G{g:g} -- неизвестно, пропущено"))
             if len(prog.errors) > n_err:
                 continue                                   # an unsupported G on this line: do not move on it
+            if "S" in vals:
+                spindle_s = vals["S"]
+            if "T" in vals:
+                tool = int(vals["T"])
             for m in ms:
                 if m in (3, 4):
-                    prog.events.append(Event("spindle", vals.get("S", 0.0) * (1 if m == 3 else -1), ln))
+                    if not spindle_s:
+                        prog.warnings.append((ln, f"M{m} без оборотов S -- обороты шпинделя не заданы"))
+                    prog.events.append(Event("spindle", (spindle_s or 0.0) * (1 if m == 3 else -1), ln))
                 elif m == 5:
                     prog.events.append(Event("spindle", 0.0, ln))
                 elif m == 6:
-                    prog.events.append(Event("tool", int(vals.get("T", 0)), ln))
+                    prog.events.append(Event("tool", tool, ln))
                 elif m in (7, 8, 9):
                     prog.events.append(Event("coolant", m != 9, ln))
                 elif m in (0, 1):
