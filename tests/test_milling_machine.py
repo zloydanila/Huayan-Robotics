@@ -309,6 +309,17 @@ class MachineTest(unittest.TestCase):
             self.tool_ucs(rpy, p1, p1 + [200.0, 0, 0], p1 + [100.0, 1.0, 0])
         self.assertIn("одной прямой", str(e.exception))
 
+    def test_limits_follow_the_controller(self):
+        self.assertEqual(self.m.limits_range["feed"], [1.0, 200.0])                # поддельная рука: 250 мм/с
+        self.m.command("limits", feed=120, blend=0.8, merge=0.1)
+        self.assertEqual((self.m.limits_run["feed"], self.m.limits_run["blend"], self.m.limits_run["merge"]), (120.0, 0.8, 0.1))
+        self.m.lin_vmax = 100.0
+        with self.assertRaises(RuntimeError) as e:
+            self.m.command("limits", feed=120)
+        self.assertIn("предел контроллера", str(e.exception))
+        with self.assertRaises(RuntimeError):
+            self.m.command("limits", acc=3000)                                      # больше 2500
+
     def test_unknown_command(self):
         with self.assertRaises(RuntimeError):
             self.m.command("format_disk")

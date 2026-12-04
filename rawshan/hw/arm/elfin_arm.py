@@ -232,6 +232,12 @@ class ElfinArm:
         self._check(self.cps.HRIF_ReadJointMaxVel(self.box_id, self.rbt_id, result), "ReadJointMaxVel")
         return tuple(float(v) for v in result[0:6])
 
+    def read_linear_max_vel(self) -> float:
+        """Max linear TCP speed (mm/s) set on the controller (HRIF_ReadLinearMaxSpeed)."""
+        result = []
+        self._check(self.cps.HRIF_ReadLinearMaxSpeed(self.box_id, self.rbt_id, result), "ReadLinearMaxSpeed")
+        return float(result[0])
+
     def read_joint_max_acc(self) -> tuple:
         """Max joint accelerations (deg/s^2) set on the controller (HRIF_ReadJointMaxAcc); a move asking for
         more is refused with 40083."""

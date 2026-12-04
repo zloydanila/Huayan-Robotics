@@ -75,5 +75,45 @@ class Build(unittest.TestCase):
         self.assertAlmostEqual(last[0], 110.0)
 
 
+
+class Merge(unittest.TestCase):
+    """Почти прямые G1 -> одна MoveL (CAM-рельеф: тысячи отрезков по долям миллиметра)."""
+
+    def prog(self, pts, feed=600):
+        lines = ["G21 G90", "G0 X0 Y0 Z0", f"G1 X{pts[0][0]:.4f} Y{pts[0][1]:.4f} F{feed}"]
+        lines += [f"X{x:.4f} Y{y:.4f}" for x, y in pts[1:]]
+        return "\n".join(lines + ["M30"]) + "\n"
+
+    def cut(self, cmds):
+        return [c for c in cmds if c["line"] > 0]
+
+    def test_noisy_line_is_one_move(self):
+        rng = np.random.default_rng(1)
+        pts = [(0.5 * i, rng.uniform(-0.005, 0.005)) for i in range(1, 101)]      # 50 мм, шум 5 мкм
+        cmds, _ = build(self.prog(pts))
+        cut = self.cut(cmds)
+        self.assertEqual(len(cut), 1)
+        self.assertAlmostEqual(cut[0]["length"], 50.0, delta=0.01)
+        raw, _ = S.build(G.parse(self.prog(pts)), UCS, (0, 0, 0), RPY, (0, 0, 0), (100.0, 50.0, 60.0), 0.0,
+                         merge_tol=0)
+        self.assertEqual(len(self.cut(raw)), 100)                                 # без слияния -- как было
+
+    def test_corner_and_reversal_are_kept(self):
+        cmds, _ = build(self.prog([(10, 0), (20, 0), (20, 10), (20, 20)]))
+        self.assertEqual(len(self.cut(cmds)), 2)                                   # угол 90°: два хода
+        cmds, _ = build(self.prog([(10, 0), (20, 0), (5, 0)]))
+        self.assertEqual(len(self.cut(cmds)), 2)                                   # туда и обратно -- не сливать
+
+    def test_not_through_spindle_or_feed_change(self):
+        text = "G21 G90\nG0 X0 Y0 Z0\nG1 X10 F600\nM3 S10000\nG1 X20\nG1 X30 F1200\nM30\n"
+        cmds, pauses = build(text)
+        self.assertEqual(len(self.cut(cmds)), 3)
+        self.assertEqual(len(pauses), 1)
+
+    def test_blend_parameter(self):
+        cmds, _ = S.build(G.parse(self.prog([(50, 0), (50, 50)])), UCS, (0, 0, 0), RPY, (0, 0, 0),
+                          (100.0, 50.0, 60.0), 0.0, blend=1.5)
+        self.assertEqual(self.cut(cmds)[0]["radius"], 1.5)
+
 if __name__ == "__main__":
     unittest.main()

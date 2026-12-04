@@ -187,6 +187,9 @@ class FakeArm:
     def read_joint_max_vel(self):
         return (120.0, 120.0, 150.0, 180.0, 180.0, 180.0)
 
+    def read_linear_max_vel(self):
+        return 250.0
+
     def read_joint_max_acc(self):
         return (300.0, 300.0, 400.0, 600.0, 600.0, 600.0)
 

@@ -58,14 +58,20 @@ COMMANDS = {
     "resume": set(),                # после паузы / просьбы включить шпиндель
     "stop": set(),
     "speed": {"pct"},               # override контроллера, 1..100 %
-    "limits": {"feed", "rapid", "acc"},  # макс. подача и холостой ход (мм/с), ускорение (мм/с²) -- для запуска
+    "limits": {"feed", "rapid", "acc", "blend", "merge"},  # подача, холостой ход (мм/с), ускорение (мм/с²),
+                                    # скругление углов и допуск слияния почти прямых отрезков (мм)
     "tool_axis": {"ax", "ay"},      # ось фрезы к фланцу: поворот вокруг X, потом Y фланца, градусы (0, 0 = соосно)
     "tool_axis_down": set(),        # фреза сейчас смотрит строго вниз -- посчитать ось фрезы к фланцу
     "align_down": set(),            # довернуть фрезу строго вертикально вниз
     "ucs_tool": set(),              # UCS «по фрезе»: начало -- точка 1, Z против оси фрезы, X -- к точке 2, +Y -- в сторону точки 3;
                                     # ориентация фрезы всю программу -- как в точке 1
 }
-LIMITS = dict(feed=(1.0, 100.0), rapid=(1.0, 150.0), acc=(50.0, 3000.0))   # допустимые диапазоны
+LIMITS = dict(feed=(1.0, 200.0), rapid=(1.0, 300.0), acc=(50.0, 2500.0), blend=(0.0, 2.0),
+              merge=(0.0, 0.2))   # допустимые диапазоны
+# (ускорение: SetLinearMaxAcc контроллера -- до 2500 мм/с²; подача и холостой ход -- ещё и не больше
+#  линейной скорости контроллера, она читается при подключении)
+LIMIT_NAMES = {"feed": "подача", "rapid": "холостой ход", "acc": "ускорение", "blend": "скругление",
+               "merge": "допуск слияния"}
 
 
 class Machine:
@@ -85,6 +91,7 @@ class Machine:
         self._check_job = None            # идущая проверка
         self.job = None                   # идущая программа (очередь команд)
         self.limits = self.vmax = self.space = None   # пределы руки для проверки (on_connect)
+        self.lin_vmax = None                           # линейная скорость контроллера, мм/с (on_connect)
         self._confirm = None
         self._speed_pct = 30
         self._ovr_pending = None
@@ -103,6 +110,10 @@ class Machine:
             except Exception as e:            # noqa: BLE001 -- проверка просто будет без этого предела
                 setattr(self, attr, None)
                 self.msg(f"не прочитано {fn}: {e} -- проверка будет без этого", "warn")
+        try:
+            self.lin_vmax = float(self.arm.read_linear_max_vel())
+        except Exception:                     # noqa: BLE001 -- тогда только наш потолок
+            self.lin_vmax = None
 
     def on_disconnect(self):
         self.job = None
@@ -120,6 +131,8 @@ class Machine:
             d = {}
         d.setdefault("ucs", {})
         d.setdefault("limits", dict(feed=S.RUN_MAX_MM_S, rapid=C.RUN_RAPID_MM_S, acc=S.ACC_MM_S2))
+        d["limits"].setdefault("blend", S.BLEND_MM)
+        d["limits"].setdefault("merge", S.MERGE_TOL_MM)
         d.setdefault("tool_axis", [0.0, 0.0])
         return d
 
@@ -168,21 +181,34 @@ class Machine:
     def limits_run(self):
         return dict(self._store["limits"])
 
-    def set_limits(self, feed=None, rapid=None, acc=None):
+    @property
+    def limits_range(self):
+        """Допустимые диапазоны полей -- с учётом линейной скорости контроллера."""
+        out = {k: list(v) for k, v in LIMITS.items()}
+        if self.lin_vmax:
+            for k in ("feed", "rapid"):
+                out[k][1] = max(out[k][0], min(out[k][1], self.lin_vmax))
+        return out
+
+    def set_limits(self, feed=None, rapid=None, acc=None, blend=None, merge=None):
         """Макс. подача, скорость холостых ходов (мм/с), ускорение (мм/с²) -- для следующего запуска. Во время
         программы скорость меняет только ползунок % (override контроллера)."""
         lim = self._store["limits"]
-        for k, v in (("feed", feed), ("rapid", rapid), ("acc", acc)):
+        rng = self.limits_range
+        for k, v in (("feed", feed), ("rapid", rapid), ("acc", acc), ("blend", blend), ("merge", merge)):
             if v is None:
                 continue
-            lo, hi = LIMITS[k]
+            lo, hi = rng[k]
             v = float(v)
             if not lo <= v <= hi:
-                raise RuntimeError(f"{ {'feed': 'подача', 'rapid': 'холостой ход', 'acc': 'ускорение'}[k]}: {lo:g}…{hi:g}")
-            lim[k] = round(v, 1)
+                raise RuntimeError(f"{LIMIT_NAMES[k]}: {lo:g}…{hi:g}" +
+                                   (" (предел контроллера)" if k in ("feed", "rapid") and self.lin_vmax and hi == self.lin_vmax else ""))
+            lim[k] = round(v, 3 if k in ("blend", "merge") else 1)
         self._save_store()
         self.msg(f"Запуск: подача до {lim['feed']:g} мм/с, холостой ход {lim['rapid']:g} мм/с, "
-                 f"ускорение {lim['acc']:g} мм/с²" + (" (для следующего запуска)" if self.job else ""))
+                 f"ускорение {lim['acc']:g} мм/с², скругление углов {lim.get('blend', S.BLEND_MM):g} мм, "
+                 f"допуск слияния {lim.get('merge', S.MERGE_TOL_MM):g} мм" +
+                 (" (для следующего запуска)" if self.job else ""))
 
     def _tool_rpy(self, pose):
         if self.fixed_rpy is not None:                # UCS «по фрезе»: как поставили в нуле
@@ -511,7 +537,8 @@ class Machine:
         rpy = self._tool_rpy(pose)
         lim = self._store["limits"]
         cmds, pauses = S.build(prog, self.ucs, self.zero, rpy, self.tcp_offset, self._tip(pose), lift,
-                               max_feed=lim["feed"], rapid=lim["rapid"])
+                               max_feed=lim["feed"], rapid=lim["rapid"], blend=lim.get("blend", S.BLEND_MM),
+                               merge_tol=lim.get("merge", S.MERGE_TOL_MM))
         if not cmds:
             raise RuntimeError("в программе нет перемещений")
         if not self._long_move_ok(cmds[min(1, len(cmds) - 1)]["to"], "к началу программы"):
@@ -669,6 +696,7 @@ class Machine:
             line=r["cmds"][min(r["cur"], len(r["cmds"]) - 1)]["line"] if r["cmds"] else 0,
             elapsed_s=round(time.monotonic() - r["t0"]))
         return dict(connected=self.arm is not None, run=run, speed_pct=self._speed_pct, limits=self.limits_run,
+                    limits_range=self.limits_range, lin_vmax=self.lin_vmax,
                     tool_axis=list(self.tool_axis),
                     tool_to_part_deg=None if self.tool_to_part_deg is None else round(self.tool_to_part_deg, 2),
                     ucs_mode=None if self.ucs is None else ("tool" if self.fixed_rpy else "3pt"),

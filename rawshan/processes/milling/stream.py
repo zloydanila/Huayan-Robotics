@@ -7,6 +7,10 @@ G0 / G1 -> MoveL (прямая), G2 / G3 -> MoveC (дуга через три т
   * MovePathL -- плавно, но вписывает свою кривую без допуска: квадрат +-3..12 мм, прямую не считает;
   * MoveL + MoveC в очереди, acc 1000: окружность 7,9 с (идеал 7,9), «стадион» 6,6 с (6,4), 0,03-0,14 мм.
 
+Подряд идущие G1, лежащие на одной прямой в пределах MERGE_TOL_MM (CAM-рельеф: тысячи отрезков по
+0,02-0,5 мм), сливаются в одну MoveL: на каждом стыке рука сбрасывает скорость, а длинный ход она проходит
+на полной подаче. Через M3 / M0 и смену скорости не сливается.
+
 Винтовая дуга (G2/G3 со сменой третьей оси) -- MoveL по её точкам (MoveC плоский). Дуга больше ~170°
 (и полный круг) делится на части: три точки MoveC должны однозначно задавать дугу.
 """
@@ -23,6 +27,8 @@ RUN_MAX_MM_S = 30.0         # подача не быстрее (первые п�
 ARC_MAX_DEG = 170.0         # одна MoveC -- не больше этого
 HELIX_MM = 0.01             # дуга со сменой третьей оси больше этого -- винтовая, MoveL
 HELIX_GAP_MM = 1.0          # шаг точек винтовой дуги
+MERGE_TOL_MM = 0.05         # точки G1 ближе этого к прямой -- одна MoveL (TEST_RELIEF2: 32835 -> 15727 команд)
+MERGE_MAX_PTS = 200         # не больше стольких G1 в одной MoveL (перебор при слиянии -- квадратичный)
 
 
 def _circle(a, b, c):
@@ -53,7 +59,8 @@ def _arc_pieces(pts):
     return [(pts[(i0 + i1) // 2], pts[i1], i0, i1) for i0, i1 in zip(cuts, cuts[1:])]
 
 
-def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_MM_S, rapid=RUN_RAPID_MM_S):
+def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_MM_S, rapid=RUN_RAPID_MM_S,
+          blend=BLEND_MM, merge_tol=MERGE_TOL_MM):
     """-> (cmds, pauses).
 
     cmds: [dict(kind "L" | "C", to=поза фланца, via=поза фланца (C), speed мм/с, radius мм, line, length мм)]
@@ -61,7 +68,8 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
       Сначала подход: вверх по Z UCS до безопасной высоты, над первой точкой, вниз (line 0).
     pauses: {индекс команды: текст} -- перед ней рука стоит и ждёт «Продолжить» (M3/M4 при резке, M0/M1).
     lift_mm поднимает всю программу по Z UCS (прогон в воздухе). max_feed -- подача не быстрее (мм/с), rapid --
-    скорость холостых ходов и подхода (мм/с)."""
+    скорость холостых ходов и подхода (мм/с). blend -- скругление стыков (мм), merge_tol -- допуск слияния
+    почти прямых G1 (мм, 0 -- не сливать)."""
     z0 = np.asarray(zero, float) + [0.0, 0.0, lift_mm]
     rpy = tuple(rpy)
 
@@ -87,8 +95,11 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
             end = i == len(pts) - 1
             if not end and helix and math.dist(p, last) < HELIX_GAP_MM:
                 continue
-            cmds.append(dict(kind="L", to=pose(p), speed=speed, line=m.line, length=math.dist(last, p), prog=p))
+            cmds.append(dict(kind="L", to=pose(p), speed=speed, line=m.line, length=math.dist(last, p), prog=p,
+                             frm=last))
             last = p
+    if merge_tol > 0:
+        cmds = _merge_lines(cmds, [e.line for e in prog.events], merge_tol)
     if not cmds:
         return [], {}
     # подход: вверх по Z UCS до безопасной высоты, над первой точкой, вниз к ней (первой командой программы)
@@ -125,7 +136,7 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
         if nxt is None or (i + 1) in pauses:
             c["radius"] = 0.0
         else:
-            c["radius"] = round(min(BLEND_MM, 0.4 * c["length"], 0.4 * nxt["length"]), 3)
+            c["radius"] = round(min(blend, 0.4 * c["length"], 0.4 * nxt["length"]), 3)
     return cmds, pauses
 
 
@@ -142,3 +153,44 @@ def _helical(pts):
             return True
     n = n / np.linalg.norm(n)
     return max(abs(float((np.asarray(p, float) - a) @ n)) for p in pts) > HELIX_MM
+
+
+def _seg_dist(p, a, b):
+    """Расстояние от точки p до отрезка a-b (не до прямой: разворот «туда-обратно» по одной линии не сольётся)."""
+    abx, aby, abz = b[0] - a[0], b[1] - a[1], b[2] - a[2]          # без numpy: зовётся сотни тысяч раз
+    apx, apy, apz = p[0] - a[0], p[1] - a[1], p[2] - a[2]
+    ab2 = abx * abx + aby * aby + abz * abz
+    t = 0.0 if ab2 == 0 else max(0.0, min(1.0, (apx * abx + apy * aby + apz * abz) / ab2))
+    dx, dy, dz = apx - t * abx, apy - t * aby, apz - t * abz
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
+def _merge_lines(cmds, event_lines, tol=MERGE_TOL_MM, max_pts=MERGE_MAX_PTS):
+    """Подряд идущие L с одной скоростью, все точки которых не дальше tol от отрезка «начало первой -- конец
+    последней», -- одна L (конец, поза, строка -- от последней). Через строки событий (M3, M0) не сливает."""
+    out, run = [], []
+
+    def flush():
+        if not run:
+            return
+        first, lastc = run[0], run[-1]
+        c = dict(lastc)
+        c["frm"] = first["frm"]
+        c["length"] = math.dist(first["frm"], lastc["prog"])
+        out.append(c)
+        run.clear()
+
+    for c in cmds:
+        ok = (c["kind"] == "L" and bool(run) and c["speed"] == run[0]["speed"] and len(run) < max_pts
+              and not any(run[-1]["line"] < e <= c["line"] for e in event_lines))
+        if ok:
+            a = run[0]["frm"]
+            ok = all(_seg_dist(r["prog"], a, c["prog"]) <= tol for r in run)
+        if not ok:
+            flush()
+        if c["kind"] == "L":
+            run.append(c)
+        else:
+            out.append(c)
+    flush()
+    return out

@@ -158,14 +158,16 @@
   // --- скорость и ограничения ---------------------------------------------------------------------
   $("ovr").addEventListener("input", function (e) { $("ovr-v").textContent = e.target.value + "%"; });
   $("ovr").addEventListener("change", function (e) { send("speed", { pct: +e.target.value }); });
-  ["feed", "rapid", "acc"].forEach(function (k) {
+  var LIM_KEYS = ["feed", "rapid", "acc", "blend", "merge"], limRangeKey = "";
+  LIM_KEYS.forEach(function (k) {
     var num = $("lim-" + k), rng = $("lim-" + k + "-r");
     rng.addEventListener("input", function () { num.value = rng.value; num.__dirty = true; });
     num.addEventListener("input", function () { rng.value = num.value; num.__dirty = true; });
   });
   $("lim-set").addEventListener("click", function () {
-    send("limits", { feed: +$("lim-feed").value, rapid: +$("lim-rapid").value, acc: +$("lim-acc").value });
-    ["feed", "rapid", "acc"].forEach(function (k) { $("lim-" + k).__dirty = false; });
+    send("limits", { feed: +$("lim-feed").value, rapid: +$("lim-rapid").value, acc: +$("lim-acc").value,
+                     blend: +$("lim-blend").value, merge: +$("lim-merge").value });
+    LIM_KEYS.forEach(function (k) { $("lim-" + k).__dirty = false; });
   });
 
   // --- джойстик: держать (повтор jog каждые 100 мс) или шаг ----------------------------------------
@@ -325,8 +327,17 @@
 
     // скорость и ограничения
     if (document.activeElement !== $("ovr") && m.speed_pct) { $("ovr").value = m.speed_pct; $("ovr-v").textContent = m.speed_pct + "%"; }
-    var lim = m.limits || {};
-    ["feed", "rapid", "acc"].forEach(function (k) {
+    var lim = m.limits || {}, rng = m.limits_range;
+    if (rng && JSON.stringify(rng) !== limRangeKey) {          // верх полей -- с учётом скорости контроллера
+      limRangeKey = JSON.stringify(rng);
+      LIM_KEYS.forEach(function (k) {
+        if (!rng[k]) return;
+        [$("lim-" + k), $("lim-" + k + "-r")].forEach(function (el) { el.min = rng[k][0]; el.max = rng[k][1]; });
+        $("lim-" + k + "-r").title = "до " + rng[k][1] + ((k === "feed" || k === "rapid") && m.lin_vmax && rng[k][1] === m.lin_vmax ?
+          " — предел контроллера" : "");
+      });
+    }
+    LIM_KEYS.forEach(function (k) {
       var num = $("lim-" + k);
       if (!num.__dirty && document.activeElement !== num && lim[k] != null) { num.value = lim[k]; $("lim-" + k + "-r").value = lim[k]; }
     });
