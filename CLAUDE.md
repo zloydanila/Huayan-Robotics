@@ -36,7 +36,8 @@ rawshan/                      ← корень репозитория
 │   │                  plane.py (RANSAC-плоскость); migrate.py — перенос данных со старой раскладки
 │   ├── hw/         1  железо, о задаче не знает:
 │   │   ├── camera/    ferret_camera (драйвер), frame_processing (усреднение, IR-шумодав, облако,
-│   │   │              colorize_depth), camera_color (цвет на сетку глубины), depth_pattern (волна)
+│   │   │              colorize_depth), camera_color (цвет на сетку глубины), depth_pattern (волна),
+│   │   │              body (что висит на фланце — капсулы корпуса камеры, крепления, запястья)
 │   │   ├── arm/       elfin_arm, modbus_bridge; __init__ кладёт vendor/elfin-sdk (CPS) в sys.path
 │   │   └── tool/      quicklink (замок), tool_station (взять/вернуть инструмент)
 │   ├── calib/      2  board, calib_color, collect, solve (hand-eye), color_depth, to_base
@@ -47,8 +48,12 @@ rawshan/                      ← корень репозитория
 │   │                  relief (мелкие неровности), map_view (карта для клика); wall_heightmap — и файлы
 │   │                  heightmap.npz (load_heightmap / save_heightmap_npz)
 │   │   └── object/    скан ОБЪЕКТА со всех сторон сам (деталь на столе; целая машина — заложено):
-│   │                  voxels (что известно о пространстве, граница), model (кадры в базу + ICP, облако),
-│   │                  planner (следующий вид + безопасность), job (задание станции), table, store,
+│   │                  voxels (что известно о пространстве, граница), model (кадры в базу + ICP, облако;
+│   │                  деталь = подтверждённое 2 кадрами связное ядро — против призраков Ferret),
+│   │                  cloud (быстрый кадр → точки, без шумодава стены), mesh (сетка: кадры в TSDF —
+│   │                  UniformTSDFVolume, Scalable в нашей сборке Open3D пустой; mesh.ply + mesh.bin),
+│   │                  planner (следующий вид), safety (поза / переезд: корпус против стола и детали),
+│   │                  job (задание станции), table, store,
 │   │                  stands (несколько стоянок робота — на будущее), sim (стол+деталь+камера для тестов)
 │   ├── motion/     4  standoff_safety (дистанция, препятствия, регулятор), standoff_calibration
 │   │                  (сохранение калибровки осей), scan_guard (препятствие впереди), arm_route (проверка
@@ -64,6 +69,7 @@ rawshan/                      ← корень репозитория
 │   └── station/    6  service.py — RawshanService: один поток владеет камерой и рукой; общее для всех
 │                      процессов + активный процесс (select_process). Процессы знает только через registry
 ├── apps/web/                 веб-панель: server.py (FastAPI поверх пульта Huayan, общие маршруты) +
+│                             static/obj3d.js — 3D-просмотр сетки скана детали (three.js из vendor/) +
 │                             routes/<процесс>.py (маршруты процесса: plaster — план, стены, отчёт…) + static/
 ├── experiments/              испытательные проги (могут импортировать пакет, пакет их — никогда):
 │   ├── ferret/               точность камеры (отчёт PDF, рекомендуемая дистанция 260 мм), single_shot UI,
@@ -167,7 +173,14 @@ SDK, вендорные XU-команды активации проектора,
 - **Скан детали** (`rawshan/scan/object/`, `docs/object_scan.md`): нужен «Запомнить стол»
   (`calib/object_table.json`); логику обхода проверять в симуляторе `rawshan/scan/object/sim.py`
   (стол + деталь мешами, камера с дальностью Ferret 17–34 см) — тесты `tests/test_object_scan.py`.
-  Безопасность поз и переездов — `planner.py` (капсула камера+фланец, стол, деталь, «столб» под ней).
+  Безопасность поз и переездов — `safety.py`: всё на фланце капсулами (`hw/camera/body.py`, размеры не
+  мерены, камеры CV нет — `calib/camera_body.json`), 10 см до стола, 6 см до детали, «столб» под деталью, переезд как MoveL (поворот
+  по дуге). Калибровка СТЕНЫ (автокалибровка) скану детали не нужна и над столом не работает — нужен hand-eye.
+- **Джог** (`station/service.py`, `_cmd_jog`): с hand-eye «к поверхности» = вдоль оси камеры (стол сверху —
+  как стена); пусто в кадре → ползёт (дальше 34 см) или не пускает (пропало в последние 20 см); у процесса со
+  сканом детали и запомненным столом — стоп, когда корпус в 10 см от стола. В `tests/fakes.py` стена вдоль +X
+  при фланце rpy 0 не сходится с настоящей hand-eye — там `svc._jog_X = None`; джог над столом —
+  `tests/test_object_jog.py`.
 - **Старая раскладка** (`modules/...`, `robot/`): веб-сервер при старте сам переносит данные
   компьютера в `data/` и `calib/` (`rawshan.core.migrate`, ничего не перезаписывает). Вручную:
   `.\.venv\Scripts\python.exe -m rawshan.core.migrate`.

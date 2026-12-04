@@ -6,14 +6,13 @@ best depth accuracy); each pose is scored by how many frontier voxels it would s
 stopping at the part / table) against how far the arm has to go. The best ones go to the station, which
 checks them through the controller's inverse kinematics and drives to the first that passes.
 
-Safety of a pose -- the camera + flange as a capsule (flange origin -> camera, radius CAPSULE_R_MM) must be:
-  * inside the work volume (a box around where the scan started, above the table);
-  * at least TABLE_CLEAR_MM above the table;
-  * at least PART_CLEAR_MM from the part as seen so far, and out of the "column" under every seen bit of
-    it: per cell of the table, nothing lower than the part's highest point there (+ clearance) -- what is
-    under a seen surface is unknown and may be part of it. Per cell, not the part's overall top: over the
-    low step of an L-shaped part the camera has to come down to see it (the Ferret sees 34 cm at most);
-and every move between views goes up to a safe height, over, and down (transit()), checked the same way.
+Safety of a pose and of every move (safety.py): everything on the flange -- the camera BODY, its bracket,
+the wrist (rawshan/hw/camera/body.py) -- kept table_gap_mm off the table, part_gap_mm off the part seen so far
+and out of the "column" under it, inside the work volume; moves checked along the real MoveL (the turn swings
+the camera's ends along an arc). Every view is tried with the camera turned about its axis three ways (the
+smallest wrist turn; the long side of the camera level, bracket up or down) and the first safe one is taken:
+low side views need the camera lying flat, its corner would hit the table otherwise. Moves between views go
+up to a safe height, over, and down (transit()) when the straight way is not safe.
 What this does NOT protect against: things beside the part that the camera never saw (the Ferret sees
 17-34 cm only) -- keep the table around the part clear, start with low speed, STOP at hand.
 """
@@ -25,19 +24,23 @@ import numpy as np
 
 from rawshan.scan.object import table as TBL
 from rawshan.scan.object.geometry import look_at, flange_pose_for, pixel_rays, rotation_deg
-from rawshan.scan.object.voxels import PART, dilate_box
+from rawshan.scan.object.safety import Safety
+from rawshan.scan.object.voxels import PART
 
 
 @dataclass
 class Settings:
     standoff_mm: float = 260.0        # camera -> the surface it looks at
+    min_standoff_mm: float = 200.0    # ... nearer only to keep the table in range:
+    table_view_mm: float = 300.0      # looking down, the table on the camera axis no farther than this (beyond the
+                                      # range the Ferret invents surfaces: 02.12) -- when the standoff allows
     min_range_mm: float = 170.0       # Ferret depth: nothing closer ...
-    max_range_mm: float = 330.0       # ... nor farther (at the precision the scan uses)
+    max_range_mm: float = 310.0       # ... nor farther than is believed (31-34 cm: islands 1-3 cm off, 02.12)
     cluster_mm: float = 60.0          # frontier patches
     rays: tuple = (16, 10)            # rays per candidate for the score
-    table_clear_mm: float = 80.0      # capsule above the table
-    part_clear_mm: float = 60.0       # capsule from the part
-    capsule_r_mm: float = 70.0        # camera + flange + cable around the flange -> camera segment
+    table_gap_mm: float = 100.0       # air between anything on the flange (camera body, bracket, wrist) and the table
+                                      # (60 -> 100 on 02.12: the robot's CV camera under ours is not in the body model)
+    part_gap_mm: float = 60.0         # ... and the part as seen so far
     work_half_mm: float = 600.0       # work volume: this far around the scan's start, horizontally
     work_top_mm: float = 900.0        # ... and up to this high above the table
     max_views: int = 60
@@ -49,7 +52,10 @@ class Settings:
     revisit_deg: float = 10.0         # ... and turned less than this is not taken again
 
 
-# view directions (from the patch towards the camera): the 26 neighbours of a cube, not from below
+ROLL_KEEP_MM = 15.0     # the smallest wrist turn is kept unless another turn is this much farther from the table
+
+# view directions (from the patch towards the camera): the 26 neighbours of a cube, not from below. (8 steeper
+# ones, ~63 deg, tried 02.12 for reach: in the simulation they only added views -- 31 -> 60 on the box)
 _DIRS = [np.array(d, dtype=float) / np.linalg.norm(d) for d in itertools.product((-1, 0, 1), repeat=3)
          if any(d) and d[2] >= 0]
 
@@ -65,68 +71,29 @@ class View:
 
 
 class Planner:
-    def __init__(self, model, T_flange_depth, intr: dict, start_cam_T, settings: Settings = None):
+    def __init__(self, model, T_flange_depth, intr: dict, start_cam_T, settings: Settings = None, safety: Safety = None):
         self.m, self.X, self.intr = model, np.asarray(T_flange_depth, dtype=float), intr
         self.s = settings or Settings()
-        c = np.asarray(start_cam_T)[:3, 3]
-        self.work_center = c - np.asarray(model.table["n"]) * TBL.height(model.table, c)   # on the table under it
-        self._forbidden = None
-        self._column = None
+        self.safety = safety or Safety(model.table, self.X, self.s)
+        self.safety.set_work_center(np.asarray(start_cam_T)[:3, 3])
+        f = np.linalg.inv(self.X)[:3, 3]                 # where the flange is, seen from the camera
+        self._flange_dir = float(np.arctan2(f[1], f[0]))  # ... its direction in the image plane
         self.visited = []                 # camera poses of the shots taken (no second shot from the same place)
         self.blocked = []                 # camera poses the arm cannot reach (IK said no) -- not offered again
+        self.n_unreachable = 0            # views left out (last planning) only because the arm cannot reach them
 
-    # --- safety -------------------------------------------------------------------------------
+    # --- safety (safety.py) -------------------------------------------------------------------
 
     def refresh(self):
-        """Recompute what the capsule must not touch (after the model changed)."""
-        g, s = self.m.grid, self.s
-        part = g.s == PART
-        r = int(math.ceil((s.part_clear_mm + s.capsule_r_mm) / g.res))
-        self._forbidden = dilate_box(part, r)
-        # the column: per XY cell, the highest part voxel there (spread r cells around), as a height above the table
-        nz = part.shape[2]
-        top_k = np.where(part.any(axis=2), nz - 1 - np.argmax(part[:, :, ::-1], axis=2), -1)
-        col = top_k.copy()
-        for axis in (0, 1):                                              # max filter, r cells each way
-            for _ in range(r):
-                col = np.maximum(col, np.maximum(np.roll(col, 1, axis), np.roll(col, -1, axis)))
-        z_top = np.where(col >= 0, g.lo[2] + (col + 1) * g.res, -np.inf)           # base Z of that top
-        self._column = z_top + s.part_clear_mm + s.capsule_r_mm
+        """The model changed: what the things on the flange must keep off."""
+        self.safety.set_part(self.m.grid, self.m.solid_mask)
 
-    def unsafe(self, pts) -> str:
-        """'' if every point is a safe place for the capsule's axis, else why not."""
-        s, g = self.s, self.m.grid
-        pts = np.atleast_2d(np.asarray(pts, dtype=float))
-        h = TBL.height(self.m.table, pts)
-        if (h < s.table_clear_mm + s.capsule_r_mm).any():
-            return "ниже стола + запас"
-        if (h > s.work_top_mm).any():
-            return "выше рабочей зоны"
-        if (np.abs(pts[:, :2] - self.work_center[:2]) > s.work_half_mm).any():
-            return "вне рабочей зоны"
-        ijk, inside = g.index(pts)
-        q = ijk[inside]
-        if len(q) and self._forbidden[q[:, 0], q[:, 1], q[:, 2]].any():
-            return "близко к детали"
-        if len(q) and (pts[inside, 2] < self._column[q[:, 0], q[:, 1]]).any():
-            return "над деталью ниже её верха"
-        return ""
+    def unsafe(self, T_cam) -> str:
+        return self.safety.cam_pose_unsafe(T_cam)
 
-    def capsule(self, T_cam, n: int = 6):
-        """Points along the flange -> camera axis for a camera pose."""
-        f = (np.asarray(T_cam) @ np.linalg.inv(self.X))[:3, 3]
-        c = np.asarray(T_cam)[:3, 3]
-        return f[None, :] + (c - f)[None, :] * np.linspace(0, 1, n)[:, None]
-
-    def segment_unsafe(self, Ta, Tb, step_mm: float = 20.0) -> str:
-        """A straight move of the camera from Ta to Tb (flange and camera interpolated linearly)."""
-        pa, pb = self.capsule(Ta), self.capsule(Tb)
-        n = max(2, int(math.ceil(np.abs(pb - pa).max() / step_mm)) + 1)
-        for t in np.linspace(0, 1, n):
-            why = self.unsafe(pa + (pb - pa) * t)
-            if why:
-                return why
-        return ""
+    def segment_unsafe(self, Ta, Tb) -> str:
+        """A straight move (MoveL) of the camera from Ta to Tb."""
+        return self.safety.cam_move_unsafe(Ta, Tb)
 
     # --- the next view ------------------------------------------------------------------------
 
@@ -142,7 +109,7 @@ class Planner:
         _, inv, cnt = np.unique(key, axis=0, return_inverse=True, return_counts=True)
         inv = inv.reshape(-1)
         out = []
-        part = np.argwhere(g.s == PART)
+        part = np.argwhere(self.m.main_mask if self.m.main_mask is not None else g.s == PART)
         part_c = g.center(part) if len(part) else np.zeros((0, 3))
         for k in np.argsort(-cnt)[:60]:
             ctr = c[inv == k].mean(axis=0)
@@ -159,58 +126,113 @@ class Planner:
         x_hint = np.asarray(cur_T_cam)[:3, 0]
         cur_c = np.asarray(cur_T_cam)[:3, 3]
         views = []
+        self.n_unreachable = 0
         for ctr, o, _n in self.patches(frontier):
             for d in _DIRS:
                 if float(d @ o) < -0.2:                       # look at a patch from its open side
                     continue
-                pos = ctr + d * s.standoff_mm
-                T = look_at(pos, ctr, x_hint)
-                if self.unsafe(self.capsule(T)) or self._visited(T) or self._blocked(T):
+                off = s.standoff_mm
+                if d[2] > 0.5:                                # from above: keep the table in range if it can be
+                    off = float(np.clip(s.table_view_mm - TBL.height(self.m.table, ctr) / d[2],
+                                        s.min_standoff_mm, s.standoff_mm))
+                pos = ctr + d * off
+                rolls = self._safe_rolls(pos, ctr, x_hint)
+                if not rolls or self._visited(rolls[0]):
                     continue
-                tg = g.visible(T, rays, s.min_range_mm, s.max_range_mm, frontier)
+                if all(self._blocked(T) for T in rolls):
+                    self.n_unreachable += 1                   # safe, but the arm cannot get there (IK said no)
+                    continue
+                tg = g.visible(rolls[0], rays, s.min_range_mm, s.max_range_mm, frontier)
                 if len(tg) < s.min_gain:
                     continue
                 move = float(np.linalg.norm(pos - cur_c))
-                turn = rotation_deg(np.asarray(cur_T_cam)[:3, :3], T[:3, :3])
-                score = len(tg) / (1.0 + move / s.move_mm_cost + turn / s.turn_deg_cost)
-                views.append(View(T, flange_pose_for(T, self.X), len(tg), score, tg))
-        views.sort(key=lambda v: -v.score)
+                score = len(tg) / (1.0 + move / s.move_mm_cost)
+                views.append((score, len(tg), tg, rolls))
+        views.sort(key=lambda v: -v[0])
         out = []
-        for v in views:
-            route = self.transit(cur_T_cam, v.T_cam)
-            if route is None:
-                continue
-            v.route = route
-            out.append(v)
+        for score, gain, tg, rolls in views:
+            for T in rolls:                                  # farthest from the table first; the first with a way
+                if self._blocked(T):
+                    continue
+                route = self.transit(cur_T_cam, T)
+                if route is None:
+                    continue
+                turn = rotation_deg(np.asarray(cur_T_cam)[:3, :3], T[:3, :3])
+                v = View(T, flange_pose_for(T, self.X), gain, score / (1.0 + turn / s.turn_deg_cost), tg)
+                v.route = route
+                out.append(v)
+                break
             if len(out) >= s.max_candidates:
                 break
         return out
 
+    def _safe_rolls(self, pos, target, x_hint) -> list:
+        """The camera at pos looking at target, turned about its axis: the smallest wrist turn from now, the
+        long side of the camera level (two ways), the flange side of the camera up -- the safe ones, farthest
+        from the table first (the smallest turn first if it is within ROLL_KEEP_MM of the best). The caller
+        takes the first one it has a safe way to (a turn of the wrist near the part may not be).
+        Why farthest (2026-12-02, an emergency stop on the robot): looking down at 45 deg with the flange side
+        of the camera towards the table, what hangs there (the bracket, the robot's own CV camera -- not in the
+        body model) came down to the table; the turn that keeps the flange side up keeps all of it up."""
+        z = np.asarray(target, dtype=float) - pos
+        z /= np.linalg.norm(z)
+        hints = [x_hint]
+        level = np.cross(z, [0.0, 0.0, 1.0])
+        if np.linalg.norm(level) > 0.2:
+            hints += [level, -level]
+        up = np.array([0.0, 0.0, 1.0]) - z * z[2]
+        if np.linalg.norm(up) > 0.2:                      # the flange side (in the image plane) straight up
+            e1 = up / np.linalg.norm(up)
+            e2 = np.cross(z, e1)
+            hints.append(np.cos(self._flange_dir) * e1 - np.sin(self._flange_dir) * e2)
+        safe = []
+        for k, h in enumerate(hints):
+            T = look_at(pos, target, h)
+            if self.unsafe(T):
+                continue
+            gap = self.safety.table_gap(self.safety.flange_of(T))[0]
+            safe.append((gap + (ROLL_KEEP_MM if k == 0 else 0.0), T))
+        safe.sort(key=lambda r: -r[0])
+        return [T for _, T in safe]
+
     def _near(self, T, poses) -> bool:
+        """Same place, looking the same way -- the turn about the camera's own axis does not change the view."""
+        cos = np.cos(np.radians(self.s.revisit_deg))
         return any(np.linalg.norm(V[:3, 3] - T[:3, 3]) < self.s.revisit_mm and
-                   rotation_deg(V[:3, :3], T[:3, :3]) < self.s.revisit_deg for V in poses)
+                   float(V[:3, 2] @ T[:3, 2]) > cos for V in poses)
 
     def _visited(self, T) -> bool:
         return self._near(T, self.visited)
 
     def _blocked(self, T) -> bool:
-        return self._near(T, self.blocked)
+        """The arm could not reach this pose -- with this turn about the camera axis: another turn of the same
+        view may be reachable (the wrist joints), so unlike _visited the turn counts here."""
+        return any(np.linalg.norm(V[:3, 3] - T[:3, 3]) < self.s.revisit_mm and
+                   rotation_deg(V[:3, :3], T[:3, :3]) < self.s.revisit_deg for V in self.blocked)
 
     def transit(self, Ta, Tb):
         """Flange poses from the camera at Ta to the camera at Tb: straight if that is safe, else up to a
-        safe height, over, down. None if no such way is safe."""
-        if not self.segment_unsafe(Ta, Tb):
+        safe height, over, down. None if no such way is safe. Where the camera is now may itself be closer than
+        the gaps (the operator left it there, the part turned out bigger than first seen): then only the way
+        straight up away from the table is allowed out of it."""
+        start_bad = bool(self.unsafe(Ta))
+        if not start_bad and not self.segment_unsafe(Ta, Tb):
             return [flange_pose_for(Tb, self.X)]
         n = np.asarray(self.m.table["n"], dtype=float)
         safe_h = max(TBL.height(self.m.table, np.asarray(Ta)[:3, 3]), TBL.height(self.m.table, np.asarray(Tb)[:3, 3]),
-                     self.m.top_height() + self.s.standoff_mm)
+                     self.safety.solid_top + self.s.standoff_mm)
         up_a, up_b = np.array(Ta, dtype=float), np.array(Tb, dtype=float)
         up_a[:3, 3] += n * (safe_h - TBL.height(self.m.table, up_a[:3, 3]))
         up_b[:3, 3] += n * (safe_h - TBL.height(self.m.table, up_b[:3, 3]))
-        legs = [(Ta, up_a), (up_a, up_b), (up_b, Tb)]
+        legs = ([] if start_bad else [(Ta, up_a)]) + [(up_a, up_b), (up_b, Tb)]
         if any(self.segment_unsafe(a, b) for a, b in legs):
             return None
         return [flange_pose_for(T, self.X) for T in (up_a, up_b, Tb)]
 
     def frontier(self):
-        return self.m.grid.frontier()
+        """Unknown space at THE part + its voxels seen only once (one more look: real or a phantom)."""
+        g = self.m.grid
+        f = g.frontier(part=self.m.main_mask)
+        if self.m.tentative_mask is not None:
+            f |= self.m.tentative_mask & (g.tries < 1)          # one more look is enough to confirm
+        return f

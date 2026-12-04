@@ -98,24 +98,26 @@ def _coverage(world, model_pts, tol=5.0):
 
 
 def _clearance(world, io, start_pose):
-    """Min distance from the REAL part of the flange -> camera axis over every move, and min height."""
+    """Air between the REAL part / the table and anything on the flange (camera body, bracket, wrist: body.py
+    spheres) over every move, the moves driven like a MoveL (flange straight, orientation the shortest turn)."""
     import open3d as o3d
+    from rawshan.calib.collect import pose_to_T
+    from rawshan.hw.camera.body import Body, default
     sc = o3d.t.geometry.RaycastingScene()
     for m, is_part in world.meshes:
         if is_part:
             sc.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(m))
-    pts, prev = [], None
+    body = Body(default(io.T_flange_depth))
     poses = [start_pose] + [p for route in io.routes for p, _, _ in route]
-    for pose in poses:
-        T = G.camera_T(pose, io.T_flange_depth)
-        cur = (np.asarray(pose[:3], dtype=float), T[:3, 3])
-        if prev is not None:
-            for t in np.linspace(0, 1, 30):
-                a, b = prev[0] + (cur[0] - prev[0]) * t, prev[1] + (cur[1] - prev[1]) * t
-                pts += [a + (b - a) * k for k in np.linspace(0, 1, 5)]
-        prev = cur
-    P = np.array(pts, dtype=np.float32)
-    return float(sc.compute_distance(o3d.core.Tensor(P)).numpy().min()), float(P[:, 2].min())
+    pts, r = [], []
+    for pa, pb in zip(poses[:-1], poses[1:]):
+        Ta, Tb = pose_to_T(pa), pose_to_T(pb)
+        for t in np.linspace(0, 1, 40):
+            pts.append(body.in_base(G.interp_T(Ta, Tb, t)))
+            r.append(body.r)
+    P, R = np.vstack(pts).astype(np.float32), np.concatenate(r)
+    d = sc.compute_distance(o3d.core.Tensor(P)).numpy() - R
+    return float(d.min()), float((P[:, 2] - R).min())
 
 
 class Exploration(unittest.TestCase):
@@ -145,13 +147,104 @@ class Exploration(unittest.TestCase):
 
     def test_never_near_the_real_part_nor_the_table(self):
         d, z = _clearance(self.world, self.io, self.start)
-        self.assertGreater(d, 120.0)          # the camera + flange capsule is 70 mm: >= 50 mm air
-        self.assertGreater(z, 140.0)
+        self.assertGreater(d, 50.0)           # air from the camera body / bracket / wrist to the part
+        self.assertGreater(z, 95.0)           # ... and to the table (table_gap_mm = 100)
+
+    def test_mesh_lies_on_the_part(self):
+        """mesh.ply / mesh.bin (TSDF of the frames, cut to the part): on the real box, covering it."""
+        import struct
+        import open3d as o3d
+        r = self.job.result
+        self.assertIn("mesh", r, r.get("mesh_error"))
+        with open(os.path.join(self.folder, "mesh.bin"), "rb") as f:
+            buf = f.read()
+        self.assertEqual(buf[:4], b"RSM1")
+        nv, nt = struct.unpack("<II", buf[4:12])
+        self.assertEqual(len(buf), 12 + nv * 12 + nt * 12)
+        v = np.frombuffer(buf, "<f4", nv * 3, 12).reshape(-1, 3).astype(float)
+        sc = o3d.t.geometry.RaycastingScene()
+        for m, is_part in self.world.meshes:
+            if is_part:
+                sc.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(m))
+        d = sc.compute_distance(o3d.core.Tensor(v.astype(np.float32))).numpy()
+        self.assertGreater((d < 5.0).mean(), 0.95, f"mesh off the part: p95 {np.percentile(d, 95):.1f} mm")   # 2 mm TSDF voxels; edges
+        truth = self.world.part_surface_points(20000)
+        dm = np.asarray(o3d.geometry.PointCloud(o3d.utility.Vector3dVector(truth)).compute_point_cloud_distance(
+            o3d.geometry.PointCloud(o3d.utility.Vector3dVector(v))))
+        self.assertGreater((dm < 5.0).mean(), 0.85, "the mesh covers the part")
+        self.assertTrue(os.path.isfile(os.path.join(self.folder, "mesh.ply")))
 
     def test_files(self):
         for f in ("model.ply", "preview.png", "result.json", "grid.npz", os.path.join("shot_01", "meta.json")):
             self.assertTrue(os.path.isfile(os.path.join(self.folder, f)), f)
         self.assertEqual(self.job.result["shots"], self.job.shots)
+
+
+class Unreachable(unittest.TestCase):
+    def test_a_view_the_arm_cannot_reach_is_retried_turned_about_the_axis(self):
+        """2026-12-02 on the robot: views refused by the IK were remembered whatever the turn about the camera
+        axis -- the other turns (other wrist angles) were never tried, the scan ended "no safe poses"."""
+        from rawshan.scan.object.planner import Planner, Settings
+        pl = Planner.__new__(Planner)
+        pl.s, pl.blocked = Settings(), []
+        T = G.look_at(np.array([500.0, 0.0, 300.0]), np.array([500.0, 100.0, 0.0]))
+        pl.blocked.append(T)
+        self.assertTrue(pl._blocked(T))
+        z = T[:3, 2]
+        T2 = G.look_at(T[:3, 3], T[:3, 3] + z, -T[:3, 0])          # the same view, camera turned half round
+        self.assertFalse(pl._blocked(T2))
+
+
+class Phantoms(unittest.TestCase):
+    """2026-12-02, the first real scans: above a part the table is out of the Ferret's range and the camera
+    invents surfaces there -- blobs 10-15 cm from the camera that move from frame to frame. They became
+    "part" and the robot spent 60 views chasing them."""
+
+    def test_blobs_seen_once_are_not_the_part(self):
+        from rawshan.scan.object.job import ObjectScanJob
+        from rawshan.scan.object.planner import Settings
+        from rawshan.scan.object.sim import SimWorld, SimIO
+
+        class PhantomIO(SimIO):
+            rng = np.random.default_rng(3)
+
+            def capture(self):
+                cap = super().capture()
+                d = cap["depth_mm"]
+                for _ in range(3):                     # solid blobs where nothing is in range
+                    v, u = int(self.rng.integers(0, d.shape[0] - 30)), int(self.rng.integers(0, d.shape[1] - 40))
+                    win = d[v:v + 30, u:u + 40]
+                    win[win == 0] = float(self.rng.uniform(200.0, 240.0))
+                return cap
+
+        world = SimWorld.box_on_table(size=(300.0, 200.0, 100.0))
+        io = PhantomIO(world, start_cam_pos=(550.0, 40.0, 380.0), look_at_pt=(550.0, 0.0, 100.0))
+        job = _run(ObjectScanJob(io, world.table, io.T_flange_depth, tempfile.mkdtemp(prefix="rawshan_obj_"),
+                                 Settings(max_views=25)))
+        p = job.model.part_pts()
+        self.assertGreater(len(p), 5000)
+        lo, hi = np.array([400.0, -100.0, 0.0]), np.array([700.0, 100.0, 100.0])
+        dist = np.maximum(np.maximum(lo - p, p - hi), 0.0).max(axis=1)
+        # a blob right at the part (within the 4 voxels the part grows through what one frame saw) stays until
+        # it is looked at again; nothing farther
+        self.assertLess((dist > 25.0).mean(), 0.02, f"{(dist > 25.0).sum()} of {len(p)} part points are phantoms")
+        self.assertEqual(int((dist > 60.0).sum()), 0)
+        self.assertGreater(job.model.others, 0, "the phantoms were seen (and kept apart)")
+
+    def test_the_frame_filter_drops_holey_blobs(self):
+        from rawshan.scan.object.cloud import object_cloud_job
+        from rawshan.scan.object.sim import SIM_INTR
+        d = np.zeros((200, 320), np.float32)
+        d[20:120, 20:150] = 250.0                          # a solid surface
+        rng = np.random.default_rng(1)
+        blob = rng.random((60, 80)) < 0.35                  # a holey phantom
+        d[100:160, 200:280][blob] = 220.0
+        d[150:160, 20:40] = 330.0                           # beyond the believed range
+        pts, _ = object_cloud_job(d, None, None, dict(SIM_INTR), max_range_mm=310.0)
+        z = pts[:, 2] * 1000.0
+        self.assertGreater(int((np.abs(z - 250.0) < 1).sum()), 0.8 * 100 * 130 / 4)
+        self.assertLess(int((np.abs(z - 220.0) < 1).sum()), 0.1 * blob.sum() / 4)
+        self.assertEqual(int((z > 310.0).sum()), 0)
 
 
 class Search(unittest.TestCase):
@@ -209,15 +302,13 @@ class StationRunsIt(unittest.TestCase):
         from rawshan.scan.object.planner import Settings
         from rawshan.scan.object.sim import SimWorld, SimIO, SIM_T_FLANGE_DEPTH
         self.fakes = fakes
-        from rawshan.station import service as SVC
-        from rawshan.scan.object.sim import sim_process_job
-        self._saved = (OT.TABLE_FILE, TB.calibration, J.MOVE_SPEED_MM_S, J.Settings, store.OBJECTS_DIR, SVC._process_job)
-        SVC._process_job = sim_process_job        # simulated frames have no IR speckle for the real denoise
+        self._saved = (OT.TABLE_FILE, TB.calibration, J.MOVE_SPEED_MM_S, J.TRANSIT_SPEED_MM_S, J.Settings,
+                       store.OBJECTS_DIR)
         tmp = tempfile.mkdtemp(prefix="rawshan_obj_")
         OT.TABLE_FILE = os.path.join(tmp, "object_table.json")        # never the robot's own file
         store.OBJECTS_DIR = os.path.join(tmp, "objects")
         TB.calibration = lambda: (SIM_T_FLANGE_DEPTH, np.eye(4))
-        J.MOVE_SPEED_MM_S = 400.0
+        J.MOVE_SPEED_MM_S = J.TRANSIT_SPEED_MM_S = 400.0
         J.Settings = functools.partial(Settings, max_views=3)
         self.world = SimWorld.box_on_table(size=(300.0, 200.0, 80.0))
         self.svc, self.arm = fakes.make_service(calibrated=True)
@@ -228,10 +319,10 @@ class StationRunsIt(unittest.TestCase):
     def tearDown(self):
         from rawshan.calib import to_base as TB
         from rawshan.scan.object import job as J, store
-        from rawshan.station import service as SVC
         self.svc.shutdown()
         self.pool.shutdown(wait=False, cancel_futures=True)
-        OT.TABLE_FILE, TB.calibration, J.MOVE_SPEED_MM_S, J.Settings, store.OBJECTS_DIR, SVC._process_job = self._saved
+        (OT.TABLE_FILE, TB.calibration, J.MOVE_SPEED_MM_S, J.TRANSIT_SPEED_MM_S, J.Settings,
+         store.OBJECTS_DIR) = self._saved
 
     def msgs(self, n=4):
         return " | ".join(self.fakes.last_messages(self.svc, n))

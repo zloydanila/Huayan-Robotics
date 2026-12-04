@@ -289,6 +289,9 @@ def make_service(calibrated: bool = True, start_dist_mm: float = 260.0):
     svc = S.RawshanService()
     svc.arm, svc.cam = arm, FakeCam(arm)
     svc._status = "ready"
+    # the fake wall is along +X with the flange at rpy 0 -- the real hand-eye (camera along the flange's z) does
+    # not match that world: the jog goes by the wall calibration only here (camera-aware jog: test_object_jog)
+    svc._jog_X = None
     if calibrated:
         svc.controller.calibration = S.Calibration(axis=DIST_AXIS, sign=-1, origin_mm=float(arm.p[DIST_AXIS]),
                                                    correlation=-0.99)

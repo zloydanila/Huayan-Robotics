@@ -320,7 +320,7 @@
       '  <button class="rs-b small" data-cmd="stop">Стоп</button>' +
       '  <button class="rs-b small" data-cmd="reset_fault" id="rs-reset">Сбросить ошибку</button></div>' +
       ' <div class="rs-muted">Рука сама держит 26 см. Без связи со страницей > 3 с рука встаёт.</div>' +
-      '</details>') +
+      '</details>', " data-wallscan") +
     step(2, "rs-s2", "Область скана",
       '<div class="rs-muted" style="margin-bottom:8px">Джогом наведите жёлтый крестик на угол области и нажмите кнопку угла. Затем — на противоположный угол.</div>' +
       '<div class="rs-cbtn"><button class="rs-b" data-corner="1" id="rs-c1">Угол 1<small id="rs-c1s">не задан</small></button>' +
@@ -349,15 +349,24 @@
       '<div class="rs-row" id="rs-resume-row" style="display:none"><button class="rs-b warn wide" data-cmd="scan_resume" id="rs-resume">Продолжить скан</button></div>' +
       '<div id="rs-progress" class="rs-muted">Сухой прогон проезжает точки медленно, без съёмки — для проверки маршрута.</div>' +
       '<div id="rs-last"></div>', " data-wallscan") +
-    '   <div class="rs-step" id="rs-obj-card" style="display:none"><div class="h"><span class="n">2</span>' +
+    '   <div class="rs-step" id="rs-obj-card" style="display:none"><div class="h"><span class="n">1</span>' +
     '    <span class="t">Скан детали</span><span id="rs-obj-tag"></span></div><div class="in">' +
-    '    <div class="rs-muted" style="margin-bottom:8px">Один раз: камера ~26 см над пустым местом стола — «Запомнить стол». ' +
-    '     Потом деталь на это место, стол вокруг пустой, — «Скан детали»: робот сам найдёт деталь и обойдёт её сверху и с боков.</div>' +
+    '    <div class="rs-muted" style="margin-bottom:8px">Калибровка стены здесь не нужна — камера на руке уже откалибрована (hand-eye). ' +
+    '     Один раз: камеру вниз над пустым местом стола (джог Z−: пока стол не виден, рука ползёт медленно, увидев — встаёт в 17 см), ' +
+    '     ~26 см над столом — «Запомнить стол». Потом деталь на это место, стол вокруг пустой, — «Скан детали»: робот сам найдёт ' +
+    '     деталь и обойдёт её сверху и с боков; корпус камеры и запястье держатся от стола не ближе 10 см. Вокруг детали — ' +
+    '     не меньше 25–30 см стола: у края камера сбоку деталь почти не видит.</div>' +
     '    <div class="rs-row"><span class="rs-tag info" id="rs-obj-table">—</span><span style="flex:1"></span>' +
     '     <button class="rs-b small" data-cmd="object_table" id="rs-obj-tbtn">Запомнить стол</button></div>' +
     '    <div class="rs-row"><button class="rs-b primary wide" data-cmd="object_scan" id="rs-obj-go">Скан детали</button></div>' +
-    '    <div id="rs-obj-prog" class="rs-muted"></div><div id="rs-obj-last"></div><div id="rs-obj-hist"></div></div></div>' +
-    '   <div class="rs-step" id="rs-mill-card" style="display:none"><div class="h"><span class="n">2</span>' +
+    '    <div id="rs-obj-prog" class="rs-muted"></div><div id="rs-obj-last"></div>' +
+    '    <div id="rs-obj-3d" style="display:none;margin-top:8px"><div class="rs-row" style="margin:0 0 6px">' +
+    '     <b id="rs-obj-3d-t">3D-модель</b><span style="flex:1"></span>' +
+    '     <button class="rs-b small" data-obj3d-reset>Вид</button><button class="rs-b small" data-obj3d-close>Закрыть</button></div>' +
+    '     <div id="rs-obj-3d-view" style="border-radius:4px;overflow:hidden;background:#fff"></div>' +
+    '     <div class="rs-muted" style="margin-top:4px">Мышь: левая — вращать, колесо — зум, правая — сдвиг. Цвет — высота над столом.</div></div>' +
+    '    <div id="rs-obj-hist"></div></div></div>' +
+    '   <div class="rs-step" id="rs-mill-card" style="display:none"><div class="h"><span class="n">1</span>' +
     '    <span class="t">Фрезеровка — программа G-code</span><span id="rs-mill-tag"></span></div><div class="in">' +
     '    <div class="rs-row" style="margin-top:0"><span class="rs-muted">Режим</span><span class="rs-seg">' +
     '     <button class="on">3-осевой</button><button disabled title="этап 2">5-осевой</button>' +
@@ -919,7 +928,11 @@
     if (wallJog(s)) return d;
     return { up: "z+", down: "z-", left: "x-", right: "x+", toward: "y+", away: "y-" }[d];
   }
-  function wallJog(s) { return !!(s.distance_cal && s.wall_x && s.wall_y); }
+  function wallJog(s) {      // wall directions only in a process that scans walls (a table / a part: base axes)
+    var cur = null;
+    (s.processes || []).forEach(function (p) { if (p.name === s.process) cur = p; });
+    return !!(s.distance_cal && s.wall_x && s.wall_y) && (!cur || cur.uses_wall_scan);
+  }
   function startJog(btn) {
     stopJog();
     var dir = jogDir(btn);
@@ -1139,7 +1152,7 @@
       $("rs-proc-title").textContent = cur.title;
       guard($("rs-proc-in")).innerHTML = "<div>" + esc(cur.summary) + "</div>" +
         '<div class="rs-muted" style="margin-top:6px">Своих операций у процесса пока нет. Уже работает общее для всех процессов: ' +
-        "подключение, калибровка, джог, инструмент (QuickLink, взять / вернуть). Скан, план и траектории для него появятся позже.</div>";
+        "подключение, джог, инструмент (QuickLink, взять / вернуть). Скан, план и траектории для него появятся позже.</div>";
     }
   }
 
@@ -1320,6 +1333,49 @@
 
   // scan of an object from all sides (service: object_table / object_scan, state.object_scan, scan.kind "object")
   var objHistKey = null, objHist = [];               // null: load the history on the first render
+  // 3D view of a scanned part (static/obj3d.js, mesh.bin from rawshan/scan/object/mesh.py)
+  var obj3dView = null, obj3dLoading = null;
+  function loadObj3d() {
+    if (window.RawshanObject3D && window.THREE && THREE.OrbitControls) return Promise.resolve();
+    if (obj3dLoading) return obj3dLoading;
+    function one(src) {
+      return new Promise(function (ok, bad) {
+        var el = document.createElement("script");
+        el.src = "/rawshan/static/" + src; el.onload = ok; el.onerror = function () { bad(new Error(src)); };
+        document.head.appendChild(el);
+      });
+    }
+    obj3dLoading = (window.THREE ? Promise.resolve() : one("vendor/three/three.min.js"))
+      .then(function () { return window.THREE.OrbitControls ? null : one("vendor/three/OrbitControls.js"); })
+      .then(function () { return window.RawshanObject3D ? null : one("obj3d.js"); });
+    obj3dLoading["catch"](function () { obj3dLoading = null; });
+    return obj3dLoading;
+  }
+  function closeObj3d() {
+    if (obj3dView) { obj3dView.dispose(); obj3dView = null; }
+    $("rs-obj-3d").style.display = "none";
+  }
+  function showObj3d(url, name) {
+    var host = $("rs-obj-3d-view"), title = $("rs-obj-3d-t");
+    if (obj3dView) { obj3dView.dispose(); obj3dView = null; }
+    $("rs-obj-3d").style.display = "";
+    title.textContent = "3D-модель · " + runDate(name);
+    host.innerHTML = '<div class="rs-muted" style="padding:12px">загружаю…</div>';
+    loadObj3d().then(function () { return window.RawshanObject3D.mount(host, url + "?v=" + encodeURIComponent(name), { height: 380 }); })
+      .then(function (v) {
+        obj3dView = v;
+        title.textContent = "3D-модель · " + runDate(name) + " · " + v.size_mm.map(Math.round).join(" × ") + " мм";
+      })["catch"](function (e) {
+        host.innerHTML = '<div class="rs-muted" style="padding:12px">не удалось показать: ' + esc(String(e && e.message || e)) + "</div>";
+      });
+  }
+  root.addEventListener("click", function (e) {
+    var b = e.target.closest("[data-obj3d]");
+    if (b) { e.preventDefault(); showObj3d(b.getAttribute("data-obj3d"), b.getAttribute("data-obj3d-name") || ""); return; }
+    if (e.target.closest("[data-obj3d-close]")) closeObj3d();
+    if (e.target.closest("[data-obj3d-reset]") && obj3dView) obj3dView.resetView();
+  });
+
   function loadObjects() {
     fetch(API + "/objects").then(function (r) { return r.json(); }).then(function (l) { objHist = l || []; render(); })["catch"](function () {});
   }
@@ -1342,11 +1398,16 @@
       '<div style="margin-top:8px"><b>Последний скан</b>: ' + last.shots + " снимков, " + fmtTime(last.seconds) + ", " + last.points + " точек" +
       (last.size_mm ? ", размер " + last.size_mm.join(" × ") + " мм" : "") + '<div class="rs-muted">' + esc(last.why) + "</div>" +
       (last.preview ? '<img src="' + esc(last.preview) + "?v=" + esc(last.name) + '" style="width:100%;margin-top:6px;background:#fff;border-radius:4px">' : "") +
-      (last.model ? '<div><a href="' + esc(last.model) + '" style="color:' + C.blue + '" download>model.ply</a> — облако детали в координатах робота, м</div>' : "") + "</div>";
+      (last.mesh ? '<div class="rs-row" style="margin:6px 0 0"><button class="rs-b small primary" data-obj3d="' + esc(last.mesh) +
+        '" data-obj3d-name="' + esc(last.name) + '">3D-модель</button><span class="rs-muted">' + (last.triangles || "") +
+        " треугольников</span></div>" : "") +
+      (last.model ? '<div><a href="' + esc(last.model) + '" style="color:' + C.blue + '" download>model.ply</a> — облако детали в координатах робота, м' +
+        (last.mesh_ply ? ' · <a href="' + esc(last.mesh_ply) + '" style="color:' + C.blue + '" download>mesh.ply</a> — сетка' : "") + "</div>" : "") + "</div>";
     guard($("rs-obj-hist")).innerHTML = objHist.length > 1 ? '<details class="rs-more"><summary>Прошлые сканы (' + objHist.length + ")</summary>" +
       objHist.map(function (r) {
         return '<div class="rs-muted">' + esc(runDate(r.name)) + " · " + r.shots + " снимков · " + (r.size_mm ? r.size_mm.join("×") + " мм" : "—") +
-          (r.model ? ' · <a href="' + esc(r.model) + '" style="color:' + C.blue + '" download>model.ply</a>' : "") + "</div>";
+          (r.model ? ' · <a href="' + esc(r.model) + '" style="color:' + C.blue + '" download>model.ply</a>' : "") +
+          (r.mesh ? ' · <a href="#" data-obj3d="' + esc(r.mesh) + '" data-obj3d-name="' + esc(r.name) + '" style="color:' + C.blue + '">3D</a>' : "") + "</div>";
       }).join("") + "</details>" : "";
   }
 
