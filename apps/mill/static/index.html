@@ -85,7 +85,8 @@
         <button data-wz="1"><i>1</i>Ноль детали</button>
         <button data-wz="2"><i>2</i>Край +X</button>
         <button data-wz="3"><i>3</i>Край +Y</button>
-        <button data-wz="4"><i>4</i>Итог</button>
+        <button data-wz="4"><i>4</i>Дальний угол</button>
+        <button data-wz="5"><i>5</i>Итог</button>
       </div>
       <div class="wz-body">
         <div class="wz-pic" id="wz-pic"></div>
@@ -107,7 +108,9 @@
             <div class="rs-row"><b id="wz-down">—</b>
               <button class="rs-b" id="wz-align-down" title="робот сам доворачивает фрезу точно по вертикали базы (по оси фрезы, взятой на шаге 0)">Выровнять фрезу вниз</button></div>
           </div>
-          <div id="wz-pt" class="wz-part"><div id="wz-pt-info"></div></div>
+          <div id="wz-pt" class="wz-part"><div id="wz-pt-info"></div>
+            <div class="rs-row" id="wz-p4clear-row" style="display:none"><button class="rs-b small" id="wz-p4clear">Забыть точку 4</button>
+              <span class="rs-muted">— UCS по трём точкам, без поправки</span></div></div>
           <div id="wz-p4" class="wz-part">
             <div id="wz-res"></div>
             <div class="rs-row"><button class="rs-b small" id="wz-recalc">Посчитать заново</button></div>

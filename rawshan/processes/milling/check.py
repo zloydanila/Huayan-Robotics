@@ -72,7 +72,7 @@ def rotate_steps(rpy_from, rpy_to, step_deg=1.0):
 
 
 def program_route(prog, ucs, zero=(0.0, 0.0, 0.0), rpy=None, rapid_mm_s=RAPID_MM_S, max_points=MAX_CHECK_POINTS,
-                  min_gap_mm=None, across_moves=True):
+                  min_gap_mm=None, across_moves=True, zcorr=None):
     """-> (route [(pose6, speed_mm_s, label)], marks [(line, (x, y, z) in program mm)] per route item, step_mm).
 
     The whole program's polyline is thinned to points at least `min_gap` apart -- ACROSS moves: a CAM program
@@ -101,7 +101,10 @@ def program_route(prog, ucs, zero=(0.0, 0.0, 0.0), rpy=None, rapid_mm_s=RAPID_MM
         if not keep:
             continue
         last, last_speed = p, speed
-        base = U.from_ucs(ucs, zero + np.asarray(p, float))
+        q = zero + np.asarray(p, float)
+        if zcorr is not None:                           # поправка поверхности (четвёртая точка UCS)
+            q = q + [0.0, 0.0, zcorr(q[0], q[1])]
+        base = U.from_ucs(ucs, q)
         route.append(((*base, *rpy), speed, f"строка {line}"))
         marks.append((line, tuple(round(c, 3) for c in p)))
     return route, marks, max(5.0, min_gap)

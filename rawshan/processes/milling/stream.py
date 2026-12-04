@@ -60,7 +60,7 @@ def _arc_pieces(pts):
 
 
 def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_MM_S, rapid=RUN_RAPID_MM_S,
-          blend=BLEND_MM, merge_tol=MERGE_TOL_MM):
+          blend=BLEND_MM, merge_tol=MERGE_TOL_MM, zcorr=None):
     """-> (cmds, pauses).
 
     cmds: [dict(kind "L" | "C", to=поза фланца, via=поза фланца (C), speed мм/с, radius мм, line, length мм)]
@@ -69,12 +69,19 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
     pauses: {индекс команды: текст} -- перед ней рука стоит и ждёт «Продолжить» (M3/M4 при резке, M0/M1).
     lift_mm поднимает всю программу по Z UCS (прогон в воздухе). max_feed -- подача не быстрее (мм/с), rapid --
     скорость холостых ходов и подхода (мм/с). blend -- скругление стыков (мм), merge_tol -- допуск слияния
-    почти прямых G1 (мм, 0 -- не сливать)."""
+    почти прямых G1 (мм, 0 -- не сливать). zcorr(x, y) -> мм: поправка Z поверхности в осях UCS (четвёртая
+    точка UCS, twist.py), None -- без неё."""
     z0 = np.asarray(zero, float) + [0.0, 0.0, lift_mm]
     rpy = tuple(rpy)
 
+    def to_base(q):                                          # точка в UCS -> база, с поправкой поверхности
+        q = np.asarray(q, float)
+        if zcorr is not None:
+            q = q + [0.0, 0.0, zcorr(q[0], q[1])]
+        return U.from_ucs(ucs, q)
+
     def pose(p_prog):                                        # точка программы -> поза фланца в базе
-        base = U.from_ucs(ucs, z0 + np.asarray(p_prog, float))
+        base = to_base(z0 + np.asarray(p_prog, float))
         return tuple(round(v, 4) for v in flange_pose((*base, *rpy), tcp))
 
     cmds = []
@@ -108,8 +115,8 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
     first_u = z0 + np.asarray(prog.moves[0].pts[0], float)
     safe = max(top, cur_u[2])
     above_here = U.from_ucs(ucs, (cur_u[0], cur_u[1], safe))
-    above_first = U.from_ucs(ucs, (first_u[0], first_u[1], safe))
-    start_tip = U.from_ucs(ucs, first_u)
+    above_first = to_base((first_u[0], first_u[1], safe))
+    start_tip = to_base(first_u)
     pre = []
     for q, prev_q in ((above_here, current_tip[:3]), (above_first, above_here), (start_tip, above_first)):
         if float(np.linalg.norm(np.subtract(q, prev_q))) < 0.01:     # уже там -- нулевую команду не шлём

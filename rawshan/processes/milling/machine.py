@@ -28,6 +28,7 @@ from rawshan.processes.milling import check as C
 from rawshan.processes.milling import gcode as G
 from rawshan.processes.milling import programs as P
 from rawshan.processes.milling import stream as S
+from rawshan.processes.milling import twist as T
 from rawshan.processes.milling import ucs as U
 
 CHECK_CALLS_PER_TICK = 400          # расчётов кинематики за такт -- не больше, и не дольше CHECK_TICK_BUDGET_S
@@ -45,7 +46,8 @@ _UCS_NAME = re.compile(r"^[\w\- .Ѐ-ӿ]{1,40}$")
 
 # команды страницы и их аргументы (сервер пропускает только эти)
 COMMANDS = {
-    "ucs_point": {"n"},             # 1, 2, 3: кончик фрезы здесь -- точка n (0, +X, +Y)
+    "ucs_point": {"n"},             # 1, 2, 3, 4: кончик фрезы здесь -- точка n (0, +X, +Y, дальний угол)
+    "ucs_point_clear": {"n"},       # забыть точку n (4 -- без поправки по дальнему углу)
     "ucs_save": {"ucs"},
     "ucs_load": {"ucs"},
     "ucs_delete": {"ucs"},
@@ -82,8 +84,9 @@ class Machine:
         self.msg = msg
         self.store_file = store_file
         self.pose = None                  # последняя поза фланца (база), обновляет tick()
-        self.points = [None, None, None]  # кончик инструмента, база, мм
-        self.point_poses = [None, None, None]   # поза фланца в момент снятия точки
+        self.points = [None, None, None, None]  # кончик фрезы, база, мм: ноль, +X, +Y, дальний угол
+        self.point_poses = [None, None, None, None]   # поза фланца в момент снятия точки
+        self.twist = None                 # поправка Z по точке 4 (twist.Twist) или None
         self.fixed_rpy = None             # UCS «по фрезе»: углы фланца на всю программу (как в точке 1)
         self.ucs = None                   # [x, y, z, rx, ry, rz]
         self.ucs_name = ""
@@ -257,7 +260,7 @@ class Machine:
         бы зеркальной -- ошибка с подсказкой). Высота поверхности в крайних точках фигуры попадает в UCS: наклон
         стола или просадка руки между ними учтены. Фреза всю программу под той ориентацией, что в точке 1 (к
         плоскости она может стоять чуть наклонно -- это показывается), поэтому длина фрезы не нужна."""
-        p1, p2, p3 = self.points
+        p1, p2, p3, p4 = self.points
         q1, q2 = self.point_poses[0], self.point_poses[1]
         if p1 is None or p2 is None or p3 is None or q1 is None:
             raise RuntimeError("нужны точка 1 (ноль), точка 2 (вдоль +X) и точка 3 (вдоль +Y)")
@@ -283,6 +286,12 @@ class Machine:
         u = [*[float(a) for a in p1], *U.rpy(np.column_stack([x, y, z]))]
         self.ucs, self.ucs_name, self.zero = [round(a, 4) for a in u], "", [0.0, 0.0, 0.0]
         self.fixed_rpy = [round(float(a), 4) for a in q1[3:6]]
+        self.twist = None
+        if p4 is not None:                            # дальний угол: поправка Z (twist.py)
+            try:
+                self.twist = T.Twist(*(U.to_ucs(self.ucs, p) for p in (p2, p3, p4)))
+            except T.TwistError as e:
+                self.msg(f"Точка 4 не учтена: {e}", "warn")
         self._changed()
         tool_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(z @ up)))))
         self.msg(f"UCS по трём касаниям: начало в точке 1, X к точке 2 ({float(v @ x):.1f} мм), +Y к точке 3 "
@@ -294,6 +303,11 @@ class Machine:
         if tool_deg > TOOL_TO_PART_WARN_DEG:
             self.msg(f"Фреза стоит к плоскости детали под {tool_deg:.1f}° -- сильно для торцевой фрезеровки: "
                      "проверьте касания или выровняйте деталь", "warn")
+        if self.twist is not None:
+            z4 = self.twist.z4
+            self.msg(f"Дальний угол на {abs(z4):.2f} мм {'выше' if z4 > 0 else 'ниже'} плоскости трёх точек -- "
+                     "поправка Z включена: программа идёт по поверхности через все четыре угла",
+                     "warn" if abs(z4) > 1.0 else "info")
         if q2 is not None:
             from rawshan.scan.scan_region import rotation_diff_deg
             turn = rotation_diff_deg(q1, q2)
@@ -357,14 +371,25 @@ class Machine:
 
     def ucs_point(self, n=1):
         n = int(n)
-        if n not in (1, 2, 3):
-            raise RuntimeError("точка 1, 2 или 3")
+        if n not in (1, 2, 3, 4):
+            raise RuntimeError("точка 1, 2, 3 или 4")
         self._need_arm()
         pose = self._read_pose()
         tip = self._tip(pose)
         self.points[n - 1] = [round(v, 3) for v in tip]
         self.point_poses[n - 1] = [round(v, 4) for v in pose]
         self.msg(f"UCS: точка {n} = ({tip[0]:.1f}, {tip[1]:.1f}, {tip[2]:.1f}) мм")
+
+    def ucs_point_clear(self, n=4):
+        n = int(n)
+        if n not in (1, 2, 3, 4):
+            raise RuntimeError("точка 1, 2, 3 или 4")
+        self.points[n - 1] = None
+        self.point_poses[n - 1] = None
+        self.msg(f"UCS: точка {n} забыта" + (" -- UCS без поправки по дальнему углу (пересчитайте)" if n == 4 else ""))
+
+    def _zcorr(self):
+        return self.twist.dz if self.twist is not None else None
 
     def ucs_save(self, ucs=""):
         name = str(ucs).strip()
@@ -373,6 +398,7 @@ class Machine:
         if self.ucs is None:
             raise RuntimeError("UCS не задан")
         self._store["ucs"][name] = dict(pose=self.ucs, points=self.points, zero=self.zero, fixed_rpy=self.fixed_rpy,
+                                        twist=None if self.twist is None else self.twist.to_dict(),
                                         created=time.strftime("%Y-%m-%d %H:%M"))
         self._save_store()
         self.ucs_name = name
@@ -387,10 +413,12 @@ class Machine:
             raise RuntimeError(f"UCS «{name}» снят старым способом (по трём точкам, с длиной фрезы) -- снимите его "
                                "заново: «Настройка UCS»")
         self.ucs, self.ucs_name = list(d["pose"]), str(name)
-        self.points = [list(p) if p else None for p in d.get("points", [None] * 3)]
+        pts = [list(p) if p else None for p in d.get("points", [])]
+        self.points = (pts + [None] * 4)[:4]
         self.zero = list(d.get("zero", [0.0, 0.0, 0.0]))
         self.fixed_rpy = list(d["fixed_rpy"])
-        self.point_poses = [None, None, None]
+        self.point_poses = [None, None, None, None]
+        self.twist = T.Twist.from_dict(d.get("twist"))
         self._changed()
         self.msg(f"UCS «{name}» загружен (от {d.get('created', '?')}). Проверьте: поводите руку -- "
                  "координаты в UCS должны совпасть с деталью")
@@ -408,7 +436,10 @@ class Machine:
         if self.ucs is None:
             raise RuntimeError("сначала UCS")
         self._need_arm()
-        self.zero = [round(v, 3) for v in U.to_ucs(self.ucs, self._tip(self._read_pose()))]
+        u = U.to_ucs(self.ucs, self._tip(self._read_pose()))
+        if self.twist is not None:                    # Z ноля -- от поверхности с поправкой
+            u[2] -= self.twist.dz(u[0], u[1])
+        self.zero = [round(v, 3) for v in u]
         self._changed()
         self.msg("Ноль программы: X {:.1f}, Y {:.1f}, Z {:.1f} мм в UCS".format(*self.zero))
 
@@ -453,7 +484,7 @@ class Machine:
         arm = self.arm
         pose = self._read_pose()
         rpy = self._tool_rpy(pose)
-        route, marks, step = C.program_route(prog, self.ucs, self.zero, rpy)
+        route, marks, step = C.program_route(prog, self.ucs, self.zero, rpy, zcorr=self._zcorr())
         tcp = self._tcp()
         start = (*self._tip(pose), *pose[3:6])
         job = route_check(route, lambda p, seed: arm.inverse_kin(p, seed, tcp), start, arm.read_joint_pose(),
@@ -543,7 +574,7 @@ class Machine:
         lim = self._store["limits"]
         cmds, pauses = S.build(prog, self.ucs, self.zero, rpy, self.tcp_offset, self._tip(pose), lift,
                                max_feed=lim["feed"], rapid=lim["rapid"], blend=lim.get("blend", S.BLEND_MM),
-                               merge_tol=lim.get("merge", S.MERGE_TOL_MM))
+                               merge_tol=lim.get("merge", S.MERGE_TOL_MM), zcorr=self._zcorr())
         if not cmds:
             raise RuntimeError("в программе нет перемещений")
         if not self._long_move_ok(cmds[min(1, len(cmds) - 1)]["to"], "к началу программы"):
@@ -689,6 +720,8 @@ class Machine:
             live["down_deg"] = round(math.degrees(math.acos(max(-1.0, min(1.0, -dz)))), 2)   # фреза от вертикали
             if self.ucs is not None:
                 u = U.to_ucs(self.ucs, tip)
+                if self.twist is not None:            # «Деталь» -- от поверхности с поправкой по дальнему углу
+                    u = [u[0], u[1], u[2] - self.twist.dz(u[0], u[1])]
                 live.update(ucs=[round(v, 2) for v in u], prog=[round(a - b, 2) for a, b in zip(u, self.zero)])
                 if self.fixed_rpy is not None:
                     from rawshan.scan.scan_region import rotation_diff_deg
@@ -708,6 +741,8 @@ class Machine:
                     points=self.points, ucs=self.ucs,
                     ucs_name=self.ucs_name, zero=self.zero,
                     ucs_points=[U.to_ucs(self.ucs, p) if (self.ucs and p) else None for p in self.points],
+                    twist=None if self.twist is None else dict(z4=round(self.twist.z4, 3),
+                                                               deg=round(self.twist.angle_deg, 3)),
                     saved=[dict(name=k, created=v.get("created", "")) for k, v in sorted(self._store["ucs"].items())],
                     program=self.program, live=live, check=self.check,
                     checking=None if j is None else dict(program=j["program"], done=j["done"], total=j["total"],

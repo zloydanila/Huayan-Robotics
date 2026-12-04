@@ -320,6 +320,43 @@ class MachineTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.m.command("limits", acc=3000)                                      # больше 2500
 
+    def test_fourth_point_corrects_twist(self):
+        """Дальний угол на 1.2 мм ниже плоскости трёх точек: программа идёт через все четыре угла."""
+        from rawshan.processes.milling import ucs as U
+        rpy = (180.0, 0.0, 0.0)
+        p1 = np.array([500.0, 100.0, 50.0])
+        self.tool_ucs(rpy, p1, p1 + [300.0, 0, 0], p1 + [0, 50.0, 0])
+        self.arm.p[:3] = p1 + [300.0, 50.0, -1.2]
+        self.m.tick()
+        self.m.command("ucs_point", n=4)
+        self.m.command("ucs_tool")
+        snap = self.m.snapshot()
+        self.assertAlmostEqual(snap["twist"]["z4"], -1.2, places=3)
+        self.assertAlmostEqual(snap["live"]["prog"][2], 0.0, places=2)                 # в углу 4 -- Z0 детали
+        from rawshan.processes.milling import gcode as G
+        from rawshan.processes.milling import stream as S
+        prog = G.parse("G21 G90\nG0 X0 Y0 Z5\nG1 Z-1 F600\nG1 X300 Y50\nM30\n")
+        cmds, _ = S.build(prog, self.m.ucs, self.m.zero, self.m.fixed_rpy, (0, 0, 0), p1 + [0, 0, 20], 0.0,
+                          zcorr=self.m._zcorr())
+        self.assertAlmostEqual(cmds[-1]["to"][2], 50.0 - 1.2 - 1.0, places=2)           # глубина 1 мм от поверхности
+        self.m.command("ucs_save", ucs="перекос")
+        self.m.command("ucs_point_clear", n=4)
+        self.m.command("ucs_tool")
+        self.assertIsNone(self.m.twist)                                                  # без точки 4 -- без поправки
+        self.m.command("ucs_load", ucs="перекос")
+        self.assertIsNotNone(self.m.twist)                                               # сохранённый -- с ней
+
+    def test_fourth_point_near_an_edge_is_ignored(self):
+        rpy = (180.0, 0.0, 0.0)
+        p1 = np.array([500.0, 100.0, 50.0])
+        self.tool_ucs(rpy, p1, p1 + [300.0, 0, 0], p1 + [0, 50.0, 0])
+        self.arm.p[:3] = p1 + [300.0, 5.0, -1.0]                                        # у края 0→2
+        self.m.tick()
+        self.m.command("ucs_point", n=4)
+        self.m.command("ucs_tool")
+        self.assertIsNone(self.m.twist)
+        self.assertIn("Точка 4 не учтена", " ".join(t for _l, t in self.log[-4:]))
+
     def test_unknown_command(self):
         with self.assertRaises(RuntimeError):
             self.m.command("format_disk")
