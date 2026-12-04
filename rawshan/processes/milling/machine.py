@@ -79,6 +79,32 @@ LIMIT_NAMES = {"feed": "подача", "rapid": "холостой ход", "acc"
                "merge": "допуск слияния"}
 
 
+def _plan_times(cmds):
+    """Накопленное время по плану (длина / скорость, без разгонов), с: [0, t1, t1 + t2, ...]."""
+    out, t = [0.0], 0.0
+    for c in cmds:
+        t += float(c.get("length") or 0.0) / max(float(c.get("speed") or 1.0), 1e-3)
+        out.append(t)
+    return out
+
+
+REMAINING_MIN_PLAN_S = 5.0          # пока пройдено меньше по плану -- остаток по плану, без поправки
+
+
+def _remaining(job):
+    """Остаток времени: по плану, умноженному на то, во сколько раз рука реально медленнее плана
+    (контроллер на коротких отрезках, override скорости). Паузы не считаются."""
+    plan = job.get("plan")
+    if not plan:
+        return {}
+    k = min(job["cur"], len(plan) - 1)
+    done, total = plan[k], plan[-1]
+    ratio = job.get("t_move", 0.0) / done if done >= REMAINING_MIN_PLAN_S else None
+    left = (total - done) * (ratio if ratio else 1.0)
+    return dict(remaining_s=round(left), plan_pct=round(100.0 * done / total, 1) if total else 0.0,
+                slow=None if ratio is None else round(ratio, 1))
+
+
 class Machine:
     def __init__(self, arm, msg, store_file):
         self.arm = arm                    # None -- не подключено
@@ -597,7 +623,8 @@ class Machine:
         seed = list(arm.read_joint_pose()) if hasattr(arm, "read_joint_pose") else [0.0] * 6
         self.job = dict(acc=lim["acc"], cmds=cmds, pauses=pauses, asked=set(), sent=0, cur=0, start_pose=tuple(pose), seed=seed,
                         t0=time.monotonic(), t_last=0.0, rej_since=None, paused=False, held=False, pause_k=None,
-                        prompt="", program=self.program, lift=lift, from_line=from_line)
+                        prompt="", program=self.program, lift=lift, from_line=from_line,
+                        plan=_plan_times(cmds), t_move=0.0, t_tick=time.monotonic())
         self.resume_at = None
         n_arc = sum(1 for c in cmds if c["kind"] == "C")
         what = f"Прогон в воздухе (+{lift:.0f} мм)" if lift else "Фрезеровка"
@@ -729,6 +756,10 @@ class Machine:
             return
         self.pose = self._read_pose()
         if self.job is not None:
+            j, now = self.job, time.monotonic()
+            if not (j["paused"] or j["held"]):           # время в движении -- без пауз (для остатка)
+                j["t_move"] = j.get("t_move", 0.0) + now - j.get("t_tick", now)
+            j["t_tick"] = now
             try:
                 if self._stream_tick(self.job):
                     self.msg(self._done_text(self.job))
@@ -761,7 +792,7 @@ class Machine:
             program=r["program"], lift=r["lift"], what=r.get("what", "program"), done=r["cur"], total=len(r["cmds"]),
             paused=r["paused"] or r["held"], prompt=r["prompt"],
             line=r["cmds"][min(r["cur"], len(r["cmds"]) - 1)]["line"] if r["cmds"] else 0,
-            elapsed_s=round(time.monotonic() - r["t0"]))
+            elapsed_s=round(time.monotonic() - r["t0"]), **_remaining(r))
         return dict(connected=self.arm is not None, run=run, resume_at=self.resume_at, speed_pct=self._speed_pct, limits=self.limits_run,
                     limits_range=self.limits_range, lin_vmax=self.lin_vmax,
                     tool_axis=list(self.tool_axis),

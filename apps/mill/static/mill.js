@@ -22,7 +22,11 @@
   function fx(v, d) { return v == null ? "—" : (+v).toFixed(d == null ? 1 : d); }
   function xyz(v, d) { return v ? v.map(function (c) { return fx(c, d); }).join(", ") : "—"; }
   function bar(pct) { return '<div class="rs-bar"><i style="width:' + Math.max(0, Math.min(100, pct)) + '%"></i></div>'; }
-  function fmtTime(s) { s = Math.round(s || 0); return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2); }
+  function fmtTime(s) {
+    s = Math.round(s || 0);
+    if (s >= 3600) return Math.floor(s / 3600) + " ч " + ("0" + Math.floor(s % 3600 / 60)).slice(-2) + " мин";
+    return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2);
+  }
   function tag(node, cls, text) { node.innerHTML = text ? '<span class="rs-tag ' + cls + '">' + esc(text) + "</span>" : ""; }
   function setHtml(node, html) { if (node.__h !== html) { node.__h = html; node.innerHTML = html; } }
 
@@ -337,14 +341,26 @@
     $("from-note").textContent = ra ? "остановка на строке " + ra.line + (ra.lift ? " (прогон в воздухе +" + ra.lift + " мм)" : "") : "";
     var rh = "";
     if (run) {
-      var pct = run.total ? Math.round(100 * run.done / run.total) : 0;
+      var pct = run.plan_pct != null ? Math.round(run.plan_pct) : run.total ? Math.round(100 * run.done / run.total) : 0;
       rh = "<div>" + (run.lift ? "Прогон в воздухе (+" + run.lift + " мм)" : "Резка") + " «" + esc(run.program) + "»: команда " +
-        run.done + " из " + run.total + (run.line ? ", строка " + run.line : "") + ", " + fmtTime(run.elapsed_s) +
+        run.done + " из " + run.total + (run.line ? ", строка " + run.line : "") + ", идёт " + fmtTime(run.elapsed_s) +
+        (run.remaining_s != null ? ", осталось ≈ <b>" + fmtTime(run.remaining_s) + "</b>" +
+          (run.slow && run.slow > 1.3 ? ' <span class="rs-muted">(рука в ' + run.slow + " раза медленнее плана)</span>" : "") : "") +
         (run.paused ? " — <b>пауза</b>" : "") + "</div>" + bar(pct) +
         (run.prompt ? '<div style="color:' + C.orange + '">' + esc(run.prompt) + "</div>" : "");
-      if (view && run.line && run.line !== runLine) { runLine = run.line; view.highlightLine(run.line); $("hl-line").value = run.line; }
-    } else if (!okCheck && !why) rh = '<div class="rs-muted">Перед запуском — «Проверить».</div>';
-    else runLine = 0;
+      if (view && run.line && run.line !== runLine) {
+        runLine = run.line;
+        if (view.setProgress) view.setProgress(run.line); else view.highlightLine(run.line);
+        $("hl-line").value = run.line;
+      }
+    } else {
+      if (runLine && view) view.highlightLine(+$("hl-line").value || 0);    // работа кончилась -- обычный вид
+      runLine = 0;
+      if (!okCheck && !why) rh = '<div class="rs-muted">Перед запуском — «Проверить».</div>';
+    }
+    // фреза на 3D: где кончик сейчас, в координатах программы (той, что на просмотре)
+    var lv = m.live;
+    if (view && view.setTool) view.setTool(lv && lv.prog && shown === m.program ? lv.prog : null, !!run);
     setHtml($("run"), rh);
 
     // скорость и ограничения

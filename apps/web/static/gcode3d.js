@@ -4,10 +4,13 @@
      {paths: [{kind: "cut"|"rapid", line, pts: [[x,y,z],...]}], bounds, cut_bounds: [[x,y,z],[x,y,z]], ...}
    Program coordinates, mm, Z up; (0,0,0) = the program zero.
    Use: var v = RawshanGcode3D.mount(div, data, {height: 420});
-        v.showRapids(false); v.highlightLine(12); v.setMarks([[x,y,z,"bad"|"warn",line],...]); v.resetView(); v.dispose(); */
+        v.showRapids(false); v.highlightLine(12); v.setMarks([[x,y,z,"bad"|"warn",line],...]); v.resetView(); v.dispose();
+        v.setProgress(line) -- во время работы: строки раньше -- «пройдено», эта -- текущая, null -- обычный вид;
+        v.setTool([x,y,z], running) -- фреза (конус остриём вниз) в точке программы, null -- убрать. */
 (function () {
   "use strict";
-  var CUT = 0x1f6fd6, CUT_HI = 0xff7a00, RAPID = 0xd23c3c, BOX = 0x9aa3ad;
+  var CUT = 0x1f6fd6, CUT_HI = 0xff7a00, CUT_DONE = 0xb4bcc6, RAPID = 0xd23c3c, BOX = 0x9aa3ad;
+  var TOOL_RUN = 0xff7a00, TOOL_IDLE = 0x5a6470;
 
   function mount(host, data, opts) {
     opts = opts || {};
@@ -48,14 +51,20 @@
       return { geom: g, ranges: ranges, n: v.length / 3 };
     }
     var cut = segs("cut"), rapid = segs("rapid");
-    var cutColors = new Float32Array(cut.n * 3);
-    function paintCuts(line) {
-      var c = new THREE.Color(CUT), h = new THREE.Color(CUT_HI);
-      for (var i = 0; i < cut.n; i++) { cutColors[3 * i] = c.r; cutColors[3 * i + 1] = c.g; cutColors[3 * i + 2] = c.b; }
-      (cut.ranges[line] || []).forEach(function (r) {
-        for (var i = r[0]; i < r[1]; i++) { cutColors[3 * i] = h.r; cutColors[3 * i + 1] = h.g; cutColors[3 * i + 2] = h.b; }
+    var cutColors = new Float32Array(cut.n * 3), colorAttr = new THREE.BufferAttribute(cutColors, 3);
+    cut.geom.setAttribute("color", colorAttr);
+    function fill(from, to, col) {
+      for (var i = from; i < to; i++) { cutColors[3 * i] = col.r; cutColors[3 * i + 1] = col.g; cutColors[3 * i + 2] = col.b; }
+    }
+    // line -- подсветить строку; done -- строки раньше неё серые (пройдено)
+    function paintCuts(line, done) {
+      var c = new THREE.Color(CUT), h = new THREE.Color(CUT_HI), d = new THREE.Color(CUT_DONE);
+      fill(0, cut.n, c);
+      if (done && line) Object.keys(cut.ranges).forEach(function (ln) {
+        if (+ln < line) cut.ranges[ln].forEach(function (r) { fill(r[0], r[1], d); });
       });
-      cut.geom.setAttribute("color", new THREE.BufferAttribute(cutColors, 3));
+      (cut.ranges[line] || []).forEach(function (r) { fill(r[0], r[1], h); });
+      colorAttr.needsUpdate = true;
     }
     paintCuts(null);
     var cutLines = new THREE.LineSegments(cut.geom, new THREE.LineBasicMaterial({ vertexColors: true }));
@@ -110,8 +119,33 @@
       scene.add(marks);
     }
 
+    // фреза: конус остриём в точке (размер -- от габарита программы, чтобы было видно)
+    var tool = null, toolMat = null;
+    function setTool(p, running) {
+      if (!p) { if (tool) tool.visible = false; return; }
+      if (!tool) {
+        var r = Math.max(size * 0.012, 0.5), len = Math.max(size * 0.06, 3);
+        toolMat = new THREE.MeshBasicMaterial({ color: TOOL_IDLE, transparent: true, opacity: 0.85, depthTest: false });
+        var cone = new THREE.Mesh(new THREE.ConeGeometry(r, len, 20), toolMat);
+        cone.rotation.x = -Math.PI / 2;                  // остриём вниз по Z
+        cone.position.z = len / 2;
+        var shank = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.55, r * 0.55, len * 1.6, 16), toolMat);
+        shank.rotation.x = Math.PI / 2;
+        shank.position.z = len + len * 0.8;
+        tool = new THREE.Group();
+        tool.add(cone, shank);
+        tool.renderOrder = 11; cone.renderOrder = 11; shank.renderOrder = 11;
+        scene.add(tool);
+      }
+      toolMat.color.setHex(running ? TOOL_RUN : TOOL_IDLE);
+      tool.position.set(p[0], p[1], p[2]);
+      tool.visible = true;
+    }
+
     return {
       setMarks: setMarks,
+      setTool: setTool,
+      setProgress: function (line) { paintCuts(line, true); },
       showRapids: function (on) { rapidLines.visible = !!on; },
       highlightLine: function (line) { paintCuts(line); },
       resetView: resetView,

@@ -164,6 +164,22 @@ class MachineTest(unittest.TestCase):
         self.assertEqual(self.arm.queue, [])
         self.assertIn("программа прервана", self.last())
 
+    def test_remaining_time(self):
+        from rawshan.processes.milling import machine as M
+        plan = M._plan_times([dict(length=10, speed=5), dict(length=30, speed=10), dict(length=40, speed=20)])
+        self.assertEqual(plan, [0.0, 2.0, 5.0, 7.0])
+        job = dict(plan=plan, cur=1, t_move=1.0)
+        self.assertEqual(M._remaining(job)["remaining_s"], 5)               # мало пройдено -- по плану
+        self.assertIsNone(M._remaining(job)["slow"])
+        job = dict(plan=[0.0, 10.0, 40.0], cur=1, t_move=30.0)               # рука в 3 раза медленнее плана
+        r = M._remaining(job)
+        self.assertEqual((r["remaining_s"], r["slow"], r["plan_pct"]), (90, 3.0, 25.0))
+        self.checked("sq.nc")
+        self.m.command("run", lift=10)
+        self.m.tick()
+        self.assertIn("remaining_s", self.m.snapshot()["run"])
+        self.m.command("stop")
+
     def test_continue_from_the_stop_line(self):
         self.checked("sp.nc")
         self.m.command("run", lift=0)
