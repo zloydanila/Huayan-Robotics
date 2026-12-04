@@ -15,7 +15,8 @@ Creality CR-Scan Ferret (Orbbec Gemini 215) на фланце промышлен
 - **фрезеровка** — рука как фрезер по G-code (UCS детали, ноль, проверка кинематики, запуск); этап 1 —
   3 оси, в разработке, план — `rawshan/processes/milling/README.md`;
 - **покраска деталей машин** — есть **автоматический скан детали со всех сторон** (`rawshan/scan/object/`,
-  `docs/object_scan.md`); сама покраска — заготовка (`rawshan/processes/paint/README.md`).
+  `docs/object_scan.md`) и **планировщик траектории распыления** по облаку скана
+  (`rawshan/processes/paint/spray_path.py`, к станции не подключён); остальное — `rawshan/processes/paint/README.md`.
 
 Поэтому общий код (железо, калибровки, скан, безопасность, станция) лежит отдельно от
 процессов и никогда их не импортирует, а процессы не импортируют друг друга.
@@ -60,7 +61,8 @@ rawshan/                      ← корень репозитория
 │   │   │              wall_project, path_follow (мазки → маршрут камеры)
 │   │   ├── milling/   MillingProcess (в разработке: G-code по UCS детали), ucs.py (UCS по 3 точкам,
 │   │   │              база ↔ UCS), gcode.py (разбор G-code → ломаные, ошибки по строкам), README — план
-│   │   └── paint/     заготовка (PaintProcess), README — чего не хватает
+│   │   └── paint/     PaintProcess (заготовка), spray_path (облако скана → ходы пистолета: дистанция, угол,
+│   │                  перекрытие полос, скорость; модель плёнки), README — чего не хватает
 │   └── station/    6  service.py — RawshanService: один поток владеет камерой и рукой; общее для всех
 │                      процессов + активный процесс (select_process). Процессы знает только через registry
 ├── apps/web/                 веб-панель: server.py (FastAPI поверх пульта Huayan, общие маршруты) +
@@ -69,6 +71,7 @@ rawshan/                      ← корень репозитория
 │   ├── ferret/               точность камеры (отчёт PDF, рекомендуемая дистанция 260 мм), single_shot UI,
 │   │                         live_scanner (ICP/TSDF)
 │   ├── elfin/                пробы руки, QuickLink, IK, ql.py
+│   ├── paint/                spray_plan.py — траектория распыления по скану (или --sim) → json + картинка
 │   ├── milling/              ucs_try.py — UCS на контроллере против нашего расчёта (рука не двигается);
 │   │                         gcode_preview.py — G-code → итог + 3D-страница; samples/ — примеры .nc
 │   └── wall_scan/            скан стены без веба (run_wall_scan), офлайн-пересшивка, сравнение сканов,
