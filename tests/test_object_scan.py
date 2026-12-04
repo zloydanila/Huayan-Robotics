@@ -180,6 +180,21 @@ class Exploration(unittest.TestCase):
         self.assertEqual(self.job.result["shots"], self.job.shots)
 
 
+class Unreachable(unittest.TestCase):
+    def test_a_view_the_arm_cannot_reach_is_retried_turned_about_the_axis(self):
+        """2026-12-02 on the robot: views refused by the IK were remembered whatever the turn about the camera
+        axis -- the other turns (other wrist angles) were never tried, the scan ended "no safe poses"."""
+        from rawshan.scan.object.planner import Planner, Settings
+        pl = Planner.__new__(Planner)
+        pl.s, pl.blocked = Settings(), []
+        T = G.look_at(np.array([500.0, 0.0, 300.0]), np.array([500.0, 100.0, 0.0]))
+        pl.blocked.append(T)
+        self.assertTrue(pl._blocked(T))
+        z = T[:3, 2]
+        T2 = G.look_at(T[:3, 3], T[:3, 3] + z, -T[:3, 0])          # the same view, camera turned half round
+        self.assertFalse(pl._blocked(T2))
+
+
 class Phantoms(unittest.TestCase):
     """2026-12-02, the first real scans: above a part the table is out of the Ferret's range and the camera
     invents surfaces there -- blobs 10-15 cm from the camera that move from frame to frame. They became

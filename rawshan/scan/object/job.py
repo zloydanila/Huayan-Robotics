@@ -35,7 +35,8 @@ TRANSIT_SPEED_MM_S = 80.0       # up and over at the safe height (the legs befor
 SETTLE_S = 0.25                 # after arriving, before the capture (the capture drops 0.2 s of frames more)
 SEARCH_HEIGHTS_MM = (560.0, 500.0, 440.0, 380.0, 330.0)   # camera over the table spot, coming down
 MIN_PART_POINTS = 800
-MAX_REPLANS = 4            # all offered views unreachable: plan again without them, this many times in a row
+MAX_REPLANS = 6            # all offered views unreachable: plan again without them, this many times in a row
+                           # (each time the next turns of the same views about the camera axis are offered too)
 
 PHASE_RU = {"capture": "снимок", "cloud": "обработка кадра", "think": "куда смотреть дальше", "choose": "проверка пути",
             "move": "переезд", "settle": "ждём остановки", "search": "ищу деталь на столе", "saving": "сохраняю модель",
@@ -63,6 +64,7 @@ class ObjectScanJob:
         self.replans = 0
         self._exec = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="object-scan")
         self.timing = dict(capture=0.0, cloud=0.0, think=0.0, choose=0.0, move=0.0, settle=0.0)
+        self.ik_refused = {}              # why the controller's IK refused views: text -> how many (result.json)
         self._t_phase = time.monotonic()
 
     # --- for the station / panel ----------------------------------------------------------------
@@ -116,7 +118,7 @@ class ObjectScanJob:
         if r["kind"] == "search":
             self._start_search()
         elif r["kind"] == "done":
-            self._finish(r["why"])
+            self._finish(r["why"], need_stand=r.get("need_stand", False))
         else:
             self.cands = r["views"]
             self.phase = "choose"
@@ -141,6 +143,8 @@ class ObjectScanJob:
         ok, text = self.io.route_ok(route)
         if not ok:
             self.planner.blocked.append(v.T_cam)
+            key = (text or "?").split(";")[0].strip()[:60]
+            self.ik_refused[key] = self.ik_refused.get(key, 0) + 1
             return                                    # the next candidate on the next tick
         self.replans = 0
         self.view, self.route, self.route_i = v, route, 0
@@ -220,8 +224,16 @@ class ObjectScanJob:
         self.frontier_n = int(frontier.sum())
         views = self.planner.candidates(self.cur_T, frontier)
         if not views:
-            why = ("снято всё, что видно" if self.frontier_n < 3 * self.s.min_gain else
-                   f"осталось {self.frontier_n} непросмотренных мест, но к ним нет безопасных поз камеры")
+            if self.frontier_n < 3 * self.s.min_gain:
+                why = "снято всё, что видно"
+            elif self.planner.n_unreachable:
+                top = ", ".join(f"{t} ({n})" for t, n in sorted(self.ik_refused.items(), key=lambda kv: -kv[1])[:2])
+                why = (f"осталось {self.frontier_n} непросмотренных мест: безопасные виды к ним есть "
+                       f"({self.planner.n_unreachable}), но рука до них не достаёт" + (f" -- {top}" if top else "") +
+                       ". Деталь ближе к роботу / развернуть -- или переставить робота")
+                return dict(kind="done", why=why, need_stand=True)
+            else:
+                why = f"осталось {self.frontier_n} непросмотренных мест, но к ним нет безопасных поз камеры"
             return dict(kind="done", why=why)
         return dict(kind="views", views=views)
 
@@ -241,7 +253,7 @@ class ObjectScanJob:
                            seconds=round(time.monotonic() - self.t0), points=int(self.model.part_sel().sum()),
                            size_mm=size, height_mm=round(self.model.top_height(part_only=True), 1),
                            frontier=self.frontier_n, other_voxels=self.model.others,
-                           timing={k: round(v, 1) for k, v in self.timing.items()},
+                           timing={k: round(v, 1) for k, v in self.timing.items()}, ik_refused=dict(self.ik_refused),
                            why=self.reason, need_stand=bool(getattr(self, "need_stand", False)),
                            icp_used=sum(1 for i in self.model.icp if i["used"]), frames=self.model.frames)
         store.save_result(self.folder, self.model, self.result)

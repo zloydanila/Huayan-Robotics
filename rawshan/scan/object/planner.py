@@ -54,7 +54,8 @@ class Settings:
 
 ROLL_KEEP_MM = 15.0     # the smallest wrist turn is kept unless another turn is this much farther from the table
 
-# view directions (from the patch towards the camera): the 26 neighbours of a cube, not from below
+# view directions (from the patch towards the camera): the 26 neighbours of a cube, not from below. (8 steeper
+# ones, ~63 deg, tried 02.12 for reach: in the simulation they only added views -- 31 -> 60 on the box)
 _DIRS = [np.array(d, dtype=float) / np.linalg.norm(d) for d in itertools.product((-1, 0, 1), repeat=3)
          if any(d) and d[2] >= 0]
 
@@ -79,6 +80,7 @@ class Planner:
         self._flange_dir = float(np.arctan2(f[1], f[0]))  # ... its direction in the image plane
         self.visited = []                 # camera poses of the shots taken (no second shot from the same place)
         self.blocked = []                 # camera poses the arm cannot reach (IK said no) -- not offered again
+        self.n_unreachable = 0            # views left out (last planning) only because the arm cannot reach them
 
     # --- safety (safety.py) -------------------------------------------------------------------
 
@@ -124,6 +126,7 @@ class Planner:
         x_hint = np.asarray(cur_T_cam)[:3, 0]
         cur_c = np.asarray(cur_T_cam)[:3, 3]
         views = []
+        self.n_unreachable = 0
         for ctr, o, _n in self.patches(frontier):
             for d in _DIRS:
                 if float(d @ o) < -0.2:                       # look at a patch from its open side
@@ -134,7 +137,10 @@ class Planner:
                                         s.min_standoff_mm, s.standoff_mm))
                 pos = ctr + d * off
                 rolls = self._safe_rolls(pos, ctr, x_hint)
-                if not rolls or self._visited(rolls[0]) or self._blocked(rolls[0]):
+                if not rolls or self._visited(rolls[0]):
+                    continue
+                if all(self._blocked(T) for T in rolls):
+                    self.n_unreachable += 1                   # safe, but the arm cannot get there (IK said no)
                     continue
                 tg = g.visible(rolls[0], rays, s.min_range_mm, s.max_range_mm, frontier)
                 if len(tg) < s.min_gain:
@@ -199,7 +205,10 @@ class Planner:
         return self._near(T, self.visited)
 
     def _blocked(self, T) -> bool:
-        return self._near(T, self.blocked)
+        """The arm could not reach this pose -- with this turn about the camera axis: another turn of the same
+        view may be reachable (the wrist joints), so unlike _visited the turn counts here."""
+        return any(np.linalg.norm(V[:3, 3] - T[:3, 3]) < self.s.revisit_mm and
+                   rotation_deg(V[:3, :3], T[:3, :3]) < self.s.revisit_deg for V in self.blocked)
 
     def transit(self, Ta, Tb):
         """Flange poses from the camera at Ta to the camera at Tb: straight if that is safe, else up to a
