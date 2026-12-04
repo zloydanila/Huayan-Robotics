@@ -76,6 +76,18 @@ class MillServiceTest(unittest.TestCase):
         self.svc.command("limits", acc=99999)
         self.assertTrue(self.wait(lambda s: self.said(s, "ускорение")))
 
+    def test_internal_error_in_the_tick_stops_the_program(self):
+        """Сбой такта не RuntimeError (ошибка в коде) -- программа снимается и рука встаёт, а не едет дальше."""
+        self.connect()
+        stops = []
+        real_stop = self.svc.machine.stop
+        self.svc.machine.stop = lambda reason="": (stops.append(reason), real_stop(reason))
+        self.svc.machine.job = dict(servo=None)          # «идёт программа», такт на ней сломается
+        self.svc.heartbeat()
+        self.assertTrue(self.wait(lambda s: self.said(s, "Внутренняя ошибка")))
+        self.assertTrue(self.wait(lambda s: self.svc.machine.job is None))
+        self.assertIn("внутренняя ошибка", stops)
+
     @staticmethod
     def said(s, text):
         return any(text in m["text"] for m in s.get("messages", []))

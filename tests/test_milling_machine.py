@@ -208,7 +208,7 @@ class MachineTest(unittest.TestCase):
         self.checked("sp.nc")
         self.m.command("mode", mode="servo")
         self.assertEqual(self.m.snapshot()["mode"], "servo")
-        self.m.command("run", lift=10)
+        self.m.command("run", lift=0)              # в воздухе (lift > 0) просьбы про шпиндель нет -- stream.build
         self.assertIsNotNone(self.m.job.get("servo"))
         self.assertTrue(self.ticks(lambda: self.m.job is not None and self.m.job["paused"], 30), self.last())
         self.assertIn("шпиндель", self.m.job["prompt"])

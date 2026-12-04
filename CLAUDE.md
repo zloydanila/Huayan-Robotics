@@ -71,6 +71,10 @@ rawshan/                      ← корень репозитория
 ├── apps/web/                 веб-панель: server.py (FastAPI поверх пульта Huayan, общие маршруты) +
 │                             static/obj3d.js — 3D-просмотр сетки скана детали (three.js из vendor/) +
 │                             routes/<процесс>.py (маршруты процесса: plaster — план, стены, отчёт…) + static/
+├── apps/mill/                приложение фрезеровщика (порт 8100, только рука, без камеры и станции): server.py
+│                             (родной пульт + плитка Milling), service.py (поток, heartbeat, джог) поверх
+│                             rawshan/processes/milling/machine.py; общий сервер в это время не запускать.
+│                             Первый запуск маркером — docs/milling_step5_checklist.md
 ├── experiments/              испытательные проги (могут импортировать пакет, пакет их — никогда):
 │   ├── ferret/               точность камеры (отчёт PDF, рекомендуемая дистанция 260 мм), single_shot UI,
 │   │                         live_scanner (ICP/TSDF)

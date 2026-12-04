@@ -79,6 +79,12 @@ class MillService:
                 except Exception as e:          # поток не должен умирать молча
                     log.exception("tick failed")
                     self.msg(f"Внутренняя ошибка: {e}", "error")
+                    if self.machine.job is not None:   # программа не идёт дальше на сломанном такте
+                        try:
+                            self.machine.stop("внутренняя ошибка")
+                        except Exception:              # noqa: BLE001 -- рука недоступна: хотя бы снять задание
+                            log.exception("stop failed")
+                            self.machine.job = None
             self._update_snapshot()
             # идёт «Проверить» -- почти без паузы: такт и так занят расчётами (machine.CHECK_TICK_BUDGET_S)
             time.sleep(CHECK_TICK_S if self.machine._check_job is not None else TICK_S)
