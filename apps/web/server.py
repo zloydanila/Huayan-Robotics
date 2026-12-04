@@ -74,7 +74,7 @@ STATION_COMMANDS = {"connect", "disconnect", "stop", "cal_distance_start", "cal_
                     "ql_lock", "ql_unlock", "point_at", "point_miss", "aim_apply", "aim_reset", "relocalize",
                     "area_map", "area_apply", "goto_scan_end", "guard_accept",
                     "tool_teach", "tool_pick", "tool_place", "tool_continue", "select_process",
-                    "object_table", "object_scan"}
+                    "object_table", "object_scan", "demo_point", "demo_go", "demo_start", "demo_stop"}
 # ... and every process's (rawshan/processes/registry.py: Process.commands)
 ALLOWED_COMMANDS = STATION_COMMANDS | set(_processes.commands())
 # Arguments a command may carry in its JSON body (anything else is dropped).
@@ -82,6 +82,7 @@ COMMAND_ARGS = {"corner": {"n"}, "set_overlap": {"value"}, "jog": {"dir", "speed
                 "point_at": {"run", "u", "v"}, "point_miss": {"x", "y"}, "relocalize": {"run", "test"}, "area_apply": {"warn"}, "area_map": {"sx", "sy"}, "goto_scan_end": {"run"},
                 "tool_teach": {"slot", "which"}, "tool_pick": {"slot"}, "tool_place": {"slot"},
                 "select_process": {"process"},
+                "demo_point": {"n"}, "demo_go": {"n"}, "demo_start": {"cycles", "speed", "acc"},
                 **_processes.commands()}
 JOG_DIRECTIONS = {"x+", "x-", "y+", "y-", "z+", "z-", "toward", "away", "left", "right", "up", "down"}
 RUNS_DIR = _paths.RUNS_DIR

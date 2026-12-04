@@ -175,6 +175,14 @@
     ".rs-new.on{display:inline-block}",
     "#rawshan-page.tab-results .rs-body,#rawshan-page.tab-wall .rs-body{display:none}",
     "#rawshan-page.tab-results #rs-tab-results{display:grid}",
+    // demo tab: the scan page (camera + jog on the left), only the demo card on the right
+    "#rs-demo{display:none}",
+    "#rawshan-page.tab-demo #rs-demo{display:block}",
+    "#rawshan-page.tab-demo #rs-tab-scan>.rs-col:last-child>:not(#rs-demo){display:none!important}",
+    ".rs-demo-lim{width:100%;border-collapse:collapse;margin:6px 0}",
+    ".rs-demo-lim td{padding:3px 4px;font-size:13px;color:" + C.text2 + "}",
+    ".rs-demo-lim input[type=range]{width:100%}",
+    ".rs-demo-big{font-size:22px;font-weight:500;color:#fff}",
     "#rawshan-page.tab-wall #rs-tab-wall{display:grid}",
     ".rs-wallres{grid-template-columns:300px minmax(0,1fr)}",
     ".rs-inp{flex:1;min-width:120px;height:34px;padding:0 10px;border-radius:4px;border:1px solid " + C.border + ";background:" + C.surface2 + ";",
@@ -243,7 +251,8 @@
     '  <span class="rs-proc" id="rs-proc" title="Процесс: что робот делает"></span>' +
     '  <span class="rs-tabs"><button data-tab="scan">Сканирование</button>' +
     '   <button data-tab="results" data-wallscan>Результаты<span class="rs-new" id="rs-new">новый</span></button>' +
-    '   <button data-tab="wall" data-wallscan>Стена</button></span>' +
+    '   <button data-tab="wall" data-wallscan>Стена</button>' +
+    '   <button data-tab="demo" title="размах и скорость робота: две точки, ход туда-обратно">Демо</button></span>' +
     '  <span class="rs-tag hd" id="rs-conn">—</span>' +
     '  <span class="rs-tag warn" id="rs-battery" style="display:none;background:#fff" title="Windows урезает процессор от батареи">от батареи: скан в ~3 раза медленнее</span>' +
     '  <span class="sp"></span>' +
@@ -403,6 +412,23 @@
     '   <div class="rs-step" id="rs-proc-card" style="display:none"><div class="h"><span class="n">2</span>' +
     '    <span class="t" id="rs-proc-title">Процесс</span><span class="rs-tag info">в разработке</span></div>' +
     '    <div class="in" id="rs-proc-in"></div></div>' +
+    '   <div class="rs-step" id="rs-demo"><div class="h"><span class="n">&#9654;</span>' +
+    '    <span class="t">Демо: размах и скорость</span><span id="rs-demo-tag"></span></div><div class="in">' +
+    '    <div class="rs-muted">Подведите руку джогом слева (или с пульта) в первую точку — «Точка A», потом во вторую — «Точка B». ' +
+    '     Чем дальше точки и чем сильнее разворот руки между ними, тем нагляднее. Ход — по суставам (MoveJ): самый быстрый, кончик идёт дугой.</div>' +
+    '    <div class="rs-cbtn" style="margin:8px 0"><button class="rs-b" data-demo-pt="1">Точка A<small id="rs-demo-a">не задана</small></button>' +
+    '     <button class="rs-b" data-demo-pt="2">Точка B<small id="rs-demo-b">не задана</small></button></div>' +
+    '    <div class="rs-row"><button class="rs-b small" data-demo-go="1" id="rs-demo-goa">&rarr; к A</button>' +
+    '     <button class="rs-b small" data-demo-go="2" id="rs-demo-gob">&rarr; к B</button><span class="rs-muted" id="rs-demo-geo"></span></div>' +
+    '    <table class="rs-demo-lim">' +
+    '     <tr><td>Скорость суставов</td><td style="width:45%"><input type="range" id="rs-demo-spd"></td><td><b id="rs-demo-spdv"></b> °/с</td></tr>' +
+    '     <tr><td>Ускорение</td><td><input type="range" id="rs-demo-acc"></td><td><b id="rs-demo-accv"></b> °/с²</td></tr>' +
+    '     <tr><td>Ходов туда-обратно</td><td><input class="rs-inp" id="rs-demo-cyc" type="number" min="1" max="50" step="1" style="width:70px;flex:none"></td><td></td></tr>' +
+    '    </table>' +
+    '    <div class="rs-row"><button class="rs-b primary wide" id="rs-demo-start">&#9654; Старт демо</button>' +
+    '     <button class="rs-b danger" data-cmd="demo_stop" id="rs-demo-stop">&#9632; Стоп</button></div>' +
+    '    <div class="rs-muted">Ползунок скорости контроллера (override) тоже действует. Ускорение больше предела контроллера — ошибка 40083.</div>' +
+    '    <div id="rs-demo-run" style="margin-top:8px"></div><div id="rs-demo-last"></div></div></div>' +
     '  </div>' +
     ' </div>' +
     ' <div class="rs-res" id="rs-tab-results">' +
@@ -558,7 +584,8 @@
   }
   function showCoach(v) { coachOn = v; coach.classList.toggle("open", v); }
   function setTab(t) {
-    tab = t === "results" || t === "wall" ? t : "scan";
+    tab = t === "results" || t === "wall" || t === "demo" ? t : "scan";
+    page.classList.toggle("tab-demo", tab === "demo");
     page.classList.toggle("tab-results", tab === "results");
     page.classList.toggle("tab-wall", tab === "wall");
     page.querySelectorAll("[data-tab]").forEach(function (b) {
@@ -566,7 +593,7 @@
     });
     if (tab === "results") { newResult = false; loadRuns(); }
     if (tab === "wall") { loadRuns(); loadWalls(); }
-    if (mapMode === "3d" && tab !== "scan") showMap(tab === "wall" ? "rs-wmap" : "rs-map");   // the 3D view lives in one tab at a time
+    if (mapMode === "3d" && tab !== "scan" && tab !== "demo") showMap(tab === "wall" ? "rs-wmap" : "rs-map");   // the 3D view lives in one tab at a time
     $("rs-new").classList.toggle("on", newResult);
   }
 
@@ -1864,10 +1891,82 @@
     renderResult(s);
     renderQuickLink(s, busy);
     renderTools(s, busy);
+    renderDemo(s, ready, busy);
     guard($("rs-msgs")).innerHTML = (s.messages || []).slice(-8).reverse().map(function (m) {
       return '<div class="rs-msg ' + m.level + '">' + m.t + "  " + String(m.text).replace(/</g, "&lt;") + "</div>";
     }).join("") || '<span class="rs-muted">—</span>';
   }
+
+  // --- «Демо»: две точки, ход по суставам туда-обратно (rawshan/station/demo.py) ---------------------
+  var demoSet = { speed: 60, acc: 150, cycles: 3 }, demoInit = false;
+  try { var ds = JSON.parse(localStorage.getItem("rawshan.demo") || "null"); if (ds) demoSet = ds; } catch (e) {}
+  function demoSave() { try { localStorage.setItem("rawshan.demo", JSON.stringify(demoSet)); } catch (e) {} }
+  function xyz0(p) { return p ? p.map(function (v) { return Math.round(v); }).join(", ") : "не задана"; }
+  function renderDemo(s, ready, busy) {
+    var d = s.demo;
+    if (!d) return;
+    if (!demoInit) {                                   // ranges from the server, values remembered in the browser
+      demoInit = true;
+      [["spd", "speed"], ["acc", "acc"]].forEach(function (k) {
+        var r = $("rs-demo-" + k[0]), lim = d.limits[k[1]];
+        r.min = lim[0]; r.max = lim[1]; r.step = k[1] === "speed" ? 5 : 10;
+        r.value = Math.max(lim[0], Math.min(lim[1], demoSet[k[1]]));
+        $("rs-demo-" + k[0] + "v").textContent = r.value;
+      });
+      $("rs-demo-cyc").value = demoSet.cycles;
+    }
+    var run = d.run, pts = d.points || [], free = ready && !busy && !run;
+    $("rs-demo-a").textContent = xyz0(pts[0]);
+    $("rs-demo-b").textContent = xyz0(pts[1]);
+    page.querySelectorAll("[data-demo-pt]").forEach(function (b) {
+      b.disabled = !free;
+      b.className = "rs-b" + (pts[+b.getAttribute("data-demo-pt") - 1] ? " success" : "");
+    });
+    $("rs-demo-goa").disabled = !free || !pts[0];
+    $("rs-demo-gob").disabled = !free || !pts[1];
+    var g = d.geometry;
+    $("rs-demo-geo").textContent = g ? "A↔B: " + (g.dist_mm / 10).toFixed(1) + " см по прямой, J" + (g.joint + 1) + " поворачивается на " +
+      Math.round(g.sweep_deg) + "°" : "";
+    $("rs-demo-start").disabled = !free || !g;
+    $("rs-demo-stop").disabled = !run;
+    tag($("rs-demo-tag"), run ? "ok" : g ? "info" : "info", run ? (run.single ? "едет к точке" : "идёт") : g ? "готово" : "нет точек");
+    guard($("rs-demo-run")).innerHTML = !run ? (ready ? "" : '<span class="rs-muted">Подключитесь к роботу.</span>') :
+      run.single ? '<span class="rs-muted">Едет к точке…</span>' :
+      '<div class="rs-row" style="margin:0"><span class="rs-demo-big">ход ' + run.leg + " из " + run.legs + "</span>" +
+      (run.last_s != null ? '<span class="rs-muted">прошлый ход ' + run.last_s.toFixed(2) + " с</span>" : "") + "</div>" + bar(100 * (run.leg - 1) / run.legs);
+    var L = d.last;
+    guard($("rs-demo-last")).innerHTML = !L ? "" :
+      '<div class="rs-last" style="flex-direction:column;align-items:flex-start;gap:2px">' +
+      '<div><span class="rs-tag ' + (L.interrupted ? "warn" : "ok") + '">' + (L.interrupted ? "прервано" : "готово") + "</span> " +
+      L.legs + " ходов при " + L.speed + "°/с, " + L.acc + "°/с²</div>" +
+      '<div>Один ход: лучший <b>' + L.best_s.toFixed(2) + " с</b>, средний " + L.avg_s.toFixed(2) + " с</div>" +
+      "<div>Кончик: <b>" + (L.dist_mm / 10).toFixed(0) + " см</b> по прямой, в среднем <b>" + L.tip_mm_s + " мм/с</b> (" +
+      (L.tip_mm_s * 3.6 / 1000).toFixed(1) + " км/ч)</div>" +
+      "<div>J" + L.joint + ": <b>" + L.sweep_deg + "°</b> за ход, в среднем <b>" + L.joint_deg_s + "°/с</b></div></div>";
+  }
+  root.addEventListener("input", function (e) {
+    var id = e.target.id;
+    if (id === "rs-demo-spd" || id === "rs-demo-acc") {
+      $(id + "v").textContent = e.target.value;
+      demoSet[id === "rs-demo-spd" ? "speed" : "acc"] = +e.target.value; demoSave();
+    } else if (id === "rs-demo-cyc") { demoSet.cycles = Math.max(1, Math.min(50, +e.target.value || 1)); demoSave(); }
+  });
+  root.addEventListener("click", function (e) {
+    var pt = e.target.closest("[data-demo-pt]");
+    if (pt && !pt.disabled) { send("demo_point", { n: +pt.getAttribute("data-demo-pt") }); return; }
+    var go = e.target.closest("[data-demo-go]");
+    if (go && !go.disabled) {
+      var n = +go.getAttribute("data-demo-go");
+      if (window.confirm("Рука поедет к точке " + (n === 1 ? "A" : "B") + " по суставам (30°/с). Путь свободен?")) send("demo_go", { n: n });
+      return;
+    }
+    if (e.target.closest("#rs-demo-start") && !$("rs-demo-start").disabled) {
+      if (window.confirm("Демо: " + demoSet.cycles + " × A↔B, суставы " + demoSet.speed + "°/с, ускорение " + demoSet.acc +
+          "°/с².\nРука поедет быстро и широко. Людей и предметов в зоне руки нет? Рука на «СТОП».")) {
+        send("demo_start", { cycles: demoSet.cycles, speed: demoSet.speed, acc: demoSet.acc });
+      }
+    }
+  });
 
   var pollTimer = null;
   function poll() {

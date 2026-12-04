@@ -161,6 +161,12 @@ class FakeArm:
         self.move_speed = speed_mm_s
         self.moves.append(tuple(pose))
 
+    def move_joints(self, joints, speed_deg_s=30.0, acc_deg_s2=100.0, pose=None):
+        """MoveJ: here -- straight to `pose` at speed_deg_s * 10 mm/s (good enough for tests)."""
+        self.target = np.array(pose, dtype=float)
+        self.move_speed = speed_deg_s * 10.0
+        self.moves.append(tuple(pose))
+
     def is_motion_done(self):
         self.physics()
         return self.target is None and not self.queue and not self.held and np.abs(self.vel).max() < 1e-6

@@ -70,6 +70,7 @@ from rawshan.scan.capture import (  # noqa: E402
 )
 from rawshan.motion.arm_route import MOVE_TO_START_SPEED_MM_S, CONFIRM_WINDOW_S  # noqa: E402
 from rawshan.processes import registry as _processes  # noqa: E402
+from rawshan.station.demo import Demo  # noqa: E402
 
 RUNS_DIR = _paths.RUNS_DIR
 WALLS_DIR = _paths.WALLS_DIR
@@ -203,6 +204,7 @@ class RawshanService:
         self._ql_next = 0.0
         # the processes (one object each, kept while the station runs) and the one picked on the website
         self._object_result = None             # the last scan of an object (rawshan/scan/object/job.py result)
+        self._demo = Demo(self._msg)               # «Демо»: две точки, ход по суставам туда-обратно
         self._processes = {cls.name: cls(self) for cls in _processes.PROCESSES}
         self.process = self._processes[_processes.DEFAULT]
         self._update_snapshot(None, None, "")
@@ -310,6 +312,15 @@ class RawshanService:
             return
         pose = self.arm.read_tcp_pose().as_tuple()
         self._last_pose = pose
+        if self._demo.run is not None:
+            if time.monotonic() - self._last_heartbeat > HEARTBEAT_TIMEOUT_S:
+                self.arm.stop()
+                self._demo.stop("браузер не отвечает")
+            else:
+                try:
+                    self._demo.tick(self.arm)
+                except RuntimeError as e:
+                    self._msg(f"Демо прервано: {e}", "error")
         dist_mm = center_distance_mm(frame.depth_mm)
 
         protrusion_text, prot = "", None
@@ -480,6 +491,7 @@ class RawshanService:
             process=self.process.name,
             processes=[p.info() for p in self._processes.values()],
             object_scan=self._object_info(),
+            demo=self._demo.info(),
         )
         try:
             snap.update(self.process.snapshot())
@@ -1590,6 +1602,8 @@ class RawshanService:
         self._require_ready()
         if self._scan is not None:
             raise RuntimeError("идёт скан или автокалибровка")
+        if self._demo.run is not None:
+            raise RuntimeError("идёт демо -- сначала СТОП")
         if self.controller.state in MOTION_STATES:
             raise RuntimeError("сначала остановите удержание дистанции")
         axis, sign = self._jog_axis(str(dir))
@@ -2403,6 +2417,7 @@ class RawshanService:
     def _disconnect(self, keep_status: bool = False):
         self._park_scan()
         self._scan = None
+        self._demo.run = None
         if self._pool is not None:
             self._pool.shutdown(wait=False, cancel_futures=True)
             self._pool = None
@@ -2430,6 +2445,8 @@ class RawshanService:
     def _cmd_stop(self):
         if self.arm is not None:
             self.arm.stop()
+        if self._demo.run is not None:
+            self._demo.stop("кнопка СТОП")
         if self._scan is not None:
             self._park_scan()
             self._scan = None
@@ -2438,6 +2455,34 @@ class RawshanService:
         if c.state in MOTION_STATES or c.state == STATE_CALIBRATING:
             c.state = STATE_READY if c.calibration is not None else STATE_IDLE
         self._msg("СТОП: рука остановлена")
+
+    # --- «Демо»: размах и скорость -- две точки, ход по суставам (rawshan/station/demo.py) ---------
+
+    def _demo_ready(self):
+        self._require_ready()
+        if self._scan is not None:
+            raise RuntimeError("идёт скан -- сначала СТОП")
+        if self.controller.state in MOTION_STATES:
+            raise RuntimeError("сначала остановите удержание дистанции")
+
+    def _cmd_demo_point(self, n: float = 1):
+        self._demo_ready()
+        self._demo.set_point(self.arm, int(n))
+
+    def _cmd_demo_go(self, n: float = 1):
+        self._demo_ready()
+        self.arm.stop()
+        self._demo.go(self.arm, int(n))
+
+    def _cmd_demo_start(self, cycles: float = 3, speed: float = 60.0, acc: float = 150.0):
+        self._demo_ready()
+        self.arm.stop()
+        self._demo.start(self.arm, cycles, speed, acc)
+
+    def _cmd_demo_stop(self):
+        if self.arm is not None:
+            self.arm.stop()
+        self._demo.stop("остановлено")
 
     def _cmd_cal_distance_start(self):
         self._require_ready()

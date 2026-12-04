@@ -354,6 +354,18 @@ class ElfinArm:
             f"MoveL(target={['%.1f' % v for v in point]})",
         )
 
+    def move_joints(self, joints, speed_deg_s: float = 30.0, acc_deg_s2: float = 100.0, pose=None):
+        """Joint move (HRIF_MoveJ, isJoint=1) to the joint angles `joints` (degrees): all joints at once,
+        the fastest and widest move -- the tip goes along an arc, not a line. speed / acc in deg/s, deg/s^2
+        (above the controller's limit -> 40083). `pose` (the same point as a TCP pose) is only passed along:
+        with isJoint=1 the controller takes the joints. Fire-and-forget like move_to_pose()."""
+        target = list(pose[:6]) if pose is not None else list(self.read_tcp_pose().as_tuple())
+        self._check(
+            self.cps.HRIF_MoveJ(self.box_id, self.rbt_id, target, [float(v) for v in joints[:6]], "TCP", "Base",
+                                float(speed_deg_s), float(acc_deg_s2), 0, 1, 0, 0, 0, "0"),
+            f"MoveJ(joints={['%.1f' % v for v in joints[:6]]})",
+        )
+
     # --- command queue (milling): MoveL / MoveC sent ahead, the controller blends them ------------------
     # Checked on the robot 2026-12-03 (experiments/milling/path_try.py): 158 MoveL accepted at once,
     # MoveL + MoveC in one queue blend without stopping, GrpInterrupt / GrpContinue pause and resume the
