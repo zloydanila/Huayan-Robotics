@@ -60,11 +60,21 @@ class FakeArm:
         self.held = False
         self.queued = []         # every queued command (kind, cmd_id, radius) -- for tests
         self.queue_max = 1000
+        self.servo = None        # ServoEsJ: dict(dt, pts [joints], t0) -- the arm at pts[(now - t0) / dt]
+        self.servo_log = []      # every pushed joint point -- for tests
 
     def physics(self):
         now = time.monotonic()
         dt, self.t = now - self.t, now
         if self.held:
+            return
+        if self.servo is not None:                          # ServoEsJ: the point of now (joints -> pose: _fake_joints)
+            sv = self.servo
+            if sv["pts"]:
+                if sv["t0"] is None:
+                    sv["t0"] = now
+                k = min(int((now - sv["t0"]) / sv["dt"]), len(sv["pts"]) - 1)
+                self.p[:3] = np.asarray(sv["pts"][k][:3], dtype=float) / 0.05
             return
         if self.target is None and self.queue:              # next queued command (an arc: via, then end)
             cid, targets, speed = self.queue[0]
@@ -118,6 +128,22 @@ class FakeArm:
         self.queue = []
         self.cur_id = -1
         self.held = False
+        self.servo = None
+
+    def servo_start(self, dt_s, lookahead_s):
+        self.servo = dict(dt=float(dt_s), pts=[], t0=None)
+
+    def servo_can_push(self):
+        sv = self.servo
+        if sv is None:
+            return False
+        done = 0 if sv["t0"] is None else int((time.monotonic() - sv["t0"]) / sv["dt"])
+        return len(sv["pts"]) - done < 400                  # a buffer of ~4 s, like a controller's
+
+    def servo_push(self, joints_list):
+        assert self.servo is not None and 1 <= len(joints_list) <= 500
+        self.servo["pts"].extend(list(q) for q in joints_list)
+        self.servo_log.extend(list(q) for q in joints_list)
 
     def queue_line(self, pose, seed, speed_mm_s, acc_mm_s2, radius_mm, cmd_id):
         if len(self.queue) >= self.queue_max:
@@ -169,6 +195,9 @@ class FakeArm:
 
     def is_motion_done(self):
         self.physics()
+        if self.servo is not None and self.servo["pts"]:
+            sv = self.servo
+            return sv["t0"] is not None and time.monotonic() - sv["t0"] >= len(sv["pts"]) * sv["dt"]
         return self.target is None and not self.queue and not self.held and np.abs(self.vel).max() < 1e-6
 
     # --- kinematics (the reachability check before a scan) ---

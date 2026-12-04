@@ -27,6 +27,7 @@ import numpy as np
 from rawshan.processes.milling import check as C
 from rawshan.processes.milling import gcode as G
 from rawshan.processes.milling import programs as P
+from rawshan.processes.milling import servo as SV
 from rawshan.processes.milling import stream as S
 from rawshan.processes.milling import twist as T
 from rawshan.processes.milling import ucs as U
@@ -63,6 +64,8 @@ COMMANDS = {
     "resume": set(),                # после паузы / просьбы включить шпиндель
     "stop": set(),
     "speed": {"pct"},               # override контроллера, 1..100 %
+    "mode": {"mode"},               # как рука едет программу: "queue" -- очередь MoveL / MoveC (проверено),
+                                    # "servo" -- поток ServoEsJ (servo.py: скорость не зависит от длины отрезков)
     "limits": {"feed", "rapid", "acc", "blend", "merge"},  # подача, холостой ход (мм/с), ускорение (мм/с²),
                                     # скругление углов и допуск слияния почти прямых отрезков (мм)
     "tool_axis": {"ax", "ay"},      # ось фрезы к фланцу: поворот вокруг X, потом Y фланца, градусы (0, 0 = соосно)
@@ -196,6 +199,7 @@ class Machine:
         d["limits"].setdefault("blend", S.BLEND_MM)
         d["limits"].setdefault("merge", S.MERGE_TOL_MM)
         d.setdefault("tool_axis", [0.0, 0.0])
+        d.setdefault("mode", "queue")
         return d
 
     def _save_store(self):
@@ -235,9 +239,19 @@ class Machine:
         if name not in COMMANDS:
             raise RuntimeError(f"неизвестная команда {name}")
         kw = {k: v for k, v in kw.items() if k in COMMANDS[name]}
-        return getattr(self, {"program": "open_program", "speed": "set_speed",
+        return getattr(self, {"program": "open_program", "speed": "set_speed", "mode": "set_mode",
                               "check": "start_check", "limits": "set_limits",
                               "tool_axis": "set_tool_axis"}.get(name, name))(**kw)
+
+    def set_mode(self, mode="queue"):
+        if mode not in ("queue", "servo"):
+            raise RuntimeError("режим движения: queue или servo")
+        self._store["mode"] = mode
+        self._save_store()
+        self.msg("Движение по программе: " + ("ПОТОК (ServoEsJ) -- проба: первый раз прогоном в воздухе, рука на СТОП; "
+                                              "скорость (ползунок %) -- на весь кусок до остановки, пауза = СТОП"
+                                              if mode == "servo" else "очередь MoveL / MoveC") +
+                 (" (со следующего запуска)" if self.job else ""))
 
     @property
     def limits_run(self):
@@ -646,19 +660,32 @@ class Machine:
             raise RuntimeError("в программе нет перемещений")
         if not self._long_move_ok(cmds[min(1, len(cmds) - 1)]["to"], "к началу программы"):
             return
+        servo = self._store.get("mode") == "servo"
+        if servo:
+            if not hasattr(arm, "servo_start"):
+                raise RuntimeError("эта рука не умеет поток (ServoEsJ) -- режим «очередь»")
+            chunks = SV.chunks(cmds, pauses, pose, lim["acc"], self._speed_pct)
+            if not chunks:
+                raise RuntimeError("в программе нет перемещений")
         arm.stop()
         arm.wait_until_ready()
-        self._set_override(self._speed_pct)
+        self._set_override(100 if servo else self._speed_pct)   # поток: скорость уже в расчёте пути
         seed = list(arm.read_joint_pose()) if hasattr(arm, "read_joint_pose") else [0.0] * 6
         self.job = dict(acc=lim["acc"], cmds=cmds, pauses=pauses, asked=set(), sent=0, cur=0, start_pose=tuple(pose), seed=seed,
                         t0=time.monotonic(), t_last=0.0, rej_since=None, paused=False, held=False, pause_k=None,
                         prompt="", program=self.program, lift=lift, from_line=from_line,
-                        plan=_plan_times(cmds, lim["acc"]), t_move=0.0, t_tick=time.monotonic())
+                        plan=None if servo else _plan_times(cmds, lim["acc"]), t_move=0.0, t_tick=time.monotonic())
+        if servo:
+            self.job["servo"] = dict(chunks=chunks, ci=0, joints=[], k_ik=0, k_push=0, started=None, t_read=0.0,
+                                     seed=list(seed), jump=SV.jump_limits(self.vmax), pct=self._speed_pct)
         self.resume_at = None
         n_arc = sum(1 for c in cmds if c["kind"] == "C")
         what = f"Прогон в воздухе (+{lift:.0f} мм)" if lift else "Фрезеровка"
         if from_line:
             what += f" со строки {from_line}"
+        if servo:
+            tot = sum(c["seconds"] for c in self.job["servo"]["chunks"])
+            what += f" ПОТОКОМ (ServoEsJ, {len(self.job['servo']['chunks'])} кусков, по расчёту {tot / 60:.1f} мин)"
         self.msg(f"{what}: «{self.program}», {len(cmds)} команд ({len(cmds) - n_arc} прямых, {n_arc} дуг), "
                  f"скорость {self._speed_pct}%. СТОП -- красная кнопка. Сначала подъём над деталью и подход "
                  "к первой точке")
@@ -668,6 +695,9 @@ class Machine:
         if s is None:
             raise RuntimeError("программа не идёт")
         if s["held"] or s["paused"]:
+            return
+        if s.get("servo"):                        # поток GrpInterrupt не держит -- стоп, продолжить со строки
+            self.stop("пауза в режиме потока")
             return
         self.arm.hold()                           # GrpInterrupt: тормозит на траектории, очередь сохраняется
         s.update(held=True, prompt="пауза -- «Продолжить»")
@@ -746,6 +776,72 @@ class Machine:
             s.update(rej_since=None, sent=k + 1, t_last=now)
         return s["sent"] >= n and idle and now - s["t_last"] > 0.5
 
+    def _servo_tick(self, s: dict) -> bool:
+        """Поток (servo.py): суставы -- IK контроллера на AHEAD_S вперёд, пачками в ServoEsJ; кусок за куском,
+        перед куском с просьбой (M3 / M0) -- ждёт «Продолжить». True -- всё пройдено и рука стоит."""
+        arm, sv, now = self.arm, s["servo"], time.monotonic()
+        if s["paused"]:
+            return False
+        ch = sv["chunks"][sv["ci"]]
+        n = len(ch["poses"])
+        if sv["started"] is None and ch["pause_k"] is not None and ch["pause_k"] not in s["asked"]:
+            if arm.is_motion_done():
+                s.update(paused=True, pause_k=ch["pause_k"], prompt=s["pauses"][ch["pause_k"]])
+                self.msg(s["pauses"][ch["pause_k"]], "warn")
+            return False
+        # суставы наперёд
+        want = min(n, sv["k_push"] + int(SV.AHEAD_S / SV.DT_S) + SV.BATCH)
+        t_end = now + SV.IK_BUDGET_S
+        tcp = self._tcp()
+        while sv["k_ik"] < want and time.monotonic() < t_end:
+            k = sv["k_ik"]
+            q = arm.inverse_kin(tuple(float(v) for v in ch["poses"][k]), sv["seed"], tcp)
+            line = s["cmds"][min(int(ch["cmd"][k]), len(s["cmds"]) - 1)]["line"]
+            if q is None:
+                raise RuntimeError(f"поток: точка вне досягаемости руки (строка {line})")
+            rate = np.abs(np.subtract(q, sv["seed"])) / SV.DT_S
+            if k > 0 and (rate > sv["jump"]).any():
+                j = int(np.argmax(rate / sv["jump"]))
+                raise RuntimeError(f"поток: сустав J{j + 1} -- {rate[j]:.0f} °/с между точками (строка {line}): "
+                                   "рядом сингулярность или смена решения -- не еду")
+            sv["joints"].append(list(q))
+            sv["seed"] = list(q)
+            sv["k_ik"] += 1
+        if sv["started"] is None:
+            if sv["k_ik"] < min(n, int(SV.PREFILL_S / SV.DT_S)):
+                return False
+            arm.servo_start(SV.DT_S, SV.LOOKAHEAD_S)
+            sv["started"] = now
+        # отдать контроллеру
+        if sv["k_push"] < sv["k_ik"] and now - sv["t_read"] >= SV.READ_EVERY_S:
+            sv["t_read"] = now
+            if arm.servo_can_push():
+                m = min(SV.BATCH, sv["k_ik"] - sv["k_push"])
+                arm.servo_push(sv["joints"][sv["k_push"]:sv["k_push"] + m])
+                sv["k_push"] += m
+        i = min(int((now - sv["started"]) / SV.DT_S), sv["k_push"] - 1, n - 1)
+        s["cur"] = int(ch["cmd"][max(i, 0)])
+        # кусок пройден
+        if sv["k_push"] >= n and now - sv["started"] > ch["seconds"] + 0.3 and arm.is_motion_done():
+            arm.stop()                                    # выйти из ServoEsJ (как servo_try.py) ...
+            arm.wait_until_ready()                        # ... и дождаться StandBy: следующий кусок / MoveL
+            if ch["pause_k"] is not None:
+                s["asked"].discard(ch["pause_k"])
+            sv.update(ci=sv["ci"] + 1, joints=[], k_ik=0, k_push=0, started=None)
+            if sv["ci"] >= len(sv["chunks"]):
+                return True
+        return False
+
+    def _servo_remaining(self, s: dict) -> dict:
+        sv = s["servo"]
+        left = sum(c["seconds"] for c in sv["chunks"][sv["ci"] + 1:])
+        if sv["ci"] < len(sv["chunks"]):
+            ch = sv["chunks"][sv["ci"]]
+            run = 0.0 if sv["started"] is None else time.monotonic() - sv["started"]
+            left += max(0.0, ch["seconds"] - run)
+        total = sum(c["seconds"] for c in sv["chunks"]) or 1.0
+        return dict(remaining_s=round(left), plan_pct=round(100.0 * (1 - left / total), 1), slow=None)
+
     def _done_text(self, job):
         if job.get("done"):
             return job["done"]
@@ -755,6 +851,9 @@ class Machine:
     def set_speed(self, pct=30):
         pct = int(max(1, min(100, float(pct))))
         self._speed_pct = pct
+        if self.job is not None and self.job.get("servo"):
+            self.msg(f"Скорость {pct}% -- в режиме потока со следующего запуска (кусок уже рассчитан)")
+            return
         if self.arm is not None:
             self._set_override(pct)
 
@@ -791,7 +890,7 @@ class Machine:
                 _remaining_tick(j, self._speed_pct)
             j["t_tick"] = now
             try:
-                if self._stream_tick(self.job):
+                if (self._servo_tick if self.job.get("servo") else self._stream_tick)(self.job):
                     self.msg(self._done_text(self.job))
                     self.job = None
             except RuntimeError as e:
@@ -822,8 +921,10 @@ class Machine:
             program=r["program"], lift=r["lift"], what=r.get("what", "program"), done=r["cur"], total=len(r["cmds"]),
             paused=r["paused"] or r["held"], prompt=r["prompt"],
             line=r["cmds"][min(r["cur"], len(r["cmds"]) - 1)]["line"] if r["cmds"] else 0,
-            elapsed_s=round(time.monotonic() - r["t0"]), **_remaining(r, self._speed_pct))
-        return dict(connected=self.arm is not None, run=run, resume_at=self.resume_at, speed_pct=self._speed_pct, limits=self.limits_run,
+            elapsed_s=round(time.monotonic() - r["t0"]),
+            **(self._servo_remaining(r) if r.get("servo") else _remaining(r, self._speed_pct)))
+        return dict(connected=self.arm is not None, run=run, resume_at=self.resume_at, speed_pct=self._speed_pct,
+                    mode=self._store.get("mode", "queue"), limits=self.limits_run,
                     limits_range=self.limits_range, lin_vmax=self.lin_vmax,
                     tool_axis=list(self.tool_axis),
                     tool_to_part_deg=None if self.tool_to_part_deg is None else round(self.tool_to_part_deg, 2),

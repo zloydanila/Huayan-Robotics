@@ -176,6 +176,9 @@
       <div class="rs-row" style="margin-top:0"><span class="rs-muted">Скорость, на ходу</span>
         <input type="range" id="ovr" min="1" max="100" value="30" style="flex:1"><b id="ovr-v">30%</b></div>
       <div class="rs-muted">Ползунок меняет скорость контроллера (override) сразу, в том числе во время программы.</div>
+      <div class="rs-row"><span class="rs-muted" title="очередь: команды MoveL / MoveC, на коротких отрезках CAM рука почти встаёт на каждом стыке; поток: путь рассчитан заранее, суставы через каждые 10 мс (ServoEsJ) -- скорость не зависит от длины отрезков, углы не срезаются">Движение</span>
+        <span class="rs-seg" id="mode-seg"><button data-mode="queue">Очередь MoveL</button><button data-mode="servo">Поток (проба)</button></span></div>
+      <div class="rs-muted" id="mode-note"></div>
       <table class="lim">
         <tr><td>Подача, не быстрее</td><td><input class="rs-inp num" id="lim-feed" type="number" min="1" max="100" step="1"></td><td class="rs-muted">мм/с</td>
           <td><input type="range" id="lim-feed-r" min="1" max="100"></td></tr>

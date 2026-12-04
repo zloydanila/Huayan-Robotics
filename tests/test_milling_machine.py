@@ -202,6 +202,31 @@ class MachineTest(unittest.TestCase):
         self.assertAlmostEqual(short, 100 * 2 * (0.2 / 2500) ** 0.5, places=3)   # 1,8 с, а не 0,67
         self.assertAlmostEqual(M._plan_times([dict(length=300, speed=30)], acc=2500)[-1], 10.0, places=3)
 
+    def test_servo_mode_runs_the_program_as_a_stream(self):
+        """Поток (ServoEsJ, servo.py): та же программа, суставы точками через 10 мс, без очереди MoveL;
+        перед M3 -- остановка с просьбой, «Продолжить» -- следующий кусок."""
+        self.checked("sp.nc")
+        self.m.command("mode", mode="servo")
+        self.assertEqual(self.m.snapshot()["mode"], "servo")
+        self.m.command("run", lift=10)
+        self.assertIsNotNone(self.m.job.get("servo"))
+        self.assertTrue(self.ticks(lambda: self.m.job is not None and self.m.job["paused"], 30), self.last())
+        self.assertIn("шпиндель", self.m.job["prompt"])
+        self.m.command("resume")
+        self.assertTrue(self.ticks(lambda: self.m.job is None, 60), self.last())
+        self.assertEqual(self.arm.queued, [])                              # ни одной MoveL / MoveC
+        self.assertGreater(len(self.arm.servo_log), 100)
+        self.assertIn("выполнен", self.last())
+
+    def test_servo_pause_is_a_stop_with_continue_from_the_line(self):
+        self.checked("sq.nc")
+        self.m.command("mode", mode="servo")
+        self.m.command("run", lift=10)
+        self.assertTrue(self.ticks(lambda: len(self.arm.servo_log) > 0, 30), self.last())
+        self.m.command("pause")
+        self.assertIsNone(self.m.job)
+        self.assertIsNotNone(self.m.resume_at)
+
     def test_continue_from_the_stop_line(self):
         self.checked("sp.nc")
         self.m.command("run", lift=0)

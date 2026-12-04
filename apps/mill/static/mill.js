@@ -202,6 +202,7 @@
   }
   document.addEventListener("click", function (e) {
     var b;
+    if ((b = e.target.closest("[data-mode]"))) { send("mode", { mode: b.getAttribute("data-mode") }); return; }
     if ((b = e.target.closest("[data-frame]"))) { frame = +b.getAttribute("data-frame"); save("mill.frame", frame); }
     else if ((b = e.target.closest("[data-jmode]"))) { jmode = b.getAttribute("data-jmode"); save("mill.jmode", jmode); }
     else if ((b = e.target.closest("[data-jspeed]"))) { jspeed = +b.getAttribute("data-jspeed"); save("mill.jspeed", jspeed); }
@@ -365,6 +366,9 @@
 
     // скорость и ограничения
     if (document.activeElement !== $("ovr") && m.speed_pct) { $("ovr").value = m.speed_pct; $("ovr-v").textContent = m.speed_pct + "%"; }
+    segOn("mode-seg", "data-mode", m.mode || "queue");
+    $("mode-note").textContent = m.mode === "servo" ? "Поток — проба: первый раз прогоном в воздухе, рука на СТОП. " +
+      "Ползунок — на кусок до остановки (M3/M0), пауза = СТОП с продолжением со строки." : "";
     var lim = m.limits || {}, rng = m.limits_range;
     if (rng && JSON.stringify(rng) !== limRangeKey) {          // верх полей -- с учётом скорости контроллера
       limRangeKey = JSON.stringify(rng);

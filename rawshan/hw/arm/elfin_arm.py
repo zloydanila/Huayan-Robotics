@@ -405,6 +405,26 @@ class ElfinArm:
         except (ValueError, IndexError):
             return -1
 
+    # ServoEsJ: the arm follows joint points we give it every dServoTime seconds (our own timing of the path,
+    # not the controller's MoveL planner) -- milling of dense CAM G-code (rawshan/processes/milling/servo.py).
+    # GrpStop ends it (stop()).
+
+    def servo_start(self, dt_s: float, lookahead_s: float):
+        self._check(self.cps.HRIF_InitServoEsJ(self.box_id, self.rbt_id), "InitServoEsJ")
+        self._check(self.cps.HRIF_StartServoEsJ(self.box_id, self.rbt_id, float(dt_s), float(lookahead_s)),
+                    "StartServoEsJ")
+
+    def servo_can_push(self) -> bool:
+        """The controller takes more points now (ReadServoEsJState; call no more often than every 20 ms)."""
+        result = []
+        self._check(self.cps.HRIF_ReadServoEsJState(self.box_id, self.rbt_id, result), "ReadServoEsJState")
+        return bool(result) and int(float(result[0])) == 0
+
+    def servo_push(self, joints_list):
+        """Up to 500 joint points [J1..J6] (deg), dServoTime apart."""
+        flat = [round(float(v), 4) for q in joints_list for v in q]
+        self._check(self.cps.HRIF_PushServoEsJ(self.box_id, self.rbt_id, len(joints_list), flat), "PushServoEsJ")
+
     def hold(self):
         """Pause the motion (GrpInterrupt): decelerate on the path, the queue is kept."""
         self._check(self.cps.HRIF_GrpInterrupt(self.box_id, self.rbt_id), "GrpInterrupt")
