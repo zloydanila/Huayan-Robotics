@@ -444,6 +444,9 @@ class RawshanService:
         text = f"камера не присылает кадры {now - since:.1f} с"
         if self._scan is not None:
             self._abort_scan(text)
+        elif self._demo.run is not None:             # the demo's MoveJ: its heartbeat check runs on a frame too
+            self.arm.stop()
+            self._demo.stop(text)
         elif self.controller.state in MOTION_STATES:
             self.arm.stop()
             self.controller.state = STATE_READY

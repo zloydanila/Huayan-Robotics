@@ -62,6 +62,20 @@ class CameraStall(unittest.TestCase):
         self.assertIsNone(arm.target, "the MoveL must be stopped on the arm too")
         self.assertTrue(any("камера не присылает кадры" in t for t in fakes.last_messages(self.svc, 5)))
 
+    def test_a_running_demo_is_stopped(self):
+        self.svc, arm = fakes.make_service(calibrated=True)
+        d = self.svc._demo
+        arm.p[:3] = (300, 0, 200)
+        d.set_point(arm, 1)
+        arm.p[:3] = (500, 0, 200)
+        d.set_point(arm, 2)
+        self.svc.heartbeat()
+        d.start(arm, cycles=5, speed=5, acc=50)
+        silence(self.svc.cam)
+        self.assertTrue(fakes.wait_for(lambda: d.run is None, S.CAMERA_STALL_S + 2.0, self.svc),
+                        "the demo went on with the camera quiet")
+        self.assertIsNone(arm.target)
+
     def test_standing_still_is_only_waiting(self):
         self.svc, arm = fakes.make_service(calibrated=True)
         silence(self.svc.cam)
