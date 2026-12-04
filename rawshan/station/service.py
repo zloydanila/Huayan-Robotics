@@ -1889,6 +1889,12 @@ class RawshanService:
             except (ElfinError, AttributeError, ValueError, IndexError) as e:
                 self._joint_vmax, self._space = None, None
                 self._msg(f"Проверка досягаемости будет без скоростей суставов и рабочей зоны: {e}", "warn")
+            try:
+                self._demo.set_robot_limits(self._joint_vmax, self.arm.read_joint_max_acc())
+            except (ElfinError, AttributeError, ValueError, IndexError) as e:
+                self._demo.set_robot_limits(self._joint_vmax, None)
+                self._msg(f"Демо: предел ускорения суставов не прочитан ({e}) -- ускорение до {self._demo.lim['acc'][1]:.0f}°/с²",
+                          "warn")
             self._status = "warming"
             self._update_snapshot(None, None, "")
             if self._pool is None:  # capture-processing workers: spawn now, not on the first scan frame

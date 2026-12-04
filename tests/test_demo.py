@@ -62,7 +62,13 @@ class DemoTest(unittest.TestCase):
         self.d.set_point(self.arm, 2)
         self.d.start(self.arm, cycles=999, speed=5000, acc=1)
         r = self.d.run
-        self.assertEqual((r["cycles"], r["speed"], r["acc"]), (50, 180.0, 20.0))
+        self.assertEqual((r["cycles"], r["speed"], r["acc"]), (50, 200.0, 20.0))   # заводской потолок
+        self.d.stop()
+        self.d.set_robot_limits(self.arm.read_joint_max_vel(), self.arm.read_joint_max_acc())
+        self.d.start(self.arm, cycles=1, speed=5000, acc=5000)
+        r = self.d.run
+        self.assertEqual((r["speed"], r["acc"]), (120.0, 300.0))                   # самый «слабый» сустав
+        self.assertEqual(self.d.info()["limits"]["speed"], (5.0, 120.0))
         self.d.stop()
 
     def test_go_to_a_point(self):

@@ -1898,22 +1898,26 @@
   }
 
   // --- «Демо»: две точки, ход по суставам туда-обратно (rawshan/station/demo.py) ---------------------
-  var demoSet = { speed: 60, acc: 150, cycles: 3 }, demoInit = false;
+  var demoSet = { speed: 60, acc: 150, cycles: 3 }, demoInit = false;   // demoInit: the limits the ranges were set for
   try { var ds = JSON.parse(localStorage.getItem("rawshan.demo") || "null"); if (ds) demoSet = ds; } catch (e) {}
   function demoSave() { try { localStorage.setItem("rawshan.demo", JSON.stringify(demoSet)); } catch (e) {} }
   function xyz0(p) { return p ? p.map(function (v) { return Math.round(v); }).join(", ") : "не задана"; }
   function renderDemo(s, ready, busy) {
     var d = s.demo;
     if (!d) return;
-    if (!demoInit) {                                   // ranges from the server, values remembered in the browser
-      demoInit = true;
+    var limKey = JSON.stringify(d.limits);
+    if (demoInit !== limKey) {                         // ranges from the server (the robot's own limits once connected)
+      var first = demoInit === false;
+      demoInit = limKey;
       [["spd", "speed"], ["acc", "acc"]].forEach(function (k) {
         var r = $("rs-demo-" + k[0]), lim = d.limits[k[1]];
         r.min = lim[0]; r.max = lim[1]; r.step = k[1] === "speed" ? 5 : 10;
         r.value = Math.max(lim[0], Math.min(lim[1], demoSet[k[1]]));
+        demoSet[k[1]] = +r.value;
         $("rs-demo-" + k[0] + "v").textContent = r.value;
+        $("rs-demo-" + k[0]).title = "до " + lim[1] + (d.robot && d.robot[k[1]] ? " — предел контроллера" : " — заводской потолок");
       });
-      $("rs-demo-cyc").value = demoSet.cycles;
+      if (first) $("rs-demo-cyc").value = demoSet.cycles;
     }
     var run = d.run, pts = d.points || [], free = ready && !busy && !run;
     $("rs-demo-a").textContent = xyz0(pts[0]);
@@ -1927,6 +1931,8 @@
     var g = d.geometry;
     $("rs-demo-geo").textContent = g ? "A↔B: " + (g.dist_mm / 10).toFixed(1) + " см по прямой, J" + (g.joint + 1) + " поворачивается на " +
       Math.round(g.sweep_deg) + "°" : "";
+    if (d.robot && d.robot.speed) $("rs-demo-geo").textContent += (g ? " · " : "") + "предел робота: " + Math.round(d.robot.speed) +
+      "°/с, " + (d.robot.acc ? Math.round(d.robot.acc) + "°/с²" : "ускорение не прочитано");
     $("rs-demo-start").disabled = !free || !g;
     $("rs-demo-stop").disabled = !run;
     tag($("rs-demo-tag"), run ? "ok" : g ? "info" : "info", run ? (run.single ? "едет к точке" : "идёт") : g ? "готово" : "нет точек");

@@ -16,8 +16,8 @@
 import math
 import time
 
-SPEED_DEG_S = (5.0, 180.0)    # скорость суставов, °/с
-ACC_DEG_S2 = (20.0, 500.0)    # ускорение суставов, °/с² (больше предела контроллера -- код 40083)
+SPEED_DEG_S = (5.0, 200.0)    # скорость суставов, °/с: заводской потолок Elfin; верх -- по пределу контроллера
+ACC_DEG_S2 = (20.0, 720.0)    # ускорение суставов, °/с² (больше предела контроллера -- код 40083)
 CYCLES = (1, 50)              # ходов туда-обратно
 DEFAULT = dict(speed=60.0, acc=150.0, cycles=3)
 SETTLE_S = 0.3                # после отправки хода: раньше не считать «рука стоит»
@@ -36,6 +36,20 @@ class Demo:
         self.points = [None, None]      # dict(joints, pose)
         self.run = None                 # идущий показ
         self.last = None                # итог последнего показа
+        self.robot = None               # пределы контроллера: dict(speed, acc) -- самый медленный сустав
+        self.lim = dict(speed=SPEED_DEG_S, acc=ACC_DEG_S2)
+
+    def set_robot_limits(self, vmax=None, amax=None):
+        """Пределы суставов с контроллера (при подключении): верх ползунков = самый «слабый» сустав, чтобы
+        MoveJ не получил отказ (40083 по ускорению). None -- не прочитано, остаётся заводской потолок."""
+        sp = min(vmax) if vmax else None
+        ac = min(amax) if amax else None
+        self.robot = dict(speed=sp, acc=ac, speed_joints=list(vmax) if vmax else None,
+                          acc_joints=list(amax) if amax else None)
+        self.lim = dict(speed=(SPEED_DEG_S[0], max(SPEED_DEG_S[0], min(SPEED_DEG_S[1], sp))) if sp else SPEED_DEG_S,
+                        acc=(ACC_DEG_S2[0], max(ACC_DEG_S2[0], min(ACC_DEG_S2[1], ac))) if ac else ACC_DEG_S2)
+        if sp or ac:
+            self.msg(f"Демо: предел контроллера -- суставы до {sp or 0:.0f}°/с, ускорение до {ac or 0:.0f}°/с²")
 
     # --- точки --------------------------------------------------------------------------------
     def set_point(self, arm, n=1):
@@ -73,7 +87,7 @@ class Demo:
             raise RuntimeError("сначала задайте точки A и B")
         self._idle(arm)
         cycles = int(_clamp(cycles, CYCLES))
-        speed, acc = _clamp(speed, SPEED_DEG_S), _clamp(acc, ACC_DEG_S2)
+        speed, acc = _clamp(speed, self.lim["speed"]), _clamp(acc, self.lim["acc"])
         here = list(arm.read_joint_pose())
         legs = [] if max(abs(x - y) for x, y in zip(here, self.points[0]["joints"])) < 0.5 else [0]   # сначала в A
         for _ in range(cycles):
@@ -153,4 +167,5 @@ class Demo:
             run=None if r is None else dict(leg=min(r["k"] + 1, len(r["legs"])), legs=len(r["legs"]),
                                             single=r["single"], speed=r["speed"], acc=r["acc"],
                                             last_s=round(r["times"][-1], 2) if r["times"] else None),
-            last=self.last, limits=dict(speed=SPEED_DEG_S, acc=ACC_DEG_S2, cycles=CYCLES), default=DEFAULT)
+            last=self.last, limits=dict(speed=self.lim["speed"], acc=self.lim["acc"], cycles=CYCLES), robot=self.robot,
+            default=DEFAULT)

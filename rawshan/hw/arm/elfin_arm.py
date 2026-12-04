@@ -232,6 +232,13 @@ class ElfinArm:
         self._check(self.cps.HRIF_ReadJointMaxVel(self.box_id, self.rbt_id, result), "ReadJointMaxVel")
         return tuple(float(v) for v in result[0:6])
 
+    def read_joint_max_acc(self) -> tuple:
+        """Max joint accelerations (deg/s^2) set on the controller (HRIF_ReadJointMaxAcc); a move asking for
+        more is refused with 40083."""
+        result = []
+        self._check(self.cps.HRIF_ReadJointMaxAcc(self.box_id, self.rbt_id, result), "ReadJointMaxAcc")
+        return tuple(float(v) for v in result[0:6])
+
     def read_safety_space(self) -> dict:
         """The Cartesian space the controller keeps the TCP in: dict(xyz_min, xyz_max, planes).
         xyz from HRIF_ReadMaxRange (result[12:15] max, [18:21] min) -- +-1800 mm on our robot

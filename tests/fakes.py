@@ -184,6 +184,12 @@ class FakeArm:
     def read_cur_tcp(self):
         return (0.0,) * 6
 
+    def read_joint_max_vel(self):
+        return (120.0, 120.0, 150.0, 180.0, 180.0, 180.0)
+
+    def read_joint_max_acc(self):
+        return (300.0, 300.0, 400.0, 600.0, 600.0, 600.0)
+
     def read_joint_limits(self):
         return (-360.0, -135.0, -153.0, -360.0, -180.0, -360.0), (360.0, 135.0, 153.0, 360.0, 180.0, 360.0)
 
