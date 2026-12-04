@@ -79,28 +79,57 @@ LIMIT_NAMES = {"feed": "подача", "rapid": "холостой ход", "acc"
                "merge": "допуск слияния"}
 
 
-def _plan_times(cmds):
-    """Накопленное время по плану (длина / скорость, без разгонов), с: [0, t1, t1 + t2, ...]."""
+def _plan_times(cmds, acc=None):
+    """Накопленное время по плану при 100 %, с: [0, t1, t1 + t2, ...]. Отрезок короче, чем нужно на разгон
+    до своей скорости (v²/a), -- разгон и торможение (2·√(L/a)): так контроллер и едет короткие отрезки
+    G-code (скругление на них -- 0,4 длины, почти ноль); длинный -- L/v."""
     out, t = [0.0], 0.0
+    a = float(acc) if acc else None
     for c in cmds:
-        t += float(c.get("length") or 0.0) / max(float(c.get("speed") or 1.0), 1e-3)
+        L, v = float(c.get("length") or 0.0), max(float(c.get("speed") or 1.0), 1e-3)
+        t += 2.0 * math.sqrt(L / a) if a and L < v * v / a else L / v
         out.append(t)
     return out
 
 
 REMAINING_MIN_PLAN_S = 5.0          # пока пройдено меньше по плану -- остаток по плану, без поправки
+REMAINING_WINDOW_S = 60.0           # замедление руки -- по последней минуте движения: на CAM-программе одни
+                                    # места -- тысячи коротких отрезков, другие -- длинные ходы; и ползунок %
+                                    # меняют на ходу (04.12: средняя с начала при 30 % -> 100 % давала
+                                    # «полчаса» на последние 15 % программы)
 
 
-def _remaining(job):
-    """Остаток времени: по плану, умноженному на то, во сколько раз рука реально медленнее плана
-    (контроллер на коротких отрезках, override скорости). Паузы не считаются."""
+def _remaining_tick(job, pct):
+    """Из такта: пройденное по плану в пересчёте на ползунок (план при 100 % / доля) и время в движении --
+    в историю для окна."""
+    plan = job.get("plan")
+    if not plan:
+        return
+    done = plan[min(job["cur"], len(plan) - 1)]
+    f = max(pct, 1) / 100.0
+    job["plan_scaled"] = job.get("plan_scaled", 0.0) + max(0.0, done - job.get("plan_seen", 0.0)) / f
+    job["plan_seen"] = done
+    h = job.setdefault("hist", [])
+    h.append((job.get("t_move", 0.0), job["plan_scaled"]))
+    while len(h) > 2 and h[1][0] < h[-1][0] - REMAINING_WINDOW_S:
+        h.pop(0)
+
+
+def _remaining(job, pct=100):
+    """Остаток времени: оставшийся план при нынешнем ползунке, умноженный на то, во сколько раз рука
+    медленнее плана за последнюю минуту движения. Паузы не считаются."""
     plan = job.get("plan")
     if not plan:
         return {}
     k = min(job["cur"], len(plan) - 1)
     done, total = plan[k], plan[-1]
-    ratio = job.get("t_move", 0.0) / done if done >= REMAINING_MIN_PLAN_S else None
-    left = (total - done) * (ratio if ratio else 1.0)
+    ratio = None
+    h = job.get("hist") or []
+    if len(h) >= 2 and h[-1][1] - h[0][1] >= REMAINING_MIN_PLAN_S:
+        ratio = (h[-1][0] - h[0][0]) / (h[-1][1] - h[0][1])
+    elif done >= REMAINING_MIN_PLAN_S:                               # окна ещё нет -- с начала программы
+        ratio = job.get("t_move", 0.0) / (job.get("plan_scaled") or done)
+    left = (total - done) / (max(pct, 1) / 100.0) * (ratio if ratio else 1.0)
     return dict(remaining_s=round(left), plan_pct=round(100.0 * done / total, 1) if total else 0.0,
                 slow=None if ratio is None else round(ratio, 1))
 
@@ -624,7 +653,7 @@ class Machine:
         self.job = dict(acc=lim["acc"], cmds=cmds, pauses=pauses, asked=set(), sent=0, cur=0, start_pose=tuple(pose), seed=seed,
                         t0=time.monotonic(), t_last=0.0, rej_since=None, paused=False, held=False, pause_k=None,
                         prompt="", program=self.program, lift=lift, from_line=from_line,
-                        plan=_plan_times(cmds), t_move=0.0, t_tick=time.monotonic())
+                        plan=_plan_times(cmds, lim["acc"]), t_move=0.0, t_tick=time.monotonic())
         self.resume_at = None
         n_arc = sum(1 for c in cmds if c["kind"] == "C")
         what = f"Прогон в воздухе (+{lift:.0f} мм)" if lift else "Фрезеровка"
@@ -759,6 +788,7 @@ class Machine:
             j, now = self.job, time.monotonic()
             if not (j["paused"] or j["held"]):           # время в движении -- без пауз (для остатка)
                 j["t_move"] = j.get("t_move", 0.0) + now - j.get("t_tick", now)
+                _remaining_tick(j, self._speed_pct)
             j["t_tick"] = now
             try:
                 if self._stream_tick(self.job):
@@ -792,7 +822,7 @@ class Machine:
             program=r["program"], lift=r["lift"], what=r.get("what", "program"), done=r["cur"], total=len(r["cmds"]),
             paused=r["paused"] or r["held"], prompt=r["prompt"],
             line=r["cmds"][min(r["cur"], len(r["cmds"]) - 1)]["line"] if r["cmds"] else 0,
-            elapsed_s=round(time.monotonic() - r["t0"]), **_remaining(r))
+            elapsed_s=round(time.monotonic() - r["t0"]), **_remaining(r, self._speed_pct))
         return dict(connected=self.arm is not None, run=run, resume_at=self.resume_at, speed_pct=self._speed_pct, limits=self.limits_run,
                     limits_range=self.limits_range, lin_vmax=self.lin_vmax,
                     tool_axis=list(self.tool_axis),

@@ -180,6 +180,28 @@ class MachineTest(unittest.TestCase):
         self.assertIn("remaining_s", self.m.snapshot()["run"])
         self.m.command("stop")
 
+    def test_remaining_time_follows_the_slider_and_the_last_minute(self):
+        """04.12: 6000 команд из 7000, а «осталось полчаса» -- средняя с начала программы помнила 30 %."""
+        from rawshan.processes.milling import machine as M
+        job = dict(plan=[float(t) for t in range(0, 1001)], cur=0, t_move=0.0)
+        for sec in range(1, 301):                       # 300 с при 30 %: по плану 0,3 с за секунду
+            job["t_move"], job["cur"] = float(sec), int(sec * 0.3)
+            M._remaining_tick(job, 30)
+        self.assertAlmostEqual(M._remaining(job, 30)["slow"], 1.0, places=1)
+        for sec in range(301, 401):                     # ползунок 100 %: по плану 1 с за секунду
+            job["t_move"], job["cur"] = float(sec), 90 + (sec - 300)
+            M._remaining_tick(job, 100)
+        r = M._remaining(job, 100)
+        self.assertAlmostEqual(r["slow"], 1.0, places=1)
+        self.assertAlmostEqual(r["remaining_s"], 1000 - 190, delta=20)     # не (1000-190) x 3,3
+        self.assertAlmostEqual(M._remaining(job, 50)["remaining_s"], 2 * (1000 - 190), delta=40)
+
+    def test_plan_counts_the_run_up_on_short_segments(self):
+        from rawshan.processes.milling import machine as M
+        short = M._plan_times([dict(length=0.2, speed=30)] * 100, acc=2500)[-1]
+        self.assertAlmostEqual(short, 100 * 2 * (0.2 / 2500) ** 0.5, places=3)   # 1,8 с, а не 0,67
+        self.assertAlmostEqual(M._plan_times([dict(length=300, speed=30)], acc=2500)[-1], 10.0, places=3)
+
     def test_continue_from_the_stop_line(self):
         self.checked("sp.nc")
         self.m.command("run", lift=0)
