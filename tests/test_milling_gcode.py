@@ -107,6 +107,20 @@ class Problems(unittest.TestCase):
         self.assertEqual(ends(p), [(1, 0, 0), (2, 0, 0)])
         self.assertEqual([e.kind for e in p.events], ["tool", "coolant", "coolant", "spindle", "end"])
 
+    def test_spindle_speed_and_tool_are_modal(self):
+        # S and T stay set: "S12000" a line before "M3" must still ask to switch the spindle on
+        # (an M3 event with speed 0 was silently skipped by the run's spindle prompt)
+        p = G.parse("T2\nS12000\nM6\nM3\nG0 X1\nM5\nM4\nS8000 M3\nM30")
+        ev = [(e.kind, e.value) for e in p.events]
+        self.assertEqual(ev, [("tool", 2), ("spindle", 12000.0), ("spindle", 0.0), ("spindle", -12000.0),
+                              ("spindle", 8000.0), ("end", 30)])
+        self.assertFalse(any("без оборотов" in t for _, t in p.warnings))
+
+    def test_spindle_without_any_speed_is_warned(self):
+        p = G.parse("M3\nG0 X1\nM30")
+        self.assertTrue(p.ok)
+        self.assertTrue(any("без оборотов S" in t for _, t in p.warnings), p.warnings)
+
     def test_dwell_counts_in_time(self):
         p = G.parse("G1 X60 F600\nG4 P2.5")
         self.assertAlmostEqual(p.stats()["time_s"], 6 + 2.5)
