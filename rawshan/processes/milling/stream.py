@@ -60,7 +60,7 @@ def _arc_pieces(pts):
 
 
 def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_MM_S, rapid=RUN_RAPID_MM_S,
-          blend=BLEND_MM, merge_tol=MERGE_TOL_MM, zcorr=None):
+          blend=BLEND_MM, merge_tol=MERGE_TOL_MM, zcorr=None, from_line=0, spindle_on=None):
     """-> (cmds, pauses).
 
     cmds: [dict(kind "L" | "C", to=поза фланца, via=поза фланца (C), speed мм/с, radius мм, line, length мм)]
@@ -70,7 +70,12 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
     lift_mm поднимает всю программу по Z UCS (прогон в воздухе). max_feed -- подача не быстрее (мм/с), rapid --
     скорость холостых ходов и подхода (мм/с). blend -- скругление стыков (мм), merge_tol -- допуск слияния
     почти прямых G1 (мм, 0 -- не сливать). zcorr(x, y) -> мм: поправка Z поверхности в осях UCS (четвёртая
-    точка UCS, twist.py), None -- без неё."""
+    точка UCS, twist.py), None -- без неё.
+    from_line > 0 -- продолжить со строки (после СТОП): ходы раньше неё пропускаются, подход -- к началу хода
+    этой строки, последний спуск -- на подаче (там может быть материал); spindle_on -- обороты, если шпиндель
+    был включён до этой строки: перед спуском пауза «включите шпиндель»."""
+    moves = [m for m in prog.moves if m.line >= from_line] if from_line else list(prog.moves)
+    events = [e for e in prog.events if e.line >= from_line] if from_line else list(prog.events)
     z0 = np.asarray(zero, float) + [0.0, 0.0, lift_mm]
     rpy = tuple(rpy)
 
@@ -85,7 +90,7 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
         return tuple(round(v, 4) for v in flange_pose((*base, *rpy), tcp))
 
     cmds = []
-    for m in prog.moves:
+    for m in moves:
         speed = rapid if m.kind == "rapid" else min(m.feed / 60.0, max_feed)
         pts = [tuple(p) for p in m.pts]
         if len(pts) < 2 or all(math.dist(pts[0], p) < 1e-6 for p in pts[1:]):
@@ -106,13 +111,13 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
                              frm=last))
             last = p
     if merge_tol > 0:
-        cmds = _merge_lines(cmds, [e.line for e in prog.events], merge_tol)
+        cmds = _merge_lines(cmds, [e.line for e in events], merge_tol)
     if not cmds:
         return [], {}
     # подход: вверх по Z UCS до безопасной высоты, над первой точкой, вниз к ней (первой командой программы)
     top = max(p[2] for m in prog.moves for p in m.pts) + z0[2] + SAFE_ABOVE_MM
     cur_u = U.to_ucs(ucs, current_tip[:3])
-    first_u = z0 + np.asarray(prog.moves[0].pts[0], float)
+    first_u = z0 + np.asarray(moves[0].pts[0], float)
     safe = max(top, cur_u[2])
     above_here = U.from_ucs(ucs, (cur_u[0], cur_u[1], safe))
     above_first = to_base((first_u[0], first_u[1], safe))
@@ -123,10 +128,16 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
             continue
         pre.append(dict(kind="L", to=tuple(round(v, 4) for v in flange_pose((*q, *rpy), tcp)),
                         speed=rapid, line=0, length=float(np.linalg.norm(np.subtract(q, prev_q)))))
+    if from_line and pre:                                    # спуск к месту остановки: там может быть материал
+        cut = next((c["speed"] for c in cmds if c["speed"] != rapid), None)
+        pre[-1]["speed"] = min(rapid, cut) if cut else rapid
     cmds = pre + cmds
     # паузы: перед первой командой, строка которой позже события
     pauses = {}
-    for e in prog.events:
+    if from_line and spindle_on and not lift_mm and pre:     # продолжение резки: шпиндель -- до спуска
+        pauses[len(pre) - 1] = (f"продолжение со строки {from_line}: включите шпиндель ({abs(spindle_on):.0f} об/мин) "
+                                "и нажмите «Продолжить» -- дальше спуск к месту остановки")
+    for e in events:
         text = None
         if e.kind == "spindle" and e.value and not lift_mm:
             text = f"строка {e.line}: включите шпиндель ({abs(e.value):.0f} об/мин) и нажмите «Продолжить»"
@@ -183,6 +194,7 @@ def _merge_lines(cmds, event_lines, tol=MERGE_TOL_MM, max_pts=MERGE_MAX_PTS):
         first, lastc = run[0], run[-1]
         c = dict(lastc)
         c["frm"] = first["frm"]
+        c["line0"] = first.get("line0", first["line"])     # с какой строки начинается слитая команда
         c["length"] = math.dist(first["frm"], lastc["prog"])
         out.append(c)
         run.clear()

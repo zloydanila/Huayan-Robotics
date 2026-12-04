@@ -56,8 +56,9 @@ COMMANDS = {
     "program": {"program"},
     "check": set(),
     "check_cancel": set(),
-    "run": {"lift", "force"},       # lift > 0: прогон в воздухе, вся программа выше на столько мм;
-                                    # force=1 -- прогон в воздухе несмотря на красные точки проверки
+    "run": {"lift", "force", "from_line"},  # lift > 0: прогон в воздухе, вся программа выше на столько мм;
+                                    # force=1 -- прогон в воздухе несмотря на красные точки проверки;
+                                    # from_line > 0 -- продолжить со строки (подъём, подход, дальше по программе)
     "pause": set(),
     "resume": set(),                # после паузы / просьбы включить шпиндель
     "stop": set(),
@@ -95,6 +96,7 @@ class Machine:
         self.check = None                 # отчёт последней проверки
         self._check_job = None            # идущая проверка
         self.job = None                   # идущая программа (очередь команд)
+        self.resume_at = None             # где прервалась последняя программа: dict(program, line, lift)
         self.limits = self.vmax = self.space = None   # пределы руки для проверки (on_connect)
         self.lin_vmax = None                           # линейная скорость контроллера, мм/с (on_connect)
         self._confirm = None
@@ -548,8 +550,11 @@ class Machine:
         self._confirm = None
         return True
 
-    def run(self, lift=0.0, force=0):
+    def run(self, lift=0.0, force=0, from_line=0):
         lift = float(lift)
+        from_line = int(float(from_line or 0))
+        if from_line < 0:
+            raise RuntimeError("номер строки -- 0 и больше")
         if not 0.0 <= lift <= 100.0:
             raise RuntimeError("подъём для прогона в воздухе: 0…100 мм")
         if self.ucs is None:
@@ -568,13 +573,20 @@ class Machine:
         if self._check_job is not None:
             raise RuntimeError("идёт проверка")
         prog = self._parse()
+        spindle_on = None
+        if from_line:
+            if not any(m.line >= from_line for m in prog.moves):
+                raise RuntimeError(f"после строки {from_line} в программе нет перемещений")
+            before = [e for e in prog.events if e.kind == "spindle" and e.line < from_line]
+            spindle_on = (before[-1].value or None) if before else None
         arm = self.arm
         pose = self._read_pose()
         rpy = self._tool_rpy(pose)
         lim = self._store["limits"]
         cmds, pauses = S.build(prog, self.ucs, self.zero, rpy, self.tcp_offset, self._tip(pose), lift,
                                max_feed=lim["feed"], rapid=lim["rapid"], blend=lim.get("blend", S.BLEND_MM),
-                               merge_tol=lim.get("merge", S.MERGE_TOL_MM), zcorr=self._zcorr())
+                               merge_tol=lim.get("merge", S.MERGE_TOL_MM), zcorr=self._zcorr(),
+                               from_line=from_line, spindle_on=spindle_on)
         if not cmds:
             raise RuntimeError("в программе нет перемещений")
         if not self._long_move_ok(cmds[min(1, len(cmds) - 1)]["to"], "к началу программы"):
@@ -585,9 +597,12 @@ class Machine:
         seed = list(arm.read_joint_pose()) if hasattr(arm, "read_joint_pose") else [0.0] * 6
         self.job = dict(acc=lim["acc"], cmds=cmds, pauses=pauses, asked=set(), sent=0, cur=0, start_pose=tuple(pose), seed=seed,
                         t0=time.monotonic(), t_last=0.0, rej_since=None, paused=False, held=False, pause_k=None,
-                        prompt="", program=self.program, lift=lift)
+                        prompt="", program=self.program, lift=lift, from_line=from_line)
+        self.resume_at = None
         n_arc = sum(1 for c in cmds if c["kind"] == "C")
         what = f"Прогон в воздухе (+{lift:.0f} мм)" if lift else "Фрезеровка"
+        if from_line:
+            what += f" со строки {from_line}"
         self.msg(f"{what}: «{self.program}», {len(cmds)} команд ({len(cmds) - n_arc} прямых, {n_arc} дуг), "
                  f"скорость {self._speed_pct}%. СТОП -- красная кнопка. Сначала подъём над деталью и подход "
                  "к первой точке")
@@ -618,10 +633,24 @@ class Machine:
         if self.arm is not None:
             self.arm.stop()
         was = self.job is not None
+        if was:
+            self._remember_stop(self.job)
         self.job = None
         self._confirm = None
         self.msg("СТОП" + (f": {reason}" if reason else ": рука остановлена") +
-                 (" -- программа прервана" if was else ""), "warn" if was or reason else "info")
+                 (" -- программа прервана" if was else "") +
+                 (f". Продолжить можно со строки {self.resume_at['line']}" if was and self.resume_at else ""),
+                 "warn" if was or reason else "info")
+
+    def _remember_stop(self, job):
+        """Строка, с которой продолжать: команда, которую рука выполняла (её начало ещё не дорезано);
+        пока рука в подходе (команды без строки программы) -- первая строка программы после него."""
+        cmds = job["cmds"]
+        if not cmds:
+            return
+        k = min(job["cur"], len(cmds) - 1)
+        line = next((c.get("line0", c["line"]) for c in cmds[k:] if c.get("line")), job.get("from_line") or 0)
+        self.resume_at = dict(program=job["program"], line=int(line), lift=job["lift"])
 
     def _stream_tick(self, s: dict) -> bool:
         """Подкладывает команды в очередь контроллера (до STREAM_AHEAD после текущей), у паузы (M3 / M0)
@@ -733,7 +762,7 @@ class Machine:
             paused=r["paused"] or r["held"], prompt=r["prompt"],
             line=r["cmds"][min(r["cur"], len(r["cmds"]) - 1)]["line"] if r["cmds"] else 0,
             elapsed_s=round(time.monotonic() - r["t0"]))
-        return dict(connected=self.arm is not None, run=run, speed_pct=self._speed_pct, limits=self.limits_run,
+        return dict(connected=self.arm is not None, run=run, resume_at=self.resume_at, speed_pct=self._speed_pct, limits=self.limits_run,
                     limits_range=self.limits_range, lin_vmax=self.lin_vmax,
                     tool_axis=list(self.tool_axis),
                     tool_to_part_deg=None if self.tool_to_part_deg is None else round(self.tool_to_part_deg, 2),

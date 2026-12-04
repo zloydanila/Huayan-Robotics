@@ -164,6 +164,28 @@ class MachineTest(unittest.TestCase):
         self.assertEqual(self.arm.queue, [])
         self.assertIn("программа прервана", self.last())
 
+    def test_continue_from_the_stop_line(self):
+        self.checked("sp.nc")
+        self.m.command("run", lift=0)
+        self.assertTrue(self.ticks(lambda: (self.m.snapshot()["run"] or {}).get("paused"), 30), self.last())
+        self.m.command("resume")                                  # шпиндель «включён»
+        self.assertTrue(self.ticks(lambda: (self.m.snapshot()["run"] or {}).get("line", 0) >= 6, 30), self.last())
+        self.m.command("stop")
+        at = self.m.snapshot()["resume_at"]
+        self.assertEqual(at["program"], "sp.nc")
+        self.assertGreaterEqual(at["line"], 5)
+        self.assertIn(f"со строки {at['line']}", self.last())
+        self.arm.queued.clear()
+        self.m.command("run", lift=0, from_line=at["line"])
+        self.assertIsNone(self.m.snapshot()["resume_at"])
+        self.assertTrue(self.ticks(lambda: (self.m.snapshot()["run"] or {}).get("paused"), 30), self.last())
+        self.assertIn(f"продолжение со строки {at['line']}", self.m.snapshot()["run"]["prompt"])
+        self.m.command("resume")
+        self.assertTrue(self.ticks(lambda: self.m.job is None), self.last())
+        self.assertIn("Программа выполнена", self.last())
+        with self.assertRaises(RuntimeError):
+            self.m.command("run", lift=0, from_line=99)
+
     # --- наклон фрезы ------------------------------------------------------------------------------
     def test_tilt_math(self):
         from rawshan.processes.milling import check as C

@@ -155,6 +155,22 @@
         "Держите руку на «СТОП». Начать?")) send("run", { lift: 0 });
   });
 
+  var fromEdited = false, fromKey = "";
+  $("from-line").addEventListener("input", function () { fromEdited = true; });
+  $("b-from").addEventListener("click", function () {
+    var m = state.machine || {}, r = m.resume_at, n = Math.floor(+$("from-line").value || 0);
+    if (n < 1) { window.alert("Укажите номер строки программы"); return; }
+    var lift = r && r.program === m.program ? +r.lift || 0 : 0, c = m.check;
+    var txt = lift ? "Прогон в воздухе (+" + lift + " мм) со строки " + n : "Резка со строки " + n;
+    if (!window.confirm(txt + " программы «" + m.program + "».\nРука поднимется над деталью, подойдёт к началу строки " + n +
+        " и спустится на подаче" + (lift ? "" : " (перед спуском попросит включить шпиндель)") +
+        ", дальше — по программе.\nДержите руку на «СТОП». Начать?")) return;
+    var kw = { lift: lift, from_line: n };
+    if (lift && c && c.worst === "bad") kw.force = 1;
+    send("run", kw);
+    fromEdited = false;
+  });
+
   // --- скорость и ограничения ---------------------------------------------------------------------
   $("ovr").addEventListener("input", function (e) { $("ovr-v").textContent = e.target.value + "%"; });
   $("ovr").addEventListener("change", function (e) { send("speed", { pct: +e.target.value }); });
@@ -313,6 +329,12 @@
     $("b-pause").disabled = !run || run.paused;
     $("b-resume").disabled = !run || !run.paused;
     $("b-stop").disabled = !ready;
+    var ra = m.resume_at && m.resume_at.program === m.program ? m.resume_at : null;
+    var rk = ra ? ra.program + "/" + ra.line : "";
+    if (rk !== fromKey) { fromKey = rk; if (ra && !fromEdited) $("from-line").value = ra.line; }
+    $("b-from").disabled = !!why || !!run || !!chk || !(c && c.program === m.program) ||
+      (!(ra && ra.lift) && c.worst === "bad");
+    $("from-note").textContent = ra ? "остановка на строке " + ra.line + (ra.lift ? " (прогон в воздухе +" + ra.lift + " мм)" : "") : "";
     var rh = "";
     if (run) {
       var pct = run.total ? Math.round(100 * run.done / run.total) : 0;

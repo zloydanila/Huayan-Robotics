@@ -73,6 +73,11 @@
         <button class="rs-b primary big" data-cmd="resume" id="b-resume">▶ Продолжить</button>
         <button class="rs-b danger big" data-cmd="stop" id="b-stop">■ Стоп</button>
       </div>
+      <div class="rs-row runrow" id="from-row">
+        <button class="rs-b" id="b-from" title="после СТОП или ошибки: подъём над деталью, подход к началу этой строки (последний спуск -- на подаче), дальше по программе. Перед спуском попросит включить шпиндель">⟲ Продолжить со строки</button>
+        <input class="rs-inp num" id="from-line" type="number" min="1" step="1" value="">
+        <span class="rs-muted" id="from-note"></span>
+      </div>
       <div id="run"></div>
     </div></div>
   </div>

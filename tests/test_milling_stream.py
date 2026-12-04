@@ -110,6 +110,24 @@ class Merge(unittest.TestCase):
         self.assertEqual(len(self.cut(cmds)), 3)
         self.assertEqual(len(pauses), 1)
 
+    def test_from_line(self):
+        text = "G21 G90\nG0 Z5\nM3 S9000\nG0 X10 Y0\nG1 Z-1 F600\nG1 X40\nG1 Y20\nG0 Z5\nM5\nM30\n"
+        full, _ = build(text, here=(130.0, 50.0, 60.0))
+        cmds, pauses = S.build(G.parse(text), UCS, (0, 0, 0), RPY, (0, 0, 0), (130.0, 50.0, 60.0),
+                               from_line=7, spindle_on=9000)
+        prog = [c for c in cmds if c["line"]]
+        self.assertEqual(prog[0]["line"], 7)                                 # строки 1..6 пропущены
+        pre = [c for c in cmds if not c["line"]]
+        self.assertAlmostEqual(pre[-1]["to"][0], 140.0)                      # спуск к началу строки 7: X40 Y0 Z-1
+        self.assertAlmostEqual(pre[-1]["to"][2], 19.0)
+        self.assertAlmostEqual(pre[-1]["speed"], 10.0)                       # спуск на подаче, не холостым
+        self.assertAlmostEqual(max(c["to"][2] for c in pre), max(c["to"][2] for c in full[:3]))  # высота -- по всей программе
+        self.assertIn(len(pre) - 1, pauses)                                  # перед спуском -- шпиндель
+        self.assertIn("включите шпиндель", pauses[len(pre) - 1])
+        air, apauses = S.build(G.parse(text), UCS, (0, 0, 0), RPY, (0, 0, 0), (130.0, 50.0, 60.0), 10.0,
+                               from_line=7, spindle_on=9000)
+        self.assertEqual(apauses, {})                                        # в воздухе шпиндель не просит
+
     def test_blend_parameter(self):
         cmds, _ = S.build(G.parse(self.prog([(50, 0), (50, 50)])), UCS, (0, 0, 0), RPY, (0, 0, 0),
                           (100.0, 50.0, 60.0), 0.0, blend=1.5)
