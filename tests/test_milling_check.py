@@ -168,6 +168,16 @@ class Run(unittest.TestCase):
         self.assertEqual(len(pauses), 1)
         self.assertIn("M0", list(pauses.values())[0])
 
+    def test_spindle_prompt_also_without_s_on_the_line(self):
+        # S a line before M3, or no S at all: still "switch the spindle on" (it was skipped as 0 rpm, like M5)
+        for text, rpm in (("S12000\nM3\n" + SQUARE + "M5\nM30", "12000 об/мин"),
+                          ("M3\n" + SQUARE + "M5\nM30", "не заданы")):
+            prog = G.parse(text)
+            _, _, pauses = C.run_route(prog, self.ucs, (0, 0, 0), self.rpy, (0, 0, 0), (110, 50, 25))
+            self.assertEqual(len(pauses), 1, text)                              # M3 asks, M5 does not
+            self.assertIn("включите шпиндель", list(pauses.values())[0])
+            self.assertIn(rpm, list(pauses.values())[0])
+
     def test_flange_pose_accounts_for_the_tcp(self):
         tip = (100.0, 0.0, 50.0, 180.0, 0.0, 0.0)                 # tool pointing down
         f = C.flange_pose(tip, (0, 0, 40))

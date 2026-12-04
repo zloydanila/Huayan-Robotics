@@ -18,6 +18,7 @@ import math
 
 import numpy as np
 
+from rawshan.processes.milling import gcode as G
 from rawshan.processes.milling import ucs as U
 from rawshan.processes.milling.check import RUN_RAPID_MM_S, SAFE_ABOVE_MM, flange_pose
 
@@ -72,7 +73,7 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
     почти прямых G1 (мм, 0 -- не сливать). zcorr(x, y) -> мм: поправка Z поверхности в осях UCS (четвёртая
     точка UCS, twist.py), None -- без неё.
     from_line > 0 -- продолжить со строки (после СТОП): ходы раньше неё пропускаются, подход -- к началу хода
-    этой строки, последний спуск -- на подаче (там может быть материал); spindle_on -- обороты, если шпиндель
+    этой строки, последний спуск -- на подаче (там может быть материал); spindle_on -- обороты (0 -- не заданы), если шпиндель
     был включён до этой строки: перед спуском пауза «включите шпиндель»."""
     moves = [m for m in prog.moves if m.line >= from_line] if from_line else list(prog.moves)
     events = [e for e in prog.events if e.line >= from_line] if from_line else list(prog.events)
@@ -134,13 +135,13 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
     cmds = pre + cmds
     # паузы: перед первой командой, строка которой позже события
     pauses = {}
-    if from_line and spindle_on and not lift_mm and pre:     # продолжение резки: шпиндель -- до спуска
-        pauses[len(pre) - 1] = (f"продолжение со строки {from_line}: включите шпиндель ({abs(spindle_on):.0f} об/мин) "
+    if from_line and spindle_on is not None and not lift_mm and pre:     # продолжение резки: шпиндель -- до спуска
+        pauses[len(pre) - 1] = (f"продолжение со строки {from_line}: включите шпиндель ({G.rpm_text(spindle_on)}) "
                                 "и нажмите «Продолжить» -- дальше спуск к месту остановки")
     for e in events:
         text = None
-        if e.kind == "spindle" and e.value and not lift_mm:
-            text = f"строка {e.line}: включите шпиндель ({abs(e.value):.0f} об/мин) и нажмите «Продолжить»"
+        if e.kind == "spindle" and e.start and not lift_mm:     # any M3 / M4, also without S
+            text = f"строка {e.line}: включите шпиндель ({G.rpm_text(e.value)}) и нажмите «Продолжить»"
         elif e.kind == "pause":
             text = f"строка {e.line}: пауза в программе (M{e.value}) -- «Продолжить»"
         if text is None:

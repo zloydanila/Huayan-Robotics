@@ -647,7 +647,7 @@ class Machine:
             if not any(m.line >= from_line for m in prog.moves):
                 raise RuntimeError(f"после строки {from_line} в программе нет перемещений")
             before = [e for e in prog.events if e.kind == "spindle" and e.line < from_line]
-            spindle_on = (before[-1].value or None) if before else None
+            spindle_on = before[-1].value if before and before[-1].start else None   # on (rpm may be 0 = unknown)
         arm = self.arm
         pose = self._read_pose()
         rpy = self._tool_rpy(pose)

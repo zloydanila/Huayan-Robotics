@@ -10,6 +10,7 @@ import math
 
 import numpy as np
 
+from rawshan.processes.milling import gcode as G
 from rawshan.processes.milling import ucs as U
 
 RAPID_MM_S = 50.0        # the arm's speed on G0 (for the joint-speed check and the time estimate)
@@ -146,8 +147,8 @@ def run_route(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0):
     pauses = {}
     for e in prog.events:
         text = None
-        if e.kind == "spindle" and e.value and not lift_mm:
-            text = f"строка {e.line}: включите шпиндель ({abs(e.value):.0f} об/мин) и нажмите «Продолжить»"
+        if e.kind == "spindle" and e.start and not lift_mm:     # any M3 / M4, also without S
+            text = f"строка {e.line}: включите шпиндель ({G.rpm_text(e.value)}) и нажмите «Продолжить»"
         elif e.kind == "pause":
             text = f"строка {e.line}: пауза в программе (M{e.value}) -- «Продолжить»"
         if text is None:

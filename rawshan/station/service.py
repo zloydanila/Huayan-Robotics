@@ -262,6 +262,7 @@ class RawshanService:
                 arm.stop()
             except Exception:
                 log.exception("immediate stop failed (the queued stop follows)")
+            self._tools_off()          # the spray valve shuts with the arm, not after the busy thread
         self.command("stop")
 
     def snapshot(self) -> dict:

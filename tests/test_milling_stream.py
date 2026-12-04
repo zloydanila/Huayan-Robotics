@@ -110,6 +110,18 @@ class Merge(unittest.TestCase):
         self.assertEqual(len(self.cut(cmds)), 3)
         self.assertEqual(len(pauses), 1)
 
+    def test_spindle_without_s_still_pauses(self):
+        cmds, pauses = build("G21 G90\nG0 X0 Y0 Z0\nM3\nG1 X10 F600\nM5\nG1 X20\nM30\n")
+        self.assertEqual(len(pauses), 1)
+        self.assertIn("не заданы", list(pauses.values())[0])
+
+    def test_from_line_after_m3_without_s(self):
+        text = "G21 G90\nG0 Z5\nM3\nG0 X10 Y0\nG1 Z-1 F600\nG1 X40\nG1 Y20\nG0 Z5\nM5\nM30\n"
+        cmds, pauses = S.build(G.parse(text), UCS, (0, 0, 0), RPY, (0, 0, 0), (130.0, 50.0, 60.0),
+                               from_line=7, spindle_on=0.0)
+        pre = [c for c in cmds if not c["line"]]
+        self.assertIn("включите шпиндель", pauses[len(pre) - 1])
+
     def test_from_line(self):
         text = "G21 G90\nG0 Z5\nM3 S9000\nG0 X10 Y0\nG1 Z-1 F600\nG1 X40\nG1 Y20\nG0 Z5\nM5\nM30\n"
         full, _ = build(text, here=(130.0, 50.0, 60.0))

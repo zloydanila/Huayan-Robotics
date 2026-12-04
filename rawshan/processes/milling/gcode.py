@@ -54,6 +54,12 @@ class Event:
     kind: str                 # "spindle" | "tool" | "coolant" | "pause" | "dwell" | "end"
     value: object
     line: int
+    start: bool = False       # spindle: M3 / M4 (switch on) -- also when its speed is unknown (value 0, like M5)
+
+
+def rpm_text(value) -> str:
+    """A spindle event's speed for the operator: "12000 об/мин", or that the program gives none."""
+    return f"{abs(value):.0f} об/мин" if value else "обороты в программе не заданы"
 
 
 @dataclass
@@ -232,7 +238,7 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
                 if m in (3, 4):
                     if not spindle_s:
                         prog.warnings.append((ln, f"M{m} без оборотов S -- обороты шпинделя не заданы"))
-                    prog.events.append(Event("spindle", (spindle_s or 0.0) * (1 if m == 3 else -1), ln))
+                    prog.events.append(Event("spindle", (spindle_s or 0.0) * (1 if m == 3 else -1), ln, start=True))
                 elif m == 5:
                     prog.events.append(Event("spindle", 0.0, ln))
                 elif m == 6:
