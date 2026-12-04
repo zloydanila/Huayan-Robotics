@@ -30,7 +30,9 @@ from rawshan.processes.milling import programs as P
 from rawshan.processes.milling import stream as S
 from rawshan.processes.milling import ucs as U
 
-CHECK_CALLS_PER_TICK = 20
+CHECK_CALLS_PER_TICK = 400          # расчётов кинематики за такт -- не больше, и не дольше CHECK_TICK_BUDGET_S
+CHECK_TICK_BUDGET_S = 0.08           # (было 20 за такт + пауза 50 мс: ~210 в секунду, TEST_RELIEF2 -- 2,5 мин;
+                                     #  джог в это время -- повтор раз в 100 мс, сторож 300 мс: успевает)
 MAX_MARKS = 3000                     # отмеченные точки проверки для 3D-просмотра
 LONG_MOVE_MM = 150.0                 # дальше -- нужно второе нажатие
 CONFIRM_WINDOW_S = 10.0
@@ -470,9 +472,12 @@ class Machine:
 
     def _check_tick(self):
         j = self._check_job
+        t_end = time.monotonic() + CHECK_TICK_BUDGET_S
         try:
-            for _ in range(CHECK_CALLS_PER_TICK):
+            for k in range(CHECK_CALLS_PER_TICK):
                 j["done"], j["total"] = next(j["job"])
+                if k % 8 == 7 and time.monotonic() > t_end:      # время такта вышло -- остальное в следующем
+                    break
         except StopIteration as stop:
             self._check_job = None
             self._finish_check(j, stop.value)

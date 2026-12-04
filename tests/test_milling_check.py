@@ -119,6 +119,27 @@ class RouteCheckTinySegments(unittest.TestCase):
         self.assertEqual(rep["worst"], "bad")
         self.assertIn("J3", rep["issues"][0][1])
 
+
+class RouteThinning(unittest.TestCase):
+    """2026-12-04: программа из CAM -- тысячи G1 по 2 точки; проверка прореживает по всей программе."""
+
+    def test_cam_lines_are_thinned_across_moves(self):
+        lines = ["G21 G90", "G0 X0 Y0 Z0", "G1 X0.1 F600"] + [f"X{0.1 * i:.1f}" for i in range(2, 3001)] + ["M30"]
+        prog = G.parse("\n".join(lines) + "\n")                      # 3000 ходов по 0,1 мм = 300 мм
+        route, marks, step = C.program_route(prog, (0, 0, 0, 0, 0, 0), (0, 0, 0), (180, 0, 0), max_points=100)
+        self.assertLess(len(route), 110)
+        self.assertAlmostEqual(route[-1][0][0], 300.0, places=3)          # конец программы -- всегда
+        old, _, _ = C.program_route(prog, (0, 0, 0, 0, 0, 0), (0, 0, 0), (180, 0, 0), max_points=100,
+                                    across_moves=False)
+        self.assertGreaterEqual(len(old), 3000)                            # поточечный запуск -- все углы
+
+    def test_speed_change_is_kept(self):
+        prog = G.parse("G21 G90\nG0 X0 Y0 Z5\nG0 X0.2\nG1 Z0 F600\nG1 X0.3\nG1 X100\nM30\n")
+        route, _, _ = C.program_route(prog, (0, 0, 0, 0, 0, 0), (0, 0, 0), (180, 0, 0), max_points=5)
+        speeds = [sp for _p, sp, _l in route]
+        self.assertIn(C.RAPID_MM_S, speeds)
+        self.assertIn(10.0, speeds)
+
 if __name__ == "__main__":
     unittest.main()
 

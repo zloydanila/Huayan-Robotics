@@ -72,27 +72,38 @@ def rotate_steps(rpy_from, rpy_to, step_deg=1.0):
 
 
 def program_route(prog, ucs, zero=(0.0, 0.0, 0.0), rpy=None, rapid_mm_s=RAPID_MM_S, max_points=MAX_CHECK_POINTS,
-                  min_gap_mm=None):
+                  min_gap_mm=None, across_moves=True):
     """-> (route [(pose6, speed_mm_s, label)], marks [(line, (x, y, z) in program mm)] per route item, step_mm).
 
-    Each move's polyline is thinned to points at least `min_gap` apart (its end always kept) so the whole
-    program fits in about max_points route items; route_check then interpolates between them at step_mm."""
+    The whole program's polyline is thinned to points at least `min_gap` apart -- ACROSS moves: a CAM program
+    is thousands of 2-point G1 lines (2026-12-04, TEST_RELIEF2: 32837 of them, thinning inside a move kept
+    every one -> 2.5 min of IK calls). Kept always: a change of speed (rapid / feed), the program's last point.
+    So the program fits in about max_points route items; route_check then interpolates between them at step_mm.
+    across_moves=False -- the old way (every move's first and last point kept): for a route the arm DRIVES
+    point by point (run_route), where skipping a G1 end would cut a corner."""
     rpy = tuple(rpy) if rpy is not None else tool_rpy(ucs)
     total = sum(math.dist(a, b) for m in prog.moves for a, b in zip(m.pts, m.pts[1:]))
     min_gap = max(0.5, total / max(1, max_points)) if min_gap_mm is None else min_gap_mm
     route, marks = [], []
     zero = np.asarray(zero, float)
+    pts = []                                            # (point, speed, line) of every move, in order
     for m in prog.moves:
         speed = rapid_mm_s if m.kind == "rapid" else m.feed / 60.0
-        last = None
+        n = len(m.pts) - 1
         for i, p in enumerate(m.pts[1:], 1):
-            end = i == len(m.pts) - 1
-            if not end and last is not None and math.dist(p, last) < min_gap:
-                continue
-            last = p
-            base = U.from_ucs(ucs, zero + np.asarray(p, float))
-            route.append(((*base, *rpy), speed, f"строка {m.line}"))
-            marks.append((m.line, tuple(round(c, 3) for c in p)))
+            pts.append((p, speed, m.line, i == 1 or i == n))
+    last, last_speed = None, None
+    for i, (p, speed, line, bound) in enumerate(pts):
+        end = i == len(pts) - 1
+        nxt_speed = pts[i + 1][1] if not end else None
+        keep = (end or last is None or speed != last_speed or nxt_speed != speed
+                or (bound and not across_moves) or math.dist(p, last) >= min_gap)
+        if not keep:
+            continue
+        last, last_speed = p, speed
+        base = U.from_ucs(ucs, zero + np.asarray(p, float))
+        route.append(((*base, *rpy), speed, f"строка {line}"))
+        marks.append((line, tuple(round(c, 3) for c in p)))
     return route, marks, max(5.0, min_gap)
 
 
@@ -116,7 +127,7 @@ def run_route(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0):
     UCS Z (the air run). M3/M4 ask to switch the spindle on, M0/M1 pause, M5 says it may be switched off."""
     z0 = np.asarray(zero, float) + [0.0, 0.0, lift_mm]
     route_t, marks, _ = program_route(prog, ucs, z0, rpy, rapid_mm_s=RUN_RAPID_MM_S, max_points=10 ** 9,
-                                      min_gap_mm=RUN_MIN_GAP_MM)
+                                      min_gap_mm=RUN_MIN_GAP_MM, across_moves=False)
     if not route_t:
         return [], [], {}
     route = [(pose, min(speed, RUN_RAPID_MM_S), lbl) for pose, speed, lbl in route_t]   # nothing faster for now

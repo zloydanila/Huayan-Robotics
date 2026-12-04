@@ -15,6 +15,7 @@ from rawshan.processes.milling.machine import Machine, COMMANDS
 
 log = logging.getLogger("rawshan.mill")
 TICK_S = 0.05               # такт 20 раз в секунду
+CHECK_TICK_S = 0.005        # пауза такта во время «Проверить»
 HEARTBEAT_TIMEOUT_S = 2.0   # страница молчит дольше -- СТОП (если рука движется)
 
 # джог: «держу кнопку» -- страница повторяет jog каждые 100 мс, SpeedL сам остановит руку через JOG_WATCHDOG_S
@@ -79,7 +80,8 @@ class MillService:
                     log.exception("tick failed")
                     self.msg(f"Внутренняя ошибка: {e}", "error")
             self._update_snapshot()
-            time.sleep(TICK_S)
+            # идёт «Проверить» -- почти без паузы: такт и так занят расчётами (machine.CHECK_TICK_BUDGET_S)
+            time.sleep(CHECK_TICK_S if self.machine._check_job is not None else TICK_S)
         self._disconnect()
 
     def _handle_commands(self):
