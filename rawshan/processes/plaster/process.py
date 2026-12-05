@@ -28,6 +28,19 @@ log = logging.getLogger("rawshan.plaster")
 HAND_EYE_FILE = calib_file("hand_eye.json")
 
 
+def reach_summary(clip: dict, traj: dict):
+    """What the robot does from this stand vs what is left (path_follow.camera_route stats): m2, %, litres."""
+    total = float(clip.get("total_mm") or 0.0)
+    if total <= 0:
+        return None
+    pitch = float(traj.get("pitch_mm") or traj.get("width_mm") or 60.0)
+    robot = float(clip.get("robot_mm") or 0.0)
+    miss = clip.get("missed") or []
+    return dict(robot_m2=round(robot * pitch / 1e6, 3), missed_m2=round(max(0.0, total - robot) * pitch / 1e6, 3),
+                robot_pct=round(100.0 * robot / total, 1), missed_l=round(sum(m[3] for m in miss), 2),
+                missed_strokes=len(miss))
+
+
 class PlasterProcess(Process):
     name = "plaster"
     title = "Штукатурка"
@@ -99,7 +112,7 @@ class PlasterProcess(Process):
             # the 2nd press: the route was checked a moment ago from this very pose -- go, no recheck
             self._traj_pending = None
             if st._long_move_ok("trajdry", pend["route"][0][0], "к первому мазку", reach_red=pend["red"]):
-                self._start_traj(run, pend["route"], pend.get("segments"))
+                self._start_traj(run, pend["route"], pend.get("segments"), pend.get("missed"), pend.get("reach"))
             return
         self._traj_pending = None
         st._msg("Проверяю маршрут прогона (расчёт контроллера, рука стоит)...")
@@ -123,7 +136,10 @@ class PlasterProcess(Process):
             box = PF.visited_boxes(d, cal.axis, cal.sign)
             flt = (PF.ik_stroke_filter(st._ik(), st.arm.read_joint_pose(), st._joint_limits, step_mm=20.0)
                    if hasattr(st.arm, "inverse_kin") else None)
-            route = PF.camera_route(traj, TB_.scan_pose(d), HE.load(he), clip_box=box, stats=clip, stroke_filter=flt)
+            # the LAST pass: it is the continuous one over the whole wall (the first ones fill only the hollows)
+            last = max([p_["pass"] for p_ in traj.get("passes", [])] or [1])
+            route = PF.camera_route(traj, TB_.scan_pose(d), HE.load(he), clip_box=box, stats=clip, stroke_filter=flt,
+                                    passes=(last,))
         except ValueError as e:
             raise RuntimeError(str(e))
         except ElfinError as e:     # a failed IK calculation is not a robot fault: the arm stands still
@@ -150,16 +166,23 @@ class PlasterProcess(Process):
         if clip.get("cut") or clip.get("dropped"):
             st._msg(f"Мазки обрезаны до зоны, куда рука дотянется без сингулярности: обрезано {clip.get('cut', 0)}, "
                     f"пропущено {clip.get('dropped', 0)} из {clip.get('strokes', 0)} (края карты)")
+        reach = reach_summary(clip, traj)
+        if reach and reach["missed_m2"] > 0:
+            st._msg(f"С этой стоянки робот сделает {reach['robot_m2']:.2f} м² ({reach['robot_pct']:.0f} %) последнего прохода; "
+                    f"{reach['missed_m2']:.2f} м² (~{reach['missed_l']:.1f} л на проход) -- руками или с другой стоянки "
+                    "(красное на плане прогона)", "warn")
+        clip["reach"] = reach
         if clip.get("tilted"):
             st._msg(f"У {clip['tilted']} мазков камера наклонена на 10-20°, чтобы обойти сингулярность запястья "
                     "(ось всё равно через точку мазка)")
         if not st._long_move_ok("trajdry", route[0][0], "к первому мазку", reach_red=bool(risk)):
             self._traj_pending = dict(key=key, route=route, red=bool(risk), pose=cur, segments=clip.get("segments"),
+                                      missed=clip.get("missed"), reach=clip.get("reach"),
                                       until=time.monotonic() + CONFIRM_WINDOW_S)
             return
-        self._start_traj(run, route, clip.get("segments"))
+        self._start_traj(run, route, clip.get("segments"), clip.get("missed"), clip.get("reach"))
 
-    def _traj_live_setup(self, run, segments):
+    def _traj_live_setup(self, run, segments, missed=None, reach=None):
         """The live view of the dry run (path_follow.LiveView): the strokes in the camera picture and
         the pop-up plan with where the camera looks. Optional -- the run goes on without it."""
         self._traj_live, self._traj_view = None, None
@@ -188,7 +211,8 @@ class PlasterProcess(Process):
                                    bg=f"{self.st.map_url(run)}traj_live_bg.png?v={int(time.time())}",
                                    segs=[[round(sg["u0"], 1), round(sg["u1"], 1), round(sg["v"], 1), sg["level"]]
                                          for sg in segments],
-                                   cross=None, trail=[], cur=-1, done=0)
+                                   cross=None, trail=[], cur=-1, done=0,
+                                   missed=[m[:3] for m in (missed or [])][:400], reach=reach)
         except Exception as e:
             log.exception("trajectory live view")
             self.st._msg(f"Живой вид прогона недоступен: {e}", "warn")
@@ -271,9 +295,9 @@ class PlasterProcess(Process):
         st._msg(f"Стена на месте: расхождение с картой {r['shift_mm']:.1f} мм (совпадение {r['score']})")
         return False
 
-    def _start_traj(self, run, route, segments=None):
+    def _start_traj(self, run, route, segments=None, missed=None, reach=None):
         st = self.st
-        self._traj_live_setup(run, segments or [])
+        self._traj_live_setup(run, segments or [], missed, reach)
         st.heartbeat()
         st.arm.stop()
         st.controller.state = STATE_READY

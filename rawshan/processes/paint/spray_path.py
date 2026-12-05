@@ -137,6 +137,7 @@ class SprayPlan:
     unpaintable: int = 0                        # points facing the table
     paintable: np.ndarray = field(default=None, repr=False)
     warnings: dict = field(default_factory=dict)
+    source: str = "cloud"                       # what it was planned over: "mesh" (mesh.ply) or "cloud" (model.ply)
 
     def flange_poses(self, T_flange_gun) -> list:
         return [flange_pose_for(w.T(), np.asarray(T_flange_gun, dtype=float)) for w in self.waypoints]
@@ -638,19 +639,52 @@ def simulate_film(plan: SprayPlan, pts_mm, normals, s: SpraySettings = None, ste
 
 # --- a scan's folder ----------------------------------------------------------------------------------
 
-def plan_for_scan(folder: str, s: SpraySettings = None, table=None) -> SprayPlan:
-    """data/objects/<scan>/ -> the plan over its model.ply (metres -> mm), normals turned by its grid.npz;
-    table: the taught one (calib/object_table.json) unless given. Writes spray_plan.json there."""
-    import json
+MESH_MAX_POINTS = 400000
+
+
+def scan_points(folder: str, voxel_mm: float = 5.0, source: str = "auto"):
+    """The part's surface points (mm) of a scan -> (points, "mesh" | "cloud").
+
+    "auto": mesh.ply when there is one (the frames fused in a TSDF, scan/object/mesh.py: an averaged surface
+    -- steadier normals, cleaner edges than the raw merged cloud; review 2026-12-04 item 13), sampled evenly
+    over its triangles at about voxel_mm / 2; else model.ply."""
     import os
     import open3d as o3d
-    from rawshan.scan.object import table as TBL
+    mp = os.path.join(folder, "mesh.ply")
+    if source in ("auto", "mesh") and os.path.isfile(mp):
+        m = o3d.io.read_triangle_mesh(mp)
+        if len(m.triangles):
+            area = float(m.get_surface_area()) * 1e6          # m^2 -> mm^2
+            n = int(min(MESH_MAX_POINTS, max(5000, area / (voxel_mm / 2.0) ** 2)))
+            pts = np.asarray(m.sample_points_uniformly(number_of_points=n).points) * 1000.0
+            if len(pts):
+                return pts, "mesh"
+        if source == "mesh":
+            raise ValueError(f"в {folder} пустой mesh.ply")
     pts = np.asarray(o3d.io.read_point_cloud(os.path.join(folder, "model.ply")).points) * 1000.0
+    return pts, "cloud"
+
+
+def plan_for_scan(folder: str, s: SpraySettings = None, table=None, source: str = "auto") -> SprayPlan:
+    """data/objects/<scan>/ -> the plan over its surface (scan_points: mesh.ply, else model.ply; metres -> mm),
+    normals turned by its grid.npz; table: the taught one (calib/object_table.json) unless given. Writes
+    spray_plan.json there. plan.source says which surface it used."""
+    import json
+    import os
+    from rawshan.scan.object import table as TBL
+    pts, src = scan_points(folder, (s or SpraySettings()).voxel_mm, source)
     if len(pts) == 0:
         raise ValueError(f"в {folder} нет model.ply или он пустой")
+    table = table if table is not None else TBL.load()
+    if src == "mesh" and table is not None:     # the TSDF cut may keep a rim of the table at the part's foot
+        from rawshan.scan.object.model import TABLE_BAND_MM
+        pts = pts[TBL.height(table, pts) > TABLE_BAND_MM]
     g = os.path.join(folder, "grid.npz")
-    plan = plan_spray(pts, s, table=table if table is not None else TBL.load(),
+    plan = plan_spray(pts, s, table=table,
                       grid=load_grid(g) if os.path.isfile(g) else None)
+    plan.source = src
+    js = plan.to_json()
+    js["source"] = src
     with open(os.path.join(folder, "spray_plan.json"), "w", encoding="utf-8") as f:
-        json.dump(plan.to_json(), f, indent=1)
+        json.dump(js, f, indent=1)
     return plan

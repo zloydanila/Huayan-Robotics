@@ -2,6 +2,8 @@
 opens and closes (run.py), and the whole process on the station with the fake arm -- plan from a scan
 folder, IK check, air run (the valve never opens), paint run (opens / closes at the stroke ends), STOP and
 pause close it (~40 s)."""
+import concurrent.futures
+import json
 import os
 import tempfile
 import time
@@ -85,8 +87,17 @@ class PaintOnStation(unittest.TestCase):
         os.makedirs(scan)
         o3d.io.write_point_cloud(os.path.join(scan, "model.ply"),
                                  o3d.geometry.PointCloud(o3d.utility.Vector3dVector(_plate(size=(160.0, 90.0)) / 1000.0)))
+        os.makedirs(os.path.join(scan, "shot_01"))
+        with open(os.path.join(scan, "shot_01", "meta.json"), "w") as f:        # one view of the scan
+            json.dump(dict(pose=[520.0, 0.0, 560.0, 180.0, 0.0, 0.0]), f)
         self.svc, self.arm = fakes.make_service(calibrated=True)
         self.arm.p[:] = (450.0, 0.0, 520.0, 180.0, 0.0, 0.0)
+        # the part check: no part in the fake camera's picture -- a stand-in for the ICP, in this process
+        self._old_job = PP.VERIFY_JOB
+        self.verify_shift = 0.8
+        PP.VERIFY_JOB = lambda *a: dict(matched=True, shift_mm=self.verify_shift, turn_deg=0.0, fitness=0.97,
+                                        points=5000)
+        self.svc._pool = concurrent.futures.ThreadPoolExecutor(1)
         self.cmd("select_process", process="paint")
         self.cmd("paint_settings", speed=400)
 
@@ -94,6 +105,7 @@ class PaintOnStation(unittest.TestCase):
         from rawshan.scan.object import store
         from rawshan.scan.object import table as OT
         self.svc.shutdown()
+        PP.VERIFY_JOB = self._old_job
         store.OBJECTS_DIR, OT.TABLE_FILE, PP.store_file = self._old
 
     def cmd(self, _c, **kw):
@@ -173,6 +185,70 @@ class PaintOnStation(unittest.TestCase):
         self.cmd("stop")
         self.assertIsNone(self.svc.snapshot().get("scan"))
         self.assertFalse(self.arm.do.get(1, False))
+
+    def test_paint_checks_the_part_first_and_stops_if_it_moved(self):
+        self.plan_and_check()
+        self.verify_shift = 9.0
+        self.start(air=0)
+        self.wait_end(60)
+        self.assertIn("сдвинута на 9.0 мм", self.msgs(6))
+        self.assertFalse(any(on for _, _, _, on, _, _, _ in self.arm.io_log))   # never opened
+        self.assertIn(tuple(np.round([520.0, 0.0, 560.0], 1)), [tuple(np.round(m[:3], 1)) for m in self.arm.moves])
+
+    def test_paint_needs_the_part_check(self):
+        self.plan_and_check()
+        self.cmd("paint_run", air=0, verify=0)
+        self.assertIn("сверка детали обязательна", self.msgs())
+        self.assertIsNone(self.svc.snapshot().get("scan"))
+
+    def test_the_part_check_goes_to_a_scan_view_and_back(self):
+        self.plan_and_check()
+        start = tuple(self.arm.p[:3])
+        self.start(air=0)
+        self.wait_end()
+        self.assertIn("деталь на месте", self.msgs(12))
+        moves = [tuple(np.round(m[:3], 1)) for m in self.arm.moves]
+        self.assertIn((520.0, 0.0, 560.0), moves)
+        self.assertIn(tuple(np.round(start, 1)), moves)                    # back where the check was made from
+        runs = os.listdir(os.path.join(self.svc.process._scan_dir(), "paint_runs"))
+        self.assertEqual(len(runs), 1)
+        with open(os.path.join(self.svc.process._scan_dir(), "paint_runs", runs[0]), encoding="utf-8") as f:
+            j = json.load(f)
+        self.assertTrue(j["finished"])
+        self.assertEqual(j["verify"]["verdict"], "ok")
+        self.assertTrue(j["valve"])
+
+    def test_continue_after_pause_restarts_the_stripe(self):
+        self.plan_and_check()
+        self.start(air=0)
+        self.assertTrue(fakes.wait_for(lambda: self.arm.do.get(1, False), 60, self.svc), self.msgs())
+        time.sleep(0.4)
+        self.cmd("paint_pause")
+        s = self.svc._scan
+        k = s["cur"]
+        wp = s["cmds"][k]["wp"]
+        self.cmd("paint_continue")
+        s = self.svc._scan
+        self.assertFalse(self.arm.do.get(1, False))                        # not opened where the gun stood
+        self.assertEqual(s["from_wp"], self.svc.process._stripe_start(wp))
+        self.assertLessEqual(s["from_wp"], wp)
+        self.assertEqual(s["cmds"][0]["wp"], -1)                             # up first
+        self.wait_end()
+        self.assertIn("Покраска завершена", self.msgs(6))
+
+    def test_resume_after_stop_from_the_stripe(self):
+        self.plan_and_check()
+        self.start(air=1)
+        self.assertTrue(fakes.wait_for(lambda: (self.paint().get("run") or {}).get("done", 0) > 12, 60, self.svc),
+                        self.msgs())
+        self.cmd("stop")
+        rs = self.paint()["resume"]
+        self.assertIsNotNone(rs, self.msgs())
+        self.assertGreater(rs["wp"], 0)
+        self.start(air=1, resume=1)
+        self.assertEqual(self.svc._scan["from_wp"], rs["wp"])
+        self.wait_end()
+        self.assertIsNone(self.paint()["resume"])
 
     def test_target_mode_arms_the_controller(self):
         self.cmd("paint_gun", io_mode="target", open_lead=20, close_lead=12)

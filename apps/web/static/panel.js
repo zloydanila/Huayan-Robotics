@@ -366,7 +366,7 @@
     '     <div id="rs-obj-3d-view" style="border-radius:4px;overflow:hidden;background:#fff"></div>' +
     '     <div class="rs-muted" style="margin-top:4px">Мышь: левая — вращать, колесо — зум, правая — сдвиг. Цвет — высота над столом.</div></div>' +
     '    <div id="rs-obj-hist"></div></div></div>' +
-    '   <div class="rs-step" id="rs-paint-card" style="display:none"><div class="h"><span class="n">3</span>' +
+    '   <div class="rs-step" id="rs-paint-card" style="display:none"><div class="h"><span class="n">2</span>' +
     '    <span class="t">Покраска — траектория и запуск</span><span id="rs-paint-tag"></span></div><div class="in">' +
     '    <div class="rs-row" style="margin-top:0"><span class="rs-muted">Дистанция</span><input class="rs-inp" id="rs-p-standoff" type="number" min="80" max="400" style="width:64px">' +
     '     <span class="rs-muted">факел</span><input class="rs-inp" id="rs-p-fan" type="number" min="30" max="500" style="width:64px">' +
@@ -374,13 +374,15 @@
     '     <span class="rs-muted">мм/с</span><input class="rs-inp" id="rs-p-speed" type="number" min="20" max="800" style="width:64px">' +
     '     <button class="rs-b small" id="rs-p-set">Задать</button></div>' +
     '    <div class="rs-muted" id="rs-p-film"></div>' +
-    '    <div class="rs-row"><button class="rs-b primary" id="rs-p-plan" title="по последнему скану детали (model.ply)">Траектория</button>' +
+    '    <div class="rs-row"><span class="rs-muted">скан</span><select class="rs-inp" id="rs-p-scan" style="width:auto"></select>' +
+    '     <button class="rs-b primary" id="rs-p-plan" title="по выбранному скану детали (сетка mesh.ply, иначе облако model.ply)">Траектория</button>' +
     '     <span class="rs-muted" id="rs-p-plansum"></span></div>' +
     '    <div class="rs-row"><button class="rs-b warn" id="rs-p-check" title="весь путь через кинематику контроллера. Рука не двигается">Проверить</button>' +
     '     <span class="rs-muted">отступ</span><input class="rs-inp" id="rs-p-away" type="number" min="0" max="200" value="50" style="width:56px"><span class="rs-muted">мм</span>' +
     '     <button class="rs-b" id="rs-p-air" title="тот же путь дальше от детали на отступ, клапан закрыт">Прогон в воздухе</button></div>' +
     '    <div id="rs-p-cres" style="font-size:13px"></div>' +
-    '    <div class="rs-row"><button class="rs-b primary" id="rs-p-start">Покрасить</button>' +
+    '    <div class="rs-row"><button class="rs-b primary" id="rs-p-start" title="сначала камера сверит деталь со сканом">Покрасить</button>' +
+    '     <button class="rs-b small" id="rs-p-resume" style="display:none" title="с начала полосы, на которой остановились">Продолжить с полосы</button>' +
     '     <button class="rs-b small" data-cmd="paint_pause" id="rs-p-pause" style="display:none">Пауза</button>' +
     '     <button class="rs-b small warn" data-cmd="paint_continue" id="rs-p-cont" style="display:none">Продолжить</button>' +
     '     <span class="rs-muted" id="rs-p-why"></span></div>' +
@@ -1024,6 +1026,10 @@
     var e = v.extent, W = e[1] - e[0], H = e[3] - e[2];
     var svg = '<svg viewBox="' + e[0] + " " + (-e[3]) + " " + W + " " + H + '" style="width:100%;display:block;background:#fff;border-radius:4px">' +
       '<image href="' + v.bg + '" x="' + e[0] + '" y="' + (-e[3]) + '" width="' + W + '" height="' + H + '" preserveAspectRatio="none" opacity="0.75"/>';
+    (v.missed || []).forEach(function (m) {     // what the robot will not do from this stand (by hand / another stand)
+      svg += '<line x1="' + m[1] + '" y1="' + (-m[0]) + '" x2="' + m[2] + '" y2="' + (-m[0]) + '" stroke="#d61f1f" stroke-width="6"' +
+        ' stroke-dasharray="10 6" opacity="0.75"/>';
+    });
     v.segs.forEach(function (sg, i) {
       var col = i < cur ? "#2e9e44" : i === cur && v.running ? "#ffb300" : "#3790fc";
       svg += '<line x1="' + sg[0] + '" y1="' + (-sg[2]) + '" x2="' + sg[1] + '" y2="' + (-sg[2]) + '" stroke="' + col +
@@ -1038,8 +1044,12 @@
     }
     svg += "</svg>";
     guard(win.querySelector("#rs-tw-body")).innerHTML = svg +
+      (v.reach && v.reach.missed_m2 > 0 ? '<div style="margin-top:6px;color:#ffb3b3">С этой стоянки робот сделает ' + v.reach.robot_m2 +
+        " м² (" + v.reach.robot_pct + " %), красный пунктир — " + v.reach.missed_m2 + " м², ~" + v.reach.missed_l +
+        " л на проход: руками или с другой стоянки.</div>" : "") +
       '<div style="margin-top:6px;color:#aab">Зелёное — пройдено, жёлтое — сейчас, синее — дальше. Красная точка и след — ' +
-      "куда смотрит крестик камеры. Те же линии — на картинке камеры: они должны «прилипнуть» к стене.</div>";
+      "куда смотрит крестик камеры. Те же линии — на картинке камеры: они должны «прилипнуть» к стене. " +
+      "Прогон идёт по последнему (сплошному) проходу.</div>";
   }
   function renderLiveReach(lv) {
     // the edges and J5 are drawn by the service straight into the camera picture (always on its edges,
@@ -1451,9 +1461,21 @@
     setIf("rs-p-lo", m.open_lead_mm); setIf("rs-p-lc", m.close_lead_mm); setIf("rs-p-mode", m.io_mode);
     $("rs-p-film").textContent = st.film_um ? "мокрая плёнка ~" + st.film_um + " мкм (расход " + st.flow + " мл/мин)" : "";
     var pl = m.plan, sum = pl ? pl.stats : null;
+    var sel = $("rs-p-scan"), names = (m.scans || []).map(function (x) { return x.name; }).join("|");
+    if (sel.getAttribute("data-k") !== names) {
+      var keep = sel.value;
+      sel.innerHTML = (m.scans || []).map(function (x, i) {
+        return '<option value="' + esc(x.name) + '">' + esc(x.at) + (i === 0 ? " (последний)" : "") + (x.mesh ? "" : " · без сетки") + "</option>";
+      }).join("");
+      if (keep && names.split("|").indexOf(keep) >= 0) sel.value = keep;
+      sel.setAttribute("data-k", names);
+    }
     $("rs-p-plan").disabled = !!m.planning || !(m.scans || []).length;
-    $("rs-p-plansum").textContent = m.planning ? "считаю по скану " + m.planning.scan + "… " + m.planning.elapsed_s + " с" :
-      sum ? "скан " + pl.scan + ": " + sum.patches + " участков, " + sum.stripes + " полос, " + Math.round(sum.time_s) + " с, ~" + Math.round(sum.paint_ml) + " мл" :
+    $("rs-p-plansum").innerHTML = m.planning ? "считаю по скану " + esc(m.planning.scan) + "… " + m.planning.elapsed_s + " с" :
+      sum ? "скан " + esc(pl.scan_at || pl.scan) + " (" + (pl.source === "mesh" ? "по сетке" : "по облаку") + "): " + sum.patches +
+        " участков, " + sum.stripes + " полос, " + Math.round(sum.time_s) + " с, ~" + Math.round(sum.paint_ml) + " мл" +
+        (sum.unpaintable_points ? ' · низ (к столу) не красится: ' + sum.unpaintable_points + " точек — после переворота" : "") +
+        (pl.table_newer ? ' <b style="color:' + C.orange + '">стол перезапомнен после скана — деталь могли переложить</b>' : "") :
       (m.scans || []).length ? "" : "нет скана детали";
     var c = m.check, chk = m.checking, r = m.run, free = rd && !busy && !s.scan;
     $("rs-p-check").disabled = !free || !pl || !!chk;
@@ -1463,7 +1485,8 @@
       var col = c.worst === "ok" ? C.green : c.worst === "warn" ? C.orange : C.red;
       h = '<div style="color:' + col + '">' + (c.worst === "ok" ? "Проверка: путь в порядке ✓" : "Проверка: красных " + c.counts.bad +
         ", жёлтых " + c.counts.warn + (c.worst === "bad" ? " — запускать нельзя" : "")) + " (отступ " + c.away + " мм)</div>" +
-        (c.issues || []).map(function (it) { return '<div style="color:' + (it[0] === "bad" ? C.red : C.orange) + '">' + esc(it[1]) + "</div>"; }).join("");
+        (c.issues || []).map(function (it) { return '<div style="color:' + (it[0] === "bad" ? C.red : C.orange) + '">' + esc(it[1]) + "</div>"; }).join("") +
+        (c.body ? '<div class="rs-muted">корпус пистолета/камеры: до детали ≥ ' + c.body.min_part_mm + " мм, до стола ≥ " + c.body.min_table_mm + " мм</div>" : "");
     }
     guard($("rs-p-cres")).innerHTML = h;
     var okc = c && c.current && c.worst !== "bad";
@@ -1471,12 +1494,18 @@
     $("rs-p-air").disabled = !!why || !!r;
     $("rs-p-start").disabled = !!why || !!r || !(c && c.away === 0);
     $("rs-p-why").textContent = why || (c && c.away !== 0 && !r ? "покраска — после проверки с отступом 0" : "");
-    $("rs-p-pause").style.display = r && !r.paused ? "" : "none";
+    var rs = m.resume;
+    $("rs-p-resume").style.display = rs && !r ? "" : "none";
+    $("rs-p-resume").disabled = !!why || !okc || !rs || c.away !== rs.away;
+    if (rs) $("rs-p-resume").textContent = (rs.air ? "Прогон" : "Покраска") + ": продолжить с точки " + rs.wp + " из " + rs.total;
+    $("rs-p-pause").style.display = r && !r.paused && !r.verifying ? "" : "none";
     $("rs-p-cont").style.display = r && r.paused ? "" : "none";
     var tg = $("rs-paint-tag");
     if (r) tag(tg, r.air ? "info" : "warn", r.air ? "прогон" : "красит"); else { tg.className = ""; tg.textContent = ""; }
     guard($("rs-p-run")).innerHTML = r ? "<div>" + (r.air ? "Прогон в воздухе" + (r.away ? " (+" + r.away + " мм)" : "") : "Покраска") + ": " +
-      r.done + " / " + r.total + ", " + Math.round(r.elapsed_s || 0) + " с" + (r.air ? "" : " · клапан " + (r.valve ? "<b>открыт</b>" : "закрыт")) +
+      (r.verifying ? "сверка детали со сканом…" : r.done + " / " + r.total + ", " + Math.round(r.elapsed_s || 0) + " с") +
+      (r.verify && r.verify.matched ? " · деталь на месте (" + r.verify.shift_mm + " мм)" : "") +
+      (r.air ? "" : " · клапан " + (r.valve ? "<b>открыт</b>" : "закрыт")) +
       (r.paused ? " — <b>пауза</b>" : "") + "</div>" + bar(r.total ? 100 * r.done / r.total : 0) : "";
   }
   root.addEventListener("click", function (e) {
@@ -1485,7 +1514,12 @@
       overlap: num("rs-p-ov") / 100, speed: num("rs-p-speed") });
     if (e.target.closest("#rs-p-gset")) send("paint_gun", { x: num("rs-p-gx"), y: num("rs-p-gy"), z: num("rs-p-gz"),
       open_lead: num("rs-p-lo"), close_lead: num("rs-p-lc"), io_mode: $("rs-p-mode").value });
-    if (e.target.closest("#rs-p-plan")) send("paint_plan", { scan: "" });
+    if (e.target.closest("#rs-p-plan")) send("paint_plan", { scan: $("rs-p-scan").value || "" });
+    if (e.target.closest("#rs-p-resume")) {
+      var rr = ((state || {}).paint || {}).resume;
+      if (rr && (rr.air || window.confirm("Продолжить ПОКРАСКУ с начала полосы, на которой остановились? Сначала сверка детали.")))
+        send("paint_run", { air: rr.air ? 1 : 0, away: rr.away, resume: 1 });
+    }
     if (e.target.closest("#rs-p-check")) send("paint_check", { away: Math.max(0, num("rs-p-away") || 0) });
     if (e.target.closest("#rs-p-air")) {
       var c = ((state || {}).paint || {}).check;

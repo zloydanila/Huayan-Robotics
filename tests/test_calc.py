@@ -69,9 +69,39 @@ class Trajectory(unittest.TestCase):
     def test_thick_spots_get_more_passes_and_holes_are_bridged(self):
         tr = self.TR.plan_trajectory(self.plan["thickness_mm"], self.extent, 2.0, 60.0, 10.0)
         self.assertEqual(tr["n_passes"], 3)            # 30 mm in 10 mm passes
-        first = tr["passes"][0]["strokes"]
-        self.assertEqual(len(first), tr["strips"])     # one stroke per strip: the 4 mm hole didn't break it
+        last = tr["passes"][-1]["strokes"]
+        self.assertEqual(len(last), len({s["v"] for s in last}))   # one stroke per strip: the 4 mm hole didn't break it
+        self.assertGreaterEqual(len(last), tr["strips"] - 1)          # (the top band past the trimmed edge: no data)
         self.assertTrue(all(p[1] <= 10.0 for ps in tr["passes"] for s in ps["strokes"] for p in s["pts"]))
+
+    def test_deepest_first_and_the_last_pass_is_continuous(self):
+        tr = self.TR.plan_trajectory(self.plan["thickness_mm"], self.extent, 2.0, 60.0, 10.0)
+        u_of = lambda ps: [q[0] for s in ps["strokes"] for q in s["pts"]]
+        first, last = tr["passes"][0], tr["passes"][-1]
+        self.assertTrue(all(115 <= u <= 285 for u in u_of(first)))     # only the dip (u 120..280 mm)
+        self.assertGreater(min(u_of(last)), -1)
+        self.assertLess(min(u_of(last)), 30)                            # ... the last one edge to edge
+        self.assertGreater(max(u_of(last)), 370)
+        lay_last = [q[1] for s in last["strokes"] for q in s["pts"]]
+        self.assertGreater(min(lay_last), 4.0)                         # >= ~min layer everywhere: under the rule
+
+    def test_strips_overlap(self):
+        a = self.TR.plan_trajectory(self.plan["thickness_mm"], self.extent, 2.0, 60.0, 10.0, overlap=0.0)
+        b = self.TR.plan_trajectory(self.plan["thickness_mm"], self.extent, 2.0, 60.0, 10.0, overlap=0.3)
+        vs = sorted({s["v"] for s in b["passes"][-1]["strokes"]})
+        self.assertAlmostEqual(vs[1] - vs[0], 42.0, delta=0.01)
+        self.assertGreater(b["strips"], a["strips"])
+        self.assertAlmostEqual(b["litres"], a["litres"], delta=0.03 * a["litres"])     # the same plaster
+        self.assertLess(b["max_flow_l_min"], a["max_flow_l_min"])
+
+    def test_time_counts_the_wait_between_passes_and_constant_flow_speeds(self):
+        tr = self.TR.plan_trajectory(self.plan["thickness_mm"], self.extent, 2.0, 60.0, 10.0, set_min=40)
+        self.assertEqual(tr["wait_s"], 2 * 40 * 60)
+        self.assertEqual(tr["total_time_s"], tr["time_s"] + tr["wait_s"])
+        sp = [v for ps in tr["passes"] for s in ps["strokes"] for v in s["speeds"]]
+        self.assertGreaterEqual(min(sp), 100.0)
+        self.assertLessEqual(max(sp), 300.0)
+        self.assertLess(tr["const_flow_lay_time_s"], tr["lay_time_s"] + 1)
 
 
 class ReportNumbers(unittest.TestCase):

@@ -2,14 +2,25 @@
 much it lays down at every point.
 
 Model (machine plastering, one nozzle/trowel of a fixed width):
-  * horizontal strips, one nozzle width apart, bottom -> top, serpentine
-    (left->right, then right->left on the next strip);
+  * horizontal strips, bottom -> top, serpentine (left->right, then right->left on the next strip),
+    PITCH = width x (1 - overlap) apart: the jet of mortar lays a bell, not a box -- strips side by side
+    without overlap leave ridges and grooves (review 2026-12-04 item 7; 20-40 % is usual, default 30 %);
+    each strip is responsible for its band of one pitch;
   * along a strip the path is sampled every SAMPLE_MM; at each sample the
-    thickness to lay is the MEAN of the fill plan over the strip band x sample
+    thickness to lay is the MEAN of the fill plan over the strip's band x sample
     (so the volume of the path = the volume of the plan);
-  * a spot that needs more than `pass_mm` gets it in several passes ("layers"):
-    pass k lays clip(t - k*pass_mm, 0, pass_mm). Each pass is a full
-    serpentine of its own -- the previous one has to set first;
+  * a spot that needs more than `pass_mm` gets it in several passes ("layers"), DEEPEST FIRST:
+    with n passes, pass k (0-based) lays what is above the level (n-1-k) x pass_mm,
+    clip(t - (n-1-k)*pass_mm, 0, pass_mm): the first passes fill the hollows, the LAST pass is
+    continuous over the whole wall, under the rule -- as a plasterer does it (review 2026-12-04
+    item 5; before it was the other way round and the finished surface came from patches).
+    Each pass is a full serpentine of its own -- the previous one has to set first
+    (set_min between passes: in the total time, review item 11);
+  * at constant pump flow (mortar pumps hold a flow badly and with seconds of delay -- review
+    item 6) the thickness would be set by the ARM's speed: v = Q / (t x pitch), Q = what a full
+    pass at speed_mm_s needs; "speeds" per stroke and const_flow_* in the summary are that variant
+    (v within [speed_mm_s, MAX_SPEED_FACTOR x speed_mm_s]; thinner than that gets a bit more:
+    const_flow_extra_l). The executor still uses the plan's speed: no pump yet;
   * where there is no wall (no data, not-wall mask) or nothing to lay, the
     strip is broken into separate strokes; between strokes the tool travels
     (no material).
@@ -37,7 +48,10 @@ BRIDGE_MM = 30.0                # a hole in the data this short inside a strip i
                                 # (interpolated thickness) instead of breaking the stroke
 WIDTHS_MM = (40.0, 60.0, 100.0)
 PASSES_MM = (5.0, 10.0, 20.0)
-TRAJ_VERSION = 3
+DEFAULT_OVERLAP = 0.3           # strip over strip, share of the width
+DEFAULT_SET_MIN = 40.0          # wait between passes for the previous one to set (gypsum base plaster: 30-60 min)
+MAX_SPEED_FACTOR = 3.0          # constant-flow variant: the arm at most this x speed_mm_s
+TRAJ_VERSION = 4
 
 
 def _block_means(t: np.ndarray, extent, cell_mm: float, v_lo: float, v_hi: float, u_edges: np.ndarray):
@@ -111,25 +125,34 @@ def _bridge_holes(lay: np.ndarray, max_len: int, levels: np.ndarray = None) -> n
     return lay
 
 
+def pass_layer(t, k: int, n_pass: int, pass_mm: float):
+    """What pass k (0-based) of n_pass lays where the plan wants t: deepest first, the last one continuous."""
+    return np.clip(t - (n_pass - 1 - k) * pass_mm, 0.0, pass_mm)
+
+
 def plan_trajectory(thickness_mm: np.ndarray, extent_mm, cell_mm: float, width_mm: float = DEFAULT_WIDTH_MM,
                     pass_mm: float = DEFAULT_PASS_MM, speed_mm_s: float = DEFAULT_SPEED_MM_S,
-                    travel_mm_s: float = TRAVEL_SPEED_MM_S, level_map=None, level_surface_mm=None) -> dict:
+                    travel_mm_s: float = TRAVEL_SPEED_MM_S, level_map=None, level_surface_mm=None,
+                    overlap: float = DEFAULT_OVERLAP, set_min: float = DEFAULT_SET_MIN) -> dict:
     """Returns dict(passes=[{"pass": k, "strokes": [{"v": mm, "level": n, "surface_mm": mm,
     "pts": [[u, mm_to_lay, share], ...]}]}], + summary). level_map / level_surface_mm (fill_plan):
     a stroke never crosses the edge between two levels (a pilaster and the wall), and carries the
     finished surface of its level (mm in front of the reference plane) -- the nozzle's standoff."""
     t = np.asarray(thickness_mm, dtype=np.float64)
     u0, u1, v0, v1 = (float(x) for x in extent_mm)
-    n_rows = max(1, int(math.ceil((v1 - v0) / width_mm - 1e-6)))
+    if not 0.0 <= overlap < 0.9:
+        raise ValueError("перекрытие полос: 0…90 %")
+    pitch = width_mm * (1.0 - overlap)
+    n_rows = max(1, int(math.ceil((v1 - v0) / pitch - 1e-6)))
     n_samp = max(1, int(math.ceil((u1 - u0) / SAMPLE_MM - 1e-6)))
     u_edges = np.linspace(u0, u0 + n_samp * SAMPLE_MM, n_samp + 1)
     u_mid = 0.5 * (u_edges[:-1] + u_edges[1:])
     du = float(u_edges[1] - u_edges[0])
     rows = []
     for r in range(n_rows):
-        lo = v0 + r * width_mm
-        rows.append((lo + 0.5 * width_mm, _block_means(t, (u0, u1, v0, v1), cell_mm, lo, lo + width_mm, u_edges),
-                     _sample_levels(level_map, (u0, u1, v0, v1), cell_mm, lo, lo + width_mm, u_edges)))
+        lo = v0 + r * pitch
+        rows.append((lo + 0.5 * pitch, _block_means(t, (u0, u1, v0, v1), cell_mm, lo, lo + pitch, u_edges),
+                     _sample_levels(level_map, (u0, u1, v0, v1), cell_mm, lo, lo + pitch, u_edges)))
     t_max = max((float(np.nanmax(T)) for _, (T, _c), _l in rows if np.isfinite(T).any()), default=0.0)
     surf = dict(level_surface_mm or {})
     n_pass = max(1, int(math.ceil(t_max / pass_mm - 1e-9))) if t_max > MIN_LAY_MM else 0
@@ -138,11 +161,14 @@ def plan_trajectory(thickness_mm: np.ndarray, extent_mm, cell_mm: float, width_m
     lay_len = travel_len = 0.0
     vol_mm3 = 0.0
     max_flow = 0.0
+    q_const = pass_mm * pitch * speed_mm_s                 # mm^3/s: a full pass at the plan's speed
+    v_max = MAX_SPEED_FACTOR * speed_mm_s
+    cf_time = cf_vol = 0.0
     pos = None
     for k in range(n_pass):
         strokes = []
         for ri, (v, (T, C), LV) in enumerate(rows):
-            lay = np.clip(T - k * pass_mm, 0.0, pass_mm)           # NaN stays NaN
+            lay = pass_layer(T, k, n_pass, pass_mm)                # NaN stays NaN
             lay = _bridge_holes(lay, int(BRIDGE_MM // SAMPLE_MM), LV)
             on = np.isfinite(lay) & (lay > MIN_LAY_MM)
             segs, i = [], 0
@@ -173,24 +199,34 @@ def plan_trajectory(thickness_mm: np.ndarray, extent_mm, cell_mm: float, width_m
                 travel_len += math.hypot(a[0] - pos[0], a[1] - pos[1])
             lay_len += abs(b[0] - a[0]) + du                          # each sample covers du of wall
             th = np.array([p[1] for p in s["pts"]])
-            vol_mm3 += float(sum(p[1] * p[2] for p in s["pts"])) * du * width_mm
-            max_flow = max(max_flow, float(th.max()) * width_mm * speed_mm_s)
+            vol_mm3 += float(sum(p[1] * p[2] for p in s["pts"])) * du * pitch
+            max_flow = max(max_flow, float(th.max()) * pitch * speed_mm_s)
+            v = np.clip(q_const / (np.maximum(th, 1e-6) * pitch), speed_mm_s, v_max)
+            s["speeds"] = [round(float(x), 1) for x in v]
+            cf_time += float((du / v).sum())
+            cf_vol += float((q_const * du / v).sum())
             pos = b
         if strokes:
             passes.append({"pass": k + 1, "strokes": strokes})
 
     lay_s = lay_len / speed_mm_s
     travel_s = travel_len / travel_mm_s
+    wait_s = max(0, len(passes) - 1) * set_min * 60.0
     return dict(
         passes=passes,
-        frame="heightmap: u along the wall, v up, mm; pts = [u, mm to lay, share of the strip that is wall]",
+        frame="heightmap: u along the wall, v up, mm; pts = [u, mm to lay, share of the strip that is wall]; "
+              "speeds = arm speed per point at constant pump flow",
         width_mm=float(width_mm), pass_mm=float(pass_mm), speed_mm_s=float(speed_mm_s), travel_mm_s=float(travel_mm_s),
+        overlap=float(overlap), pitch_mm=round(pitch, 1), order="deepest first, last pass continuous",
         sample_mm=round(du, 2), strips=n_rows,
         n_passes=len(passes), n_strokes=sum(len(p["strokes"]) for p in passes),
         lay_m=round(lay_len / 1000, 2), travel_m=round(travel_len / 1000, 2),
         time_s=round(lay_s + travel_s), lay_time_s=round(lay_s), travel_time_s=round(travel_s),
+        set_min=float(set_min), wait_s=round(wait_s), total_time_s=round(lay_s + travel_s + wait_s),
         litres=round(vol_mm3 / 1e6, 2),
         max_flow_l_min=round(max_flow * 60 / 1e6, 2),
+        const_flow_l_min=round(q_const * 60 / 1e6, 2), const_flow_lay_time_s=round(cf_time),
+        const_flow_extra_l=round(max(0.0, cf_vol - vol_mm3) / 1e6, 2),
     )
 
 
@@ -219,7 +255,7 @@ def save_trajectory_png(tr: dict, thickness_mm: np.ndarray, extent_mm, path: str
     for idx, p in enumerate(passes):
         ax = axs[idx // cols][idx % cols]
         k = p["pass"] - 1
-        lay = np.clip(t - k * tr["pass_mm"], 0, tr["pass_mm"])
+        lay = pass_layer(t, k, tr["n_passes"], tr["pass_mm"])
         im = ax.imshow(np.where(lay > MIN_LAY_MM, lay, np.nan), extent=extent_mm, origin="lower", cmap=cmap,
                        vmin=0, vmax=tr["pass_mm"], interpolation="nearest")
         for s in p["strokes"]:
@@ -233,12 +269,16 @@ def save_trajectory_png(tr: dict, thickness_mm: np.ndarray, extent_mm, path: str
             ax.plot(s0["pts"][0][0], s0["v"], "o", color="#2e9e44", ms=6)
         ax.set_xlim(u0, u1)
         ax.set_ylim(v0, v1)
-        ax.set_title(f"проход {p['pass']}: до {tr['pass_mm']:.0f} мм, {len(p['strokes'])} мазков", fontsize=10)
+        last = p["pass"] == tr["n_passes"]
+        ax.set_title(f"проход {p['pass']}{' (сплошной, под правило)' if last and n > 1 else ''}: до {tr['pass_mm']:.0f} мм, "
+                     f"{len(p['strokes'])} мазков", fontsize=10)
         ax.tick_params(labelsize=8)
     for idx in range(n, nrow * cols):
         axs[idx // cols][idx % cols].set_axis_off()
-    fig.suptitle(f"полоса {tr['width_mm']:.0f} мм · {tr['n_passes']} прох. · {tr['lay_m']} м нанесения · "
-                 f"~{_fmt_time(tr['time_s'])} · {tr['litres']} л · подача до {tr['max_flow_l_min']} л/мин", fontsize=11)
+    wait = f" + {_fmt_time(tr['wait_s'])} выдержки" if tr.get("wait_s") else ""
+    fig.suptitle(f"полоса {tr['width_mm']:.0f} мм, шаг {tr.get('pitch_mm', tr['width_mm']):.0f} мм · {tr['n_passes']} прох. "
+                 f"(сначала ямы) · {tr['lay_m']} м нанесения · ~{_fmt_time(tr['time_s'])}{wait} · {tr['litres']} л · "
+                 f"подача до {tr['max_flow_l_min']} л/мин", fontsize=11)
     if im is not None:
         cb = fig.colorbar(im, ax=axs.ravel().tolist(), shrink=0.9)
         cb.set_label("слой за проход, мм")
@@ -252,17 +292,8 @@ def _fmt_time(s: float) -> str:
 
 
 def _calib_stamp(run_dir: str = None) -> str:
-    """Changes when the camera calibration on the arm appears / is redone -> cached paths are recomputed."""
-    from rawshan.core.paths import calib_file
-    parts = []
-    for f in ("hand_eye.json", "color_depth.json", "aim_correction.json"):
-        fp = calib_file(f)
-        parts.append(f"{os.path.getmtime(fp):.0f}" if os.path.isfile(fp) else "-")
-    if run_dir is not None:     # re-found after the robot moved -> the path is in the new base
-        from rawshan.calib import to_base as TB
-        fp = os.path.join(TB.scan_dir_for(run_dir), "relocalized.json")
-        parts.append(f"{os.path.getmtime(fp):.0f}" if os.path.isfile(fp) else "-")
-    return "/".join(parts)
+    from rawshan.processes.plaster.fill_plan import calib_stamp
+    return calib_stamp(run_dir)
 
 
 def _add_base_coordinates(tr: dict, run_dir: str):
@@ -297,11 +328,12 @@ def _add_base_coordinates(tr: dict, run_dir: str):
 
 def trajectory_for_run(run_dir: str, min_layer_mm: float, width_mm: float = DEFAULT_WIDTH_MM,
                        pass_mm: float = DEFAULT_PASS_MM, speed_mm_s: float = DEFAULT_SPEED_MM_S,
-                       plumb: bool = False) -> dict:
+                       plumb: bool = False, overlap: float = DEFAULT_OVERLAP) -> dict:
     """Computes (cached) trajectory_<...>.json (full path, for the executor) + .png next to the
     scan; returns the summary with "png" / "json" = file names."""
     from rawshan.processes.plaster.fill_plan import compute_fill_plan, load_heightmap
-    name = f"trajectory_{min_layer_mm:g}mm_w{width_mm:g}_p{pass_mm:g}_s{speed_mm_s:g}" + ("_plumb" if plumb else "")
+    name = (f"trajectory_{min_layer_mm:g}mm_w{width_mm:g}_p{pass_mm:g}_s{speed_mm_s:g}_o{round(overlap * 100):g}"
+            + ("_plumb" if plumb else ""))
     js = os.path.join(run_dir, name + ".json")
     hm_npz = os.path.join(run_dir, "heightmap.npz")
     if os.path.exists(js) and (not os.path.exists(hm_npz) or os.path.getmtime(js) >= os.path.getmtime(hm_npz)):
@@ -323,7 +355,7 @@ def trajectory_for_run(run_dir: str, min_layer_mm: float, width_mm: float = DEFA
         su, sv = sl
     plan = compute_fill_plan(h, cell, min_layer_mm, slope_u=su, slope_v=sv)
     tr = plan_trajectory(plan["thickness_mm"], extent, cell, width_mm, pass_mm, speed_mm_s,
-                         level_map=plan.get("level_map"),
+                         level_map=plan.get("level_map"), overlap=overlap,
                          level_surface_mm={L["n"]: L["target_offset_mm"] for L in plan.get("levels") or []})
     tr["levels"] = plan.get("levels") or []
     _add_base_coordinates(tr, run_dir)

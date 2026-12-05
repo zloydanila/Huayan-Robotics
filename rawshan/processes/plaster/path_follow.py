@@ -81,18 +81,33 @@ def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = ST
         return [float(v) for v in (C - tc)] + list(ang)
 
     route = []
+    pitch = float(traj.get("pitch_mm") or traj.get("width_mm") or 60.0)
+
+    def missed(st, u_a, u_b, why):
+        """What the robot will NOT do from here (review 2026-12-04 item 8): [v, u0, u1, litres, why]."""
+        if stats is None or abs(u_b - u_a) < 5.0:
+            return
+        q = st.get("pts") or []
+        per_mm = (sum(x[1] * (x[2] if len(x) > 2 else 1.0) for x in q) / len(q)) * pitch / 1e6 if q else 0.0
+        lo, hi = min(u_a, u_b), max(u_a, u_b)
+        stats.setdefault("missed", []).append([round(float(st["v"]), 1), round(float(lo), 1), round(float(hi), 1),
+                                               round(per_mm * (hi - lo), 3), why])
+
     for p in traj["passes"]:
         if passes and p["pass"] not in passes:
             continue
         for st in p["strokes"]:
             pts = st.get("base_mm")
-            if not pts:
-                continue
-            a, b = pts[0], pts[-1]
             mp = st.get("pts") or [[0.0], [0.0]]
             ua, ub = mp[0][0], mp[-1][0]                            # the same ends on the map (u along the wall)
+            ua0, ub0 = ua, ub
             if stats is not None:
                 stats["strokes"] = stats.get("strokes", 0) + 1
+                stats["total_mm"] = stats.get("total_mm", 0.0) + abs(ub0 - ua0)
+            if not pts:
+                missed(st, ua0, ub0, "нет в координатах робота")
+                continue
+            a, b = pts[0], pts[-1]
             boxes = None if clip_box is None else (clip_box if isinstance(clip_box, list) else [clip_box])
             if boxes is not None:
                 fa, fb = np.array(flange_for(a)[:3]), np.array(flange_for(b)[:3])
@@ -100,6 +115,7 @@ def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = ST
                 if seg is None or (seg[1] - seg[0]) * np.linalg.norm(fb - fa) < 10.0:
                     if stats is not None:
                         stats["dropped"] = stats.get("dropped", 0) + 1
+                    missed(st, ua0, ub0, "рука там не была при скане")
                     continue
                 if seg != (0.0, 1.0) and stats is not None:
                     stats["cut"] = stats.get("cut", 0) + 1
@@ -131,6 +147,7 @@ def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = ST
                 if seg is None or (seg[1] - seg[0]) * np.linalg.norm(B - A) < 10.0:
                     if stats is not None:
                         stats["dropped"] = stats.get("dropped", 0) + 1
+                    missed(st, ua0, ub0, "не дотянуться")
                     continue
                 if seg != (0.0, 1.0) and stats is not None:
                     stats["cut"] = stats.get("cut", 0) + 1
@@ -142,12 +159,17 @@ def camera_route(traj: dict, flange_pose0, T_flange_cam, standoff_mm: float = ST
                 if seg is None or (seg[1] - seg[0]) * np.linalg.norm(B - A) < 10.0:
                     if stats is not None:
                         stats["dropped"] = stats.get("dropped", 0) + 1
+                    missed(st, ua0, ub0, "не дотянуться")
                     continue
                 if seg != (0.0, 1.0) and stats is not None:
                     stats["cut"] = stats.get("cut", 0) + 1
                 a, b = (A + (B - A) * seg[0]).tolist(), (A + (B - A) * seg[1]).tolist()
                 ua, ub = ua + (ub - ua) * seg[0], ua + (ub - ua) * seg[1]
+            lo0, hi0, lo, hi = min(ua0, ub0), max(ua0, ub0), min(ua, ub), max(ua, ub)
+            missed(st, lo0, lo, "вне зоны робота с этой стоянки")
+            missed(st, hi, hi0, "вне зоны робота с этой стоянки")
             if stats is not None:     # where each stroke is, for the live view (map u/v + base points)
+                stats["robot_mm"] = stats.get("robot_mm", 0.0) + (hi - lo)
                 stats.setdefault("segments", []).append(dict(
                     v=float(st["v"]), u0=float(ua), u1=float(ub), level=int(st.get("level", 1)),
                     surface_mm=st.get("surface_mm"), a=[float(x) for x in a], b=[float(x) for x in b],

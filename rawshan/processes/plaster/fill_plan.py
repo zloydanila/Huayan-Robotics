@@ -299,6 +299,20 @@ def plumb_slopes(run_dir: str):
     return 0.0, zn / zv if abs(zv) > 1e-6 else 0.0
 
 
+def calib_stamp(run_dir: str = None) -> str:
+    """Changes when the camera calibration on the arm appears / is redone -> cached paths are recomputed."""
+    from rawshan.core.paths import calib_file
+    parts = []
+    for f in ("hand_eye.json", "color_depth.json", "aim_correction.json"):
+        fp = calib_file(f)
+        parts.append(f"{os.path.getmtime(fp):.0f}" if os.path.isfile(fp) else "-")
+    if run_dir is not None:     # re-found after the robot moved -> the path is in the new base
+        from rawshan.calib import to_base as TB
+        fp = os.path.join(TB.scan_dir_for(run_dir), "relocalized.json")
+        parts.append(f"{os.path.getmtime(fp):.0f}" if os.path.isfile(fp) else "-")
+    return "/".join(parts)
+
+
 def fill_plan_for_run(run_dir: str, min_layer_mm: float = DEFAULT_MIN_LAYER_MM, plumb: bool = False) -> dict:
     """Computes the plan, writes fill_<layer>mm.png + fill_<layer>mm.json next
     to the scan (cached), returns the summary with "png" = the file name. plumb: the finished
@@ -306,10 +320,14 @@ def fill_plan_for_run(run_dir: str, min_layer_mm: float = DEFAULT_MIN_LAYER_MM, 
     import json
     name = f"fill_{min_layer_mm:g}mm" + ("_plumb" if plumb else "")
     js = os.path.join(run_dir, name + ".json")
-    if os.path.exists(js):
+    hm_npz = os.path.join(run_dir, "heightmap.npz")
+    # "plumb" depends on the camera calibration on the arm too: after a new hand-eye the plan on the page must
+    # not stay old while the path (trajectory.py, same stamp) is new (review 2026-12-04 item 12)
+    stamp = calib_stamp(run_dir) if plumb else ""
+    if os.path.exists(js) and (not os.path.exists(hm_npz) or os.path.getmtime(js) >= os.path.getmtime(hm_npz)):
         with open(js, encoding="utf-8") as f:
             cached = json.load(f)
-        if cached.get("v") == PLAN_VERSION:
+        if cached.get("v") == PLAN_VERSION and cached.get("calib_stamp", "") == stamp:
             return cached
     h, extent, cell = load_heightmap(run_dir)
     su = sv = 0.0
@@ -326,6 +344,7 @@ def fill_plan_for_run(run_dir: str, min_layer_mm: float = DEFAULT_MIN_LAYER_MM, 
     if plumb:
         out["plumb_correction_mm_per_m"] = round(sv * 1000.0, 1)
     out["v"] = PLAN_VERSION
+    out["calib_stamp"] = stamp
     with open(js, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2, ensure_ascii=False)
     return out

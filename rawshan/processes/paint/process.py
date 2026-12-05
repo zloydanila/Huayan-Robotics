@@ -21,12 +21,17 @@ import os
 import threading
 import time
 
+from types import SimpleNamespace
+
 import numpy as np
 
 from rawshan.core import paths as _paths
 from rawshan.processes.base import Process
 from rawshan.processes.paint import run as R
 from rawshan.processes.paint import spray_path as SP
+from rawshan.processes.paint import verify as _V
+
+VERIFY_JOB = _V.verify_job           # the worker-process body (tests put a stand-in here)
 
 CHECK_CALLS_PER_TICK = 20
 STREAM_AHEAD = 30                    # commands in the controller's queue ahead
@@ -36,6 +41,27 @@ DEFAULT_STORE = dict(gun_tcp=[0.0, 0.0, 200.0, 0.0, 0.0, 0.0],   # nozzle on the
                      open_lead_mm=15.0, close_lead_mm=10.0, io_mode="pose", settings={})
 SETTING_ARGS = dict(standoff="standoff_mm", fan="fan_width_mm", overlap="overlap", speed="speed_mm_s",
                     flow="flow_ml_min")
+
+
+def c_label(c) -> str:
+    return "распыл" if c["spray"] else ("подход" if c["wp"] < 0 else "ход")
+
+
+def _scan_time(name: str) -> str:
+    """data/objects/<YYYYmmdd_HHMMSS> -> 'YYYY-mm-dd HH:MM' (the name as is if it is not a time)."""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.strptime(name, "%Y%m%d_%H%M%S"))
+    except ValueError:
+        return name
+
+
+def _table_newer(folder: str) -> bool:
+    """The table was taught again after this scan: the part may have been moved / another one put there."""
+    from rawshan.scan.object import table as TBL
+    try:
+        return os.path.getmtime(TBL.TABLE_FILE) > os.path.getmtime(os.path.join(folder, "model.ply")) + 1.0
+    except OSError:
+        return False
 
 
 def store_file():
@@ -60,7 +86,9 @@ class PaintProcess(Process):
         "paint_plan": {"scan"},              # "" = the last object scan with a model
         "paint_check": {"away"},
         "paint_check_cancel": set(),
-        "paint_run": {"air", "away"},        # air 1: the valve stays closed; away mm: the path farther off
+        "paint_run": {"air", "away", "verify", "resume"},   # air 1: the valve stays closed; away mm: the path
+                                             # farther off; verify 0: no part check (air run only); resume 1:
+                                             # from the stripe where the last run stopped
         "paint_pause": set(),
         "paint_continue": set(),
         "paint_speed": {"pct"},              # the override for the AIR run (painting is always 100 %)
@@ -75,6 +103,9 @@ class PaintProcess(Process):
         self._job = None                     # the IK check running from idle_tick
         self.check = None                    # dict(key, worst, counts, issues, ...)
         self._speed_pct = 30
+        self._collide = None                 # dict(thread, result, error): the body check next to the IK one
+        self._progress = None                # dict(plan, wp, stripe): where the last run got to (resume)
+        self._journal = None                 # path of the run journal being written
 
     # --- settings ---------------------------------------------------------------------------------------
 
@@ -175,7 +206,8 @@ class PaintProcess(Process):
         s = self.settings()
         from rawshan.scan.object import table as TBL
         table = TBL.load()
-        job = dict(scan=os.path.basename(folder), t0=time.monotonic(), result=None, error=None)
+        job = dict(scan=os.path.basename(folder), t0=time.monotonic(), result=None, error=None,
+                   table_newer=_table_newer(folder))
 
         def work():
             try:
@@ -197,13 +229,19 @@ class PaintProcess(Process):
             return True
         self.plan = j["result"]
         self.check = None
+        self._progress = None
         st = self.plan.stats()
         self.plan_info = dict(scan=j["scan"], stats=st, at=time.strftime("%Y-%m-%d %H:%M:%S"),
-                              seconds=round(time.monotonic() - j["t0"], 1))
+                              seconds=round(time.monotonic() - j["t0"], 1), source=getattr(self.plan, "source", "cloud"),
+                              scan_at=_scan_time(j["scan"]), table_newer=j.get("table_newer", False))
         w = st["warnings"]
         extra = "".join(f", {t}: {w[k]}" for k, t in (("near_part", "сопло близко к детали"),
                                                       ("over_incidence", "косой угол")) if w.get(k))
-        self.st._msg(f"Траектория по скану {j['scan']}: {st['patches']} участков, {st['stripes']} полос, "
+        if j.get("table_newer"):
+            self.st._msg(f"Стол перезапомнен ПОСЛЕ скана {j['scan']}: деталь могли переложить -- лучше снять её заново",
+                         "warn")
+        self.st._msg(f"Траектория по скану {j['scan']} ({'по сетке' if self.plan_info['source'] == 'mesh' else 'по облаку'}): "
+                     f"{st['patches']} участков, {st['stripes']} полос, "
                      f"{st['time_s']:.0f} с, краски ~{st['paint_ml']:.0f} мл, плёнка ~{st['wet_film_um']:.0f} мкм{extra}. "
                      "Дальше «Проверить»", "warn" if extra else "info")
         return True
@@ -217,10 +255,54 @@ class PaintProcess(Process):
     def _key(self, away):
         return (id(self.plan), tuple(self._store["gun_tcp"]), round(float(away), 1))
 
-    def _build(self, air, away):
+    def _build(self, air, away, from_wp: int = 0):
+        """The run's commands from where the arm is now; from_wp > 0: only the plan from that waypoint on
+        (resume: the start of a stripe) -- cmds' "wp" stay the plan's own indices."""
         pose = self.st.arm.read_tcp_pose().as_tuple()
-        return R.build(self.plan, self.T_flange_gun(), pose, air=air, standoff_extra_mm=away,
-                       open_lead_mm=self._store["open_lead_mm"], close_lead_mm=self._store["close_lead_mm"])
+        plan = self.plan if from_wp <= 0 else SimpleNamespace(waypoints=self.plan.waypoints[from_wp:])
+        cmds, events = R.build(plan, self.T_flange_gun(), pose, air=air, standoff_extra_mm=away,
+                               open_lead_mm=self._store["open_lead_mm"], close_lead_mm=self._store["close_lead_mm"])
+        if from_wp > 0:
+            for c in cmds:
+                if c["wp"] >= 0:
+                    c["wp"] += from_wp
+        return cmds, events
+
+    def _stripe_start(self, wp: int) -> int:
+        """The first waypoint of the stripe wp is on (with its lead-in): a resume repaints the whole stripe
+        from its start, never opens the valve in the middle of one (a spot of double film)."""
+        w = self.plan.waypoints
+        wp = int(max(0, min(wp, len(w) - 1)))
+        key = (w[wp].patch, w[wp].stripe)
+        if w[wp].stripe < 0:
+            return wp
+        while wp > 0 and (w[wp - 1].patch, w[wp - 1].stripe) == key:
+            wp -= 1
+        return wp
+
+    def _quick_check(self, start, cmds, upto: int = None):
+        """A resume path is new: the body against the part / table for all of it, the controller's IK for the
+        approach (up to the plan's first point + one). Raises RuntimeError with why not."""
+        from rawshan.motion.arm_route import route_check
+        rep = self._checker().check_route(start, [c["to"] for c in cmds], [c_label(c) for c in cmds])
+        if not rep["ok"]:
+            raise RuntimeError("путь продолжения задевает: " + rep["issues"][0][1])
+        arm = self.st.arm
+        if not hasattr(arm, "inverse_kin"):
+            return
+        n = upto if upto is not None else next((i + 2 for i, c in enumerate(cmds) if c["wp"] >= 0), len(cmds))
+        zero = (0.0,) * 6
+        job = route_check(R.route(cmds[:n]), lambda p, seed: arm.inverse_kin(p, seed, zero), start,
+                          arm.read_joint_pose(), self.st._joint_limits, self.st._joint_vmax, self.st._space,
+                          step_mm=20.0)
+        try:
+            while True:
+                next(job)
+        except StopIteration as stop:
+            r = stop.value or {}
+        if r.get("worst") == "bad":
+            raise RuntimeError("подход для продолжения не проходит по кинематике: " +
+                               "; ".join(t for k, t in r.get("issues", []) if k == "bad")[:200])
 
     def cmd_paint_check(self, away=0.0):
         from rawshan.motion.arm_route import route_check
@@ -236,13 +318,46 @@ class PaintProcess(Process):
         zero = (0.0,) * 6
         job = route_check(R.route(cmds), lambda p, seed: arm.inverse_kin(p, seed, zero), start, arm.read_joint_pose(),
                           self.st._joint_limits, self.st._joint_vmax, self.st._space, step_mm=20.0)
-        self._job = dict(job=job, done=0, total=0, t0=time.monotonic(), key=self._key(away), n=len(cmds), away=away)
+        self._job = dict(job=job, done=0, total=0, t0=time.monotonic(), key=self._key(away), n=len(cmds), away=away,
+                         ik=None)
         self.check = None
-        self.st._msg(f"Проверяю траекторию через кинематику контроллера: {len(cmds)} точек (рука не двигается)")
+        self._start_collide(start, cmds)
+        self.st._msg(f"Проверяю траекторию через кинематику контроллера и корпус пистолета/камеры против детали и "
+                     f"стола: {len(cmds)} точек (рука не двигается)")
+
+    # --- the body check (collide.py): a thread next to the IK check -------------------------------------
+
+    def _checker(self):
+        from rawshan.processes.paint import collide as CL
+        from rawshan.scan.object import table as TBL
+        X = None
+        try:
+            from rawshan.calib import to_base as TB
+            from rawshan.scan.object.geometry import flange_depth
+            cal = TB.calibration()
+            X = None if cal is None else flange_depth(cal)
+        except Exception:
+            X = None
+        return CL.Checker(CL.flange_segments(self._store, X), self.plan.points, TBL.load())
+
+    def _start_collide(self, start, cmds):
+        job = dict(result=None, error=None)
+        poses = [c["to"] for c in cmds]
+        labels = [c_label(c) for c in cmds]
+
+        def work():
+            try:
+                job["result"] = self._checker().check_route(start, poses, labels)
+            except Exception as e:           # reported from idle_tick
+                job["error"] = e
+        job["thread"] = threading.Thread(target=work, name="paint-collide", daemon=True)
+        self._collide = job
+        job["thread"].start()
 
     def cmd_paint_check_cancel(self):
         if self._job is not None:
             self._job = None
+            self._collide = None
             self.st._msg("Проверка остановлена")
 
     def _check_tick(self) -> bool:
@@ -253,21 +368,48 @@ class PaintProcess(Process):
             for _ in range(CHECK_CALLS_PER_TICK):
                 j["done"], j["total"] = next(j["job"])
         except StopIteration as stop:
+            j["ik"] = stop.value or {}
+        except Exception as e:     # a failed calculation is not a robot fault: the arm is not moving for it
             self._job = None
-            rep = stop.value or {}
+            self._collide = None
+            self.st._msg(f"Проверка прервана: {e}", "warn")
+            return True
+        if j["ik"] is None:
+            return True
+        col = self._collide
+        if col is not None and col["thread"].is_alive():
+            return True                                   # the IK part is done, the body check still runs
+        self._job = None
+        self._collide = None
+        if True:
+            rep = j["ik"]
             counts = dict(ok=0, warn=0, bad=0)
             for st, _why in rep.get("statuses", []):
                 counts[st] = counts.get(st, 0) + 1
-            self.check = dict(key=j["key"], away=j["away"], worst=rep.get("worst", "bad"), counts=counts,
-                              issues=rep.get("issues", [])[:8], seconds=round(time.monotonic() - j["t0"], 1))
+            issues = list(rep.get("issues", []))
+            worst = rep.get("worst", "bad")
+            body = None
+            if col is None or col["error"] is not None:
+                worst = "bad"
+                issues.insert(0, ("bad", f"проверка корпуса пистолета не удалась: {col and col['error']}"))
+            else:
+                body = col["result"]
+                if not body["ok"]:
+                    worst = "bad"
+                    counts["bad"] += len(body["issues"])
+                    issues = [("bad", t) for _k, t in body["issues"]] + issues
+            self.check = dict(key=j["key"], away=j["away"], worst=worst, counts=counts,
+                              issues=issues[:8], seconds=round(time.monotonic() - j["t0"], 1),
+                              body=None if body is None else dict(min_part_mm=body["min_part_mm"],
+                                                                  min_table_mm=body["min_table_mm"]))
             text = {"ok": "все точки в порядке", "warn": f"жёлтых {counts['warn']} (близко к пределу)",
                     "bad": f"красных {counts['bad']} -- запускать нельзя"}[self.check["worst"]]
             self.st._msg(f"Проверка траектории покраски: {text}", "info" if self.check["worst"] == "ok" else "warn")
             for st, t in self.check["issues"][:4]:
                 self.st._msg(("Красное: " if st == "bad" else "Жёлтое: ") + t, "warn")
-        except Exception as e:     # a failed calculation is not a robot fault: the arm is not moving for it
-            self._job = None
-            self.st._msg(f"Проверка прервана: {e}", "warn")
+            if body is not None:
+                self.st._msg(f"Корпус на фланце: до детали не ближе {body['min_part_mm']} мм, до стола "
+                             f"{body['min_table_mm']} мм (сопло -- по траектории)")
         return True
 
     # --- the run: the station's job in phase "stream" ---------------------------------------------------
@@ -283,9 +425,12 @@ class PaintProcess(Process):
         s = self.st._scan
         return s if s is not None and s.get("kind") == "paint" else None
 
-    def cmd_paint_run(self, air=1, away=0.0):
+    def cmd_paint_run(self, air=1, away=0.0, verify=1, resume=0):
         air = bool(int(air))
         away = self._away(away)
+        verify, resume = bool(int(verify)), bool(int(resume))
+        if not air and not verify:
+            raise RuntimeError("перед покраской сверка детали обязательна (без неё -- только прогон в воздухе)")
         if not air and away:
             raise RuntimeError("покраска идёт по траектории как есть (отступ -- только для прогона в воздухе)")
         if self.plan is None:
@@ -298,11 +443,26 @@ class PaintProcess(Process):
         self._need_arm()
         if self.st._scan is not None:
             raise RuntimeError("рука занята")
-        cmds, events = self._build(air, away)
+        from_wp = 0
+        if resume:
+            p = self._progress
+            if p is None or p["plan"] != id(self.plan):
+                raise RuntimeError("нечего продолжать: прошлый запуск этой траектории не найден")
+            if (p["air"], p["away"]) != (air, away):
+                raise RuntimeError("продолжать можно тем же запуском, что прервался (" +
+                                   ("прогон в воздухе" if p["air"] else "покраска") + ")")
+            from_wp = p["wp"]
+        cmds, events = self._build(air, away, from_wp)
         if not cmds:
             raise RuntimeError("пустая траектория")
+        start = self.st.arm.read_tcp_pose().as_tuple()
+        if resume:
+            self._quick_check(start, cmds)
         if not self.st._long_move_ok("paint", cmds[0]["to"], "к началу траектории покраски"):
             return
+        pre = None
+        if verify:
+            pre = self._verify_route(start, air)
         arm = self.st.arm
         self.st.heartbeat()
         arm.stop()
@@ -312,34 +472,156 @@ class PaintProcess(Process):
         mode = self._store["io_mode"]
         self.st._scan = dict(kind="paint", phase="stream", cmds=cmds, events=events, ev=0, sent=0, cur=0, seed=seed,
                              t0=time.monotonic(), t_last=0.0, rej_since=None, held=False, air=air, away=away,
-                             mode=mode, valve_want=False, prompt="", fired=[])
+                             mode=mode, valve_want=False, prompt="", fired=[], pre=pre, verify=None,
+                             start=list(start), from_wp=from_wp)
+        self._progress = dict(plan=id(self.plan), wp=from_wp, air=air, away=away)
+        self._journal_start(self.st._scan)
         what = (f"Прогон в воздухе{f' (+{away:.0f} мм от детали)' if away else ''}, клапан закрыт, скорость "
                 f"{self._speed_pct}%") if air else f"ПОКРАСКА: клапан по ходу ({mode}), скорость 100%"
+        if from_wp:
+            what += f", продолжение с полосы (точка {from_wp} из {len(self.plan.waypoints)})"
+        first = ("Сначала сверка детали: камера к одному из видов скана и обратно, потом подъём и подход к первой "
+                 "точке") if pre else "Сначала подъём и подход к первой точке"
         self.st._msg(f"{what}: {len(cmds)} команд, ~{R.duration_s(cmds) / (1 if not air else self._speed_pct / 100):.0f} с. "
-                     "СТОП -- красная кнопка. Сначала подъём и подход к первой точке", "info" if air else "warn")
+                     f"СТОП -- красная кнопка. {first}", "info" if air else "warn")
+
+    # --- is the part where it was scanned? (verify.py) --------------------------------------------------
+
+    def _scan_dir(self):
+        from rawshan.scan.object import store
+        return os.path.join(store.OBJECTS_DIR, self.plan_info["scan"]) if self.plan_info else None
+
+    def _verify_route(self, start, air):
+        """The detour to one of the scan's views (checked: body vs part and table, the controller's IK), or
+        None for an air run that can't make it (warned); raises for painting."""
+        from rawshan.processes.paint import verify as V
+        from rawshan.calib import to_base as TB
+        why = ""
+        route = None
+        if TB.calibration() is None:
+            why = "камера не откалибрована на руке"
+        elif self.st._pool is None:
+            why = "нет фоновой обработки кадров -- переподключитесь"
+        else:
+            arm = self.st.arm
+
+            def ik_ok(rt):
+                if not hasattr(arm, "inverse_kin"):
+                    return True, ""
+                from rawshan.motion.arm_route import route_check
+                zero = (0.0,) * 6
+                job = route_check([(p, V.VIEW_SPEED_MM_S, "к виду скана") for p in rt],
+                                  lambda p, seed: arm.inverse_kin(p, seed, zero), start, arm.read_joint_pose(),
+                                  self.st._joint_limits, self.st._joint_vmax, self.st._space, step_mm=20.0)
+                try:
+                    while True:
+                        next(job)
+                except StopIteration as stop:
+                    r = stop.value or {}
+                bad = [t for k, t in r.get("issues", []) if k == "bad"]
+                return not bad, "; ".join(bad)[:200]
+            route, why = V.pick_view(self._scan_dir(), start, self._checker(), ik_ok)
+        if route is None:
+            if not air:
+                raise RuntimeError(f"сверку детали сделать нельзя ({why}) -- без неё не крашу")
+            self.st._msg(f"Сверки детали не будет ({why}) -- прогон в воздухе без неё, следите за соплом", "warn")
+            return None
+        back = list(reversed(route[:-1])) + [list(start)]
+        return dict(step="go", route=route, back=back, i=0, mv=dict(sent=False))
+
+    def _pre_tick(self, s) -> bool:
+        """The verification detour before the run. True while it goes on."""
+        from rawshan.processes.paint import verify as V
+        pre = s["pre"]
+        st = self.st
+        if pre["step"] in ("go", "back"):
+            rt = pre["route"] if pre["step"] == "go" else pre["back"]
+            if pre["i"] < len(rt):
+                if st._move_step(pre["mv"], tuple(rt[pre["i"]]), V.VIEW_SPEED_MM_S):
+                    pre["i"] += 1
+                return True
+            if pre["step"] == "back":
+                s["pre"] = None
+                s["t0"] = time.monotonic()
+                return False
+            pre["step"] = "grab"
+        if pre["step"] == "grab":
+            from rawshan.scan.capture import grab_frames, CAPTURE_FLUSH_S
+            from rawshan.calib import to_base as TB
+            from rawshan.scan.object.geometry import camera_T, flange_depth
+            from rawshan.scan.object import table as TBL
+            st.arm.wait_until_ready()
+            ci = st.cam.intrinsics
+            intr = dict(width=ci.width, height=ci.height, fx=ci.fx, fy=ci.fy, cx=ci.cx, cy=ci.cy)
+            depth, _color, _ir = grab_frames(st.cam, 3, CAPTURE_FLUSH_S)
+            T = camera_T(st.arm.read_tcp_pose().as_tuple(), flange_depth(TB.calibration()))
+            ply = os.path.join(self._scan_dir(), "model.ply")
+            pre["fut"] = st._pool.submit(VERIFY_JOB, ply, depth, intr, T, TBL.load())
+            pre["step"] = "wait"
+            st._msg("Сверяю деталь со сканом: не сдвигали ли её...")
+            return True
+        if pre["step"] == "wait":
+            if not pre["fut"].done():
+                return True
+            try:
+                r = pre["fut"].result()
+            except Exception as e:
+                r = dict(matched=False, why=f"расчёт не удался: {e}", points=0)
+            kind, text = V.verdict(r)
+            s["verify"] = dict(r, verdict=kind)
+            self._journal_write(s)
+            if kind == "moved" or (kind == "unsure" and not s["air"]):
+                raise RuntimeError(text + ("" if kind == "moved" else " -- без уверенной сверки не крашу"))
+            st._msg(text if kind == "ok" else text + " -- прогон в воздухе продолжаю, следите за соплом",
+                    "info" if kind == "ok" else "warn")
+            pre.update(step="back", i=0, mv=dict(sent=False))
+            return True
+        return False
 
     def cmd_paint_pause(self):
         s = self._run_job()
         if s is None:
             raise RuntimeError("покраска не идёт")
-        if s["held"]:
+        if s["held"] or s.get("pre"):
             return
         self.st.arm.hold()
         if not s["air"]:
             self.st.tool_io.spray.close(self.st.arm)      # paint must not pool where the gun stands
+            s["valve_want"] = False
         s.update(held=True, prompt="пауза -- «Продолжить»")
-        self.st._msg("Пауза: рука остановлена на траектории, клапан закрыт")
+        self.st._msg("Пауза: рука остановлена на траектории, клапан закрыт" +
+                     ("" if s["air"] else ". «Продолжить» -- с начала текущей полосы"))
 
     def cmd_paint_continue(self):
         s = self._run_job()
         if s is None:
             raise RuntimeError("покраска не идёт")
         self.st.heartbeat()
-        if s["held"]:
-            if s["valve_want"] and not s["air"]:
-                self.st.tool_io.spray.open(self.st.arm)
+        if not s["held"]:
+            return
+        if s["air"]:
             self.st.arm.resume()
             s.update(held=False, prompt="")
+            return
+        # painting: never open the valve where the gun stood (a spot of double film) -- the queue is dropped and
+        # the run goes on from the START of the stripe it was on: up, across, down with the valve closed
+        k = min(s["cur"], len(s["cmds"]) - 1)
+        wp = s["cmds"][k]["wp"] if k >= 0 else -1
+        from_wp = self._stripe_start(wp) if wp > 0 else max(0, s.get("from_wp", 0))
+        arm = self.st.arm
+        arm.stop()
+        arm.wait_until_ready()
+        cmds, events = self._build(False, 0.0, from_wp)
+        start = arm.read_tcp_pose().as_tuple()
+        try:
+            self._quick_check(start, cmds)
+        except RuntimeError as e:
+            self.st._abort_scan(f"{e}. Продолжить можно «Покрасить» → с полосы (после «Проверить»)")
+            return
+        s.update(cmds=cmds, events=events, ev=0, sent=0, cur=0, t_last=0.0, rej_since=None, held=False, prompt="",
+                 valve_want=False, from_wp=from_wp)
+        self.st._msg(f"Продолжаю с начала полосы (точка {from_wp} из {len(self.plan.waypoints)}): подъём, подход, "
+                     "клапан откроется в начале полосы")
 
     def cmd_paint_speed(self, pct=30):
         self._speed_pct = int(max(1, min(100, float(pct))))
@@ -376,6 +658,10 @@ class PaintProcess(Process):
         arm stands. Raises RuntimeError to abort (the station stops the arm, closes the valve)."""
         if s.get("kind") != "paint":
             return True
+        if s.get("pre"):
+            if self._pre_tick(s):
+                return False
+            s["t_last"] = 0.0
         arm = self.st.arm
         now = time.monotonic()
         cmds, n, ev = s["cmds"], len(s["cmds"]), s["events"]
@@ -385,6 +671,7 @@ class PaintProcess(Process):
             s["cur"] = cid - 1
         elif idle and now - s["t_last"] > 0.5:
             s["cur"] = s["sent"]
+        self._track(s)
         if s["held"]:
             return False
         # events at the very start (the arm already at the first point)
@@ -411,7 +698,22 @@ class PaintProcess(Process):
         done = s["sent"] >= n and idle and now - s["t_last"] > 0.5
         if done and s["valve_want"]:
             self._valve(s, False, "now")
+        if done:
+            self._progress = None                         # nothing left to resume
+            s["finished"] = True
+            self._journal_write(s)
         return done
+
+    def _track(self, s):
+        """Where the run is, for «продолжить с полосы» after a STOP / fault, and the journal now and then."""
+        k = min(s["cur"], len(s["cmds"]) - 1)
+        wp = s["cmds"][k]["wp"] if k >= 0 else -1
+        if wp > 0 and self._progress is not None and self._progress["plan"] == id(self.plan):
+            start = self._stripe_start(wp)
+            if start != self._progress["wp"] and start >= s.get("from_wp", 0):
+                self._progress["wp"] = start
+                s["stripe_wp"] = start
+                self._journal_write(s)
 
     def _pose_events(self, s, idle):
         """The station switches the valve itself when the flange is within lead (+ one tick of travel) of the
@@ -430,6 +732,43 @@ class PaintProcess(Process):
                 return
             self._valve(s, e["on"], "now")
             s["ev"] += 1
+
+    # --- the run's journal: data/objects/<scan>/paint_runs/<time>.json ------------------------------------
+
+    def _journal_start(self, s):
+        d = self._scan_dir()
+        if d is None:
+            return
+        try:
+            jd = os.path.join(d, "paint_runs")
+            os.makedirs(jd, exist_ok=True)
+            self._journal = os.path.join(jd, time.strftime("%Y%m%d_%H%M%S") + ("_air" if s["air"] else "_paint") + ".json")
+            s["started_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            self._journal_write(s)
+        except OSError as e:
+            self._journal = None
+            self.st._msg(f"Журнал прогона не пишется: {e}", "warn")
+
+    def _journal_write(self, s):
+        if not self._journal:
+            return
+        k = min(s.get("cur", 0), len(s["cmds"]) - 1)
+        rec = dict(scan=(self.plan_info or {}).get("scan"), started_at=s.get("started_at"), air=s["air"],
+                   away=s["away"], io_mode=s["mode"], from_wp=s.get("from_wp", 0),
+                   plan=dict(self.plan_info or {}), settings={k_: getattr(self.settings(), k_)
+                                                             for k_ in SP.SpraySettings.__dataclass_fields__},
+                   gun_tcp=self._store["gun_tcp"], open_lead_mm=self._store["open_lead_mm"],
+                   close_lead_mm=self._store["close_lead_mm"], check=None if self.check is None else
+                   {k_: v for k_, v in self.check.items() if k_ != "key"},
+                   verify=s.get("verify"), commands=len(s["cmds"]), reached_cmd=k,
+                   reached_wp=s["cmds"][k]["wp"] if k >= 0 else -1, stripe_wp=s.get("stripe_wp"),
+                   valve=[list(f) for f in s.get("fired", [])], finished=bool(s.get("finished")),
+                   elapsed_s=round(time.monotonic() - s["t0"], 1), updated_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+        try:
+            with open(self._journal, "w", encoding="utf-8") as f:
+                json.dump(rec, f, indent=1, ensure_ascii=False, default=str)
+        except OSError:
+            pass
 
     def route_done_text(self, job: dict) -> str:
         if job.get("kind") != "paint":
@@ -453,6 +792,7 @@ class PaintProcess(Process):
         j, p = self._job, self._planning
         run = None if r is None else dict(air=r["air"], away=r["away"], done=r["cur"], total=len(r["cmds"]),
                                           paused=r["held"], prompt=r["prompt"], valve=bool(r["valve_want"]),
+                                          verifying=bool(r.get("pre")), verify=r.get("verify"),
                                           elapsed_s=round(time.monotonic() - r["t0"]))
         chk = None
         if self.check is not None:
@@ -464,8 +804,12 @@ class PaintProcess(Process):
             checking=None if j is None else dict(done=j["done"], total=j["total"],
                                                  pct=round(100 * j["done"] / j["total"]) if j["total"] else 0),
             check=chk, run=run, speed_pct=self._speed_pct,
+            resume=None if self._progress is None or self.plan is None or self._progress["plan"] != id(self.plan)
+            or r is not None or self._progress["wp"] <= 0 else dict(wp=self._progress["wp"], total=len(self.plan.waypoints),
+                                                                    air=self._progress["air"], away=self._progress["away"]),
             gun_tcp=self._store["gun_tcp"], open_lead_mm=self._store["open_lead_mm"],
             close_lead_mm=self._store["close_lead_mm"], io_mode=self._store["io_mode"],
             settings=dict(standoff=s.standoff_mm, fan=s.fan_width_mm, overlap=s.overlap, speed=s.speed_mm_s,
                           flow=s.flow_ml_min, film_um=round(s.wet_film_um(), 1)),
-            scans=[x.get("name") for x in store.list_scans(10) if x.get("model")]))
+            scans=[dict(name=x.get("name"), at=_scan_time(x.get("name") or ""), mesh=bool(x.get("mesh")))
+                   for x in store.list_scans(10) if x.get("model")]))

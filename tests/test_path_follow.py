@@ -60,6 +60,26 @@ class Clip(unittest.TestCase):
         self.assertGreaterEqual(st.get("cut", 0) + st.get("dropped", 0), 1)
 
 
+    def test_what_is_left_for_hands_is_counted(self):
+        from rawshan.processes.plaster.process import reach_summary
+        t = traj()
+        t["pitch_mm"] = 42.0
+        t["passes"][0]["strokes"][0]["pts"] = [[-300.0, 8.0, 1.0], [0.0, 8.0, 1.0]]
+        t["passes"][0]["strokes"][1]["pts"] = [[40.0, 8.0, 1.0], [250.0, 8.0, 1.0]]
+        full = PF.camera_route(traj(), FLANGE0, T_FC)
+        lo = np.array([min(p[0][0] for p in full) + 150.0, -1e4, -1e4])
+        st = {}
+        PF.camera_route(t, FLANGE0, T_FC, clip_box=(lo, np.array([1e4] * 3)), stats=st)
+        self.assertAlmostEqual(st["total_mm"], 510.0)
+        miss = st["missed"]
+        self.assertTrue(miss)
+        self.assertTrue(all(m[1] >= -300.0 - 1e-6 and m[2] <= 0.0 + 1e-6 for m in miss))   # only the left stroke's end
+        r = reach_summary(st, t)
+        self.assertAlmostEqual(r["robot_m2"] + r["missed_m2"], 510.0 * 42.0 / 1e6, delta=1e-3)
+        self.assertGreater(r["missed_l"], 0.0)
+        self.assertLess(r["robot_pct"], 100.0)
+
+
 class IkTrim(unittest.TestCase):
     def test_a_stroke_is_trimmed_to_its_part_away_from_the_singularity(self):
         # J5 falls with X: below 10 deg (red) where the flange X < -250
