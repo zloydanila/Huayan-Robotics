@@ -13,6 +13,10 @@ the camera's ends along an arc). Every view is tried with the camera turned abou
 smallest wrist turn; the long side of the camera level, bracket up or down) and the first safe one is taken:
 low side views need the camera lying flat, its corner would hit the table otherwise. Moves between views go
 up to a safe height, over, and down (transit()) when the straight way is not safe.
+Low walls (a 4-6 cm wall next to the table, the edge of a hood; 2026-12-05): level and 45 deg views of them
+bring the camera body within table_gap_mm of the table, so a low patch also gets steep views (60 deg down),
+a lower bar for the gain and a third try; the score's rays are dense enough to see such a thin strip.
+Simulator coverage per face: experiments/object_scan/coverage.py.
 What this does NOT protect against: things beside the part that the camera never saw (the Ferret sees
 17-34 cm only) -- keep the table around the part clear, start with low speed, STOP at hand.
 """
@@ -37,7 +41,9 @@ class Settings:
     min_range_mm: float = 170.0       # Ferret depth: nothing closer ...
     max_range_mm: float = 310.0       # ... nor farther than is believed (31-34 cm: islands 1-3 cm off, 02.12)
     cluster_mm: float = 60.0          # frontier patches
-    rays: tuple = (16, 10)            # rays per candidate for the score
+    rays: tuple = (32, 20)            # rays per candidate for the score (16 x 10 until 05.12: ~2 cm apart at 26 cm,
+                                      # a 5 cm wall seen at 45 deg got 1-2 rows of them -- too few to be worth a view)
+    min_gain_low: int = 6             # ... at a low patch (LOW_PATCH_MM): a 4-6 cm wall has few voxels to show
     table_gap_mm: float = 100.0       # air between anything on the flange (camera body, bracket, wrist) and the table
                                       # (60 -> 100 on 02.12: the robot's CV camera under ours is not in the body model)
     part_gap_mm: float = 60.0         # ... and the part as seen so far
@@ -58,6 +64,12 @@ ROLL_KEEP_MM = 15.0     # the smallest wrist turn is kept unless another turn is
 # ones, ~63 deg, tried 02.12 for reach: in the simulation they only added views -- 31 -> 60 on the box)
 _DIRS = [np.array(d, dtype=float) / np.linalg.norm(d) for d in itertools.product((-1, 0, 1), repeat=3)
          if any(d) and d[2] >= 0]
+# ... and for a LOW patch (a wall next to the table, e.g. the 5 cm edge of a hood) also 8 steep ones, 60 deg
+# down: level and 45 deg views of it bring the camera body within table_gap_mm of the table, and the steep one
+# also keeps the camera farther from the robot's base (reach) for the wall facing the robot
+LOW_PATCH_MM = 90.0     # a frontier patch this low above the table is "low"
+LOW_TRIES = 3           # ... its voxels get a third try (frontier()), others are given up after two
+_STEEP = [np.array([math.cos(a) * 0.5, math.sin(a) * 0.5, math.sqrt(3) / 2]) for a in np.radians(np.arange(0, 360, 45))]
 
 
 @dataclass
@@ -128,7 +140,8 @@ class Planner:
         views = []
         self.n_unreachable = 0
         for ctr, o, _n in self.patches(frontier):
-            for d in _DIRS:
+            low = TBL.height(self.m.table, ctr) < LOW_PATCH_MM
+            for d in (_DIRS + _STEEP) if low else _DIRS:
                 if float(d @ o) < -0.2:                       # look at a patch from its open side
                     continue
                 off = s.standoff_mm
@@ -143,7 +156,7 @@ class Planner:
                     self.n_unreachable += 1                   # safe, but the arm cannot get there (IK said no)
                     continue
                 tg = g.visible(rolls[0], rays, s.min_range_mm, s.max_range_mm, frontier)
-                if len(tg) < s.min_gain:
+                if len(tg) < (s.min_gain_low if low else s.min_gain):
                     continue
                 move = float(np.linalg.norm(pos - cur_c))
                 score = len(tg) / (1.0 + move / s.move_mm_cost)
@@ -232,7 +245,11 @@ class Planner:
     def frontier(self):
         """Unknown space at THE part + its voxels seen only once (one more look: real or a phantom)."""
         g = self.m.grid
-        f = g.frontier(part=self.m.main_mask)
+        f = g.frontier(part=self.m.main_mask, max_tries=LOW_TRIES)
+        k = np.flatnonzero((f & (g.tries >= 2)).reshape(-1))     # given up after 2 tries -- except low by the
+        if len(k):                                               # table: the steep views of it come late
+            h = TBL.height(self.m.table, g.center(np.array(np.unravel_index(k, f.shape)).T))
+            f.reshape(-1)[k[h >= LOW_PATCH_MM]] = False
         if self.m.tentative_mask is not None:
             f |= self.m.tentative_mask & (g.tries < 1)          # one more look is enough to confirm
         return f

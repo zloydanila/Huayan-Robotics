@@ -84,6 +84,7 @@ rawshan/                      ← корень репозитория
 │   │                         live_scanner (ICP/TSDF)
 │   ├── elfin/                пробы руки, QuickLink, IK, ql.py
 │   ├── paint/                spray_plan.py — траектория распыления по скану (или --sim) → json + картинка
+│   ├── object_scan/          coverage.py — покрытие скана детали в симуляторе по граням (верх, стенки, низ у стола)
 │   ├── milling/              ucs_try.py — UCS на контроллере против нашего расчёта (рука не двигается);
 │   │                         gcode_preview.py — G-code → итог + 3D-страница; samples/ — примеры .nc
 │   └── wall_scan/            скан стены без веба (run_wall_scan), офлайн-пересшивка, сравнение сканов,
