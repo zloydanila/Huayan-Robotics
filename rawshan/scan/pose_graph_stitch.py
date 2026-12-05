@@ -68,7 +68,6 @@ combined here:
    _log_overlap_depth_diagnostics() set the scale for that tolerance).
 """
 import logging
-import multiprocessing
 from dataclasses import dataclass
 from typing import Optional
 
@@ -674,7 +673,8 @@ def stitch_serpentine_grid_parallel(clouds: list, poses_mm: list, rows: int, col
     ]
 
     results_by_pair = {}
-    # spawn, as on Windows and macOS: Linux's default fork copies Open3D's threads and can hang
+    import multiprocessing
+    # spawn, as on Windows always: a forked worker (Linux default) can hang on Open3D's threads
     with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers,
                                                 mp_context=multiprocessing.get_context("spawn")) as pool:
         for (source, target, transformation, information, is_loop_closure) in pool.map(_register_pair_worker, tasks):

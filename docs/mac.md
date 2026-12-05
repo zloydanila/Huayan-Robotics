@@ -39,6 +39,9 @@ Apple Silicon (M1–M4) или Intel, **macOS 13 и новее**. Windows-ноу
 `setup_mac.sh`. Если Finder не даёт открыть файл («не удалось проверить разработчика») — правый клик →
 Открыть, один раз.
 
+Симуляция без робота и камеры (`docs/simulation.md`): `./Rawshan.command --sim` (или `--sim <сцена>`) — как
+`Rawshan-sim.cmd` на Windows.
+
 Остальные программы — тем же окружением:
 ```bash
 .venv-mac/bin/python apps/web/server.py --no-robot

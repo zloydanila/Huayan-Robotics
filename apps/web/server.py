@@ -38,6 +38,23 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+SIM_SCENES = ("wall", "box", "hood", "step", "panel")      # = rawshan.station.sim.SCENES (tests/test_sim.py checks)
+
+
+def _sim_from_argv(argv) -> str:
+    """--sim [scene] read BEFORE the package is imported: rawshan.core.paths picks data/sim/ from RAWSHAN_SIM."""
+    for i, a in enumerate(argv):
+        if a == "--sim":
+            nxt = argv[i + 1] if i + 1 < len(argv) else ""
+            return nxt if nxt and not nxt.startswith("-") else "wall"
+        if a.startswith("--sim="):
+            return a.split("=", 1)[1] or "wall"
+    return ""
+
+
+if __name__ == "__main__" and _sim_from_argv(sys.argv[1:]):
+    os.environ["RAWSHAN_SIM"] = _sim_from_argv(sys.argv[1:])
+
 from rawshan.core import paths as _paths  # noqa: E402
 from rawshan.processes import registry as _processes  # noqa: E402  (light: no camera / arm SDK)
 
@@ -170,17 +187,19 @@ async def start_forwarders(host: str, ports) -> list:
 
 # --- HTTP app -----------------------------------------------------------------
 
-def create_app(controller: str, with_robot: bool = True) -> FastAPI:
+def create_app(controller: str, with_robot: bool = True, sim: str = "") -> FastAPI:
+    """sim: a scene of the station SIMULATION (rawshan/station/sim) -- no controller, no robot, no camera:
+    /ui/ is our own page with the panel, the pendant's passthrough is off."""
     upstream = f"http://{controller}"
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.client = httpx.AsyncClient(base_url=upstream, timeout=20.0, follow_redirects=False)
-        app.state.forwarders = await start_forwarders(controller, FORWARD_PORTS)
+        app.state.forwarders = [] if sim else await start_forwarders(controller, FORWARD_PORTS)
         app.state.service = None
         if with_robot:
             from rawshan.station.service import RawshanService  # heavy imports (camera SDK, Open3D) only when needed
-            app.state.service = RawshanService(host=controller)
+            app.state.service = RawshanService(host=controller, sim=sim or None)
             app.state.service.start()
         yield
         if app.state.service is not None:
@@ -363,6 +382,8 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
     @app.get("/ui/")
     @app.get("/ui/index.html")
     async def ui_index(request: Request):
+        if sim:
+            return HTMLResponse(sim_page(sim), headers={"Cache-Control": "no-store"})
         try:
             r = await request.app.state.client.get("/dist/")
         except httpx.HTTPError as e:
@@ -385,18 +406,55 @@ def create_app(controller: str, with_robot: bool = True) -> FastAPI:
     return app
 
 
+SIM_PAGE = """<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8"><title>Rawshan -- симуляция</title>
+<style>
+  body { margin: 0; background: #1b1e24; color: #ddd; font-family: sans-serif; }
+  .nav-wrap { display: flex; gap: 6px; padding: 6px 10px; background: #23272f; border-bottom: 2px solid #e0a030; }
+  .nav-wrap .row { display: flex; gap: 6px; align-items: center; }
+  .nav-wrap .tile { padding: 8px 14px; background: #2d323c; border-radius: 4px; cursor: default; }
+  .sim-badge { margin-left: auto; color: #e0a030; font-weight: bold; align-self: center; }
+</style></head>
+<body>
+<div class="nav-wrap"><div class="row">
+  <div class="tile"><span>Готовность</span></div>
+  <div class="tile"><span>HRApp</span></div>
+  <div class="tile"><span>Движение</span></div>
+  <div class="tile"><span>Симуляция</span></div>
+</div><div class="sim-badge">СИМУЛЯЦИЯ: сцена «__SCENE__», робота и камеры нет</div></div>
+__PANEL__
+</body></html>
+"""
+
+
+def sim_page(scene: str) -> str:
+    """/ui/ of the simulation: no pendant -- a stand-in tile row the panel puts its tile into."""
+    return SIM_PAGE.replace("__SCENE__", scene).replace("__PANEL__", inject_tag())
+
+
 def main():
     ap = argparse.ArgumentParser(description="Rawshan web: Huayan pendant + Rawshan panel")
     ap.add_argument("--controller", default=CONTROLLER_HOST)
     ap.add_argument("--port", type=int, default=HTTP_PORT)
     ap.add_argument("--no-robot", action="store_true", help="только пульт через /ui, без сервиса робота и камеры")
+    ap.add_argument("--sim", nargs="?", const="wall", default="", metavar="СЦЕНА",
+                    help="симуляция станции без робота и камеры: wall (стена, по умолчанию) | box | hood | step | panel "
+                         "(деталь на столе). Данные и калибровки -- в data/sim/")
     args = ap.parse_args()
+    if args.sim:
+        if args.sim not in SIM_SCENES:
+            ap.error(f"сцена {args.sim!r}: одна из {', '.join(SIM_SCENES)}")
+        if _paths.SIM != args.sim:              # set at the top of this file, before the package was imported
+            ap.error("--sim: сцена не дошла до rawshan.core.paths -- запускайте apps/web/server.py напрямую")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
                         datefmt="%H:%M:%S")
-    from rawshan.core.migrate import migrate_old_layout
-    migrate_old_layout()        # this computer's scans/calibrations from modules/... -> data/, calib/ (once)
-    print(f"Rawshan web: open http://localhost:{args.port}/ui/  (controller {args.controller})")
-    uvicorn.run(create_app(args.controller, with_robot=not args.no_robot), host="0.0.0.0", port=args.port,
+    if not args.sim:
+        from rawshan.core.migrate import migrate_old_layout
+        migrate_old_layout()    # this computer's scans/calibrations from modules/... -> data/, calib/ (once)
+    print(f"Rawshan web: open http://localhost:{args.port}/ui/  " +
+          (f"(СИМУЛЯЦИЯ, сцена {args.sim})" if args.sim else f"(controller {args.controller})"))
+    uvicorn.run(create_app(args.controller, with_robot=not args.no_robot, sim=args.sim), host="0.0.0.0",
+                port=args.port,
                 log_level="warning")
 
 

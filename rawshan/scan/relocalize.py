@@ -44,7 +44,7 @@ def mm_to_m(T):
 def frame_cloud(depth_mm, color_bgr, ir_gray, intr: dict) -> o3d.geometry.PointCloud:
     """One capture -> point cloud (m, depth camera frame), the same processing as a scan frame."""
     from rawshan.hw.camera.frame_processing import process_capture
-    from rawshan.hw.camera.ferret_camera import Intrinsics
+    from rawshan.hw.camera.intrinsics import Intrinsics
     from rawshan.hw.camera.depth_pattern import apply_pattern
     from rawshan.hw.camera.camera_color import fix_color
     keys = ("width", "height", "fx", "fy", "cx", "cy")

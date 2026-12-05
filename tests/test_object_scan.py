@@ -292,7 +292,7 @@ class _SimCam:
     """The station's camera, seeing the simulated world from the fake arm's pose."""
 
     def __init__(self, arm, world):
-        from rawshan.hw.camera.ferret_camera import Intrinsics
+        from rawshan.hw.camera.intrinsics import Intrinsics
         from rawshan.scan.object.sim import SIM_INTR
         self.arm, self.world = arm, world
         self.intrinsics = Intrinsics(**SIM_INTR)
