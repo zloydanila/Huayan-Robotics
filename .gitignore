@@ -45,3 +45,7 @@ Thumbs.db
 # Editors
 .vscode/
 .idea/
+
+# macOS / Linux: own environment and the Orbbec SDK build (setup_mac.sh), per machine
+.venv-mac/
+build/

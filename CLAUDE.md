@@ -88,6 +88,7 @@ rawshan/                      ← корень репозитория
 │   ├── elfin/                пробы руки, QuickLink, IK, ql.py
 │   ├── sim/                  run_cycle.py — целый цикл (plaster | paint) в симуляции + отчёт
 │   ├── paint/                spray_plan.py — траектория распыления по скану (или --sim) → json + картинка
+│   ├── object_scan/          coverage.py — покрытие скана детали в симуляторе по граням (верх, стенки, низ у стола)
 │   ├── milling/              ucs_try.py — UCS на контроллере против нашего расчёта (рука не двигается);
 │   │                         gcode_preview.py — G-code → итог + 3D-страница; samples/ — примеры .nc
 │   └── wall_scan/            скан стены без веба (run_wall_scan), офлайн-пересшивка, сравнение сканов,
@@ -180,6 +181,13 @@ SDK, вендорные XU-команды активации проектора,
   3.12 x64: реестр PEP 514, `C:\Python312`, `%LOCALAPPDATA%\Programs\Python\Python312`);
   `Rawshan.cmd` вызывает его сам, если `.venv` не стартует. Python нужен именно x64
   (`win-amd64`) — пакеты в `.venv` собраны под него; на ARM64-Windows работает через эмуляцию.
+- **macOS** (2026-12-05, `docs/mac.md`): Windows-`.venv` на Mac не работает, там своё окружение
+  `.venv-mac` (не в git) — его делает `setup_mac.sh` (Homebrew python@3.12/cmake/libusb,
+  `requirements-mac.txt`, сборка `vendor/orbbec-sdk` в `build/orbbec-sdk` и подмена `libOrbbecSDK` в
+  `pyorbbecsdk`, расширения форка + патч `libob_frame_processor.dylib` скриптом
+  `setup/mac/patch_frameprocessor.py`: x86_64 — те же байты `08 08 09 08`, arm64 — `movk wN,#0x809,lsl#16`
+  → `#0x69c`, затем `codesign -s -`). Запуск — `Rawshan.command` (`--sudo`, если macOS не отдаёт камеру).
+  Тот же скрипт работает на Linux. Новый пакет в Windows-`.venv` → добавить и в `requirements-mac.txt`.
 - Всё запускается из корня репо одним venv: `.\.venv\Scripts\python.exe apps\web\server.py`,
   `.\.venv\Scripts\python.exe experiments\wall_scan\run_wall_scan.py`,
   `.\.venv\Scripts\python.exe -m rawshan.calib.collect` (модули пакета с `main()` — через `-m`).

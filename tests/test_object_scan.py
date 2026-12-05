@@ -180,6 +180,27 @@ class Exploration(unittest.TestCase):
         self.assertEqual(self.job.result["shots"], self.job.shots)
 
 
+class LowWalls(unittest.TestCase):
+    """2026-12-05: walls 4-6 cm high next to the table (the edge of a hood) were barely scanned -- level and
+    45 deg views of them bring the camera body within 10 cm of the table, the side facing the robot is out of
+    reach, and the score's rays were too sparse to see a strip that thin. The painting planner skipped them."""
+
+    def test_the_low_walls_of_a_hood_are_covered_and_the_moves_stay_clear(self):
+        from rawshan.scan.object.job import ObjectScanJob
+        from rawshan.scan.object.sim import SimWorld, SimIO
+        world = SimWorld.hood_on_table()
+        io = SimIO(world)
+        start = io.pose()
+        job = _run(ObjectScanJob(io, world.table, io.T_flange_depth, tempfile.mkdtemp(prefix="rawshan_obj_")))
+        truth, ok = _coverage(world, job.model.pts)
+        for name, sel in (("x-", truth[:, 0] < 325), ("x+", truth[:, 0] > 775),
+                          ("y-", truth[:, 1] < -155), ("y+", truth[:, 1] > 155)):
+            self.assertGreater(ok[sel].mean(), 0.75, name)       # was 5-75 % (x- 5 %)
+        d, z = _clearance(world, io, start)
+        self.assertGreater(d, 50.0)
+        self.assertGreater(z, 95.0)
+
+
 class Unreachable(unittest.TestCase):
     def test_a_view_the_arm_cannot_reach_is_retried_turned_about_the_axis(self):
         """2026-12-02 on the robot: views refused by the IK were remembered whatever the turn about the camera

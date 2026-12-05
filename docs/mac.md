@@ -1,0 +1,96 @@
+# Rawshan на Mac
+
+Вся программа (веб-панель, рука Elfin, камера CR-Scan Ferret, скан, процессы) запускается на macOS —
+Apple Silicon (M1–M4) или Intel, **macOS 13 и новее**. Windows-ноутбук и его `.venv` при этом не нужны.
+
+## Установка (один раз, ~10–15 минут)
+
+1. Поставить **Homebrew**, если его нет: команда с https://brew.sh в Терминале.
+2. Склонировать репозиторий (как на Windows):
+   ```bash
+   git clone git@github.com:zloydanila/Huayan-Robotics.git rawshan
+   cd rawshan
+   git checkout claude/rawshan-dev
+   ```
+   `git lfs pull` на Mac не нужен: LFS-файл там один — `Open3D.dll` Windows-окружения.
+3. Запустить:
+   ```bash
+   ./setup_mac.sh
+   ```
+   Скрипт сам:
+   - ставит через Homebrew `python@3.12`, `cmake`, `libusb` (просит Xcode Command Line Tools, если их нет);
+   - создаёт **`.venv-mac`** (не в git) с пакетами из `requirements-mac.txt` — те же версии, что в
+     Windows-`.venv`;
+   - **собирает Orbbec SDK из `vendor/orbbec-sdk`** (наш форк 2.10.6 с `FerretDevice`) под этот Mac и
+     кладёт его в `pyorbbecsdk` вместо оригинального — на Windows ту же роль играет пропатченный
+     `OrbbecSDK.dll`;
+   - кладёт расширения форка под macOS и **патчит `libob_frame_processor.dylib`** (библиотека глубины,
+     закрытая): Ferret вписывается вместо Gemini 210 — в x86_64-половине те же 4 байта, что в DLL, в
+     arm64-половине — инструкция `movk` (6 мест, см. `setup/mac/patch_frameprocessor.py`); после патча
+     библиотека подписывается заново (`codesign -s -`), иначе macOS её не загрузит;
+   - в конце пишет версию SDK (**должна быть 2.10.6**) и список камер.
+
+После `git pull`, если менялся `vendor/orbbec-sdk`: `./setup_mac.sh --rebuild`.
+
+## Запуск
+
+Двойной клик по **`Rawshan.command`** в Finder (или `./Rawshan.command` в Терминале) — как `Rawshan.cmd`
+на Windows: поднимает сервер и открывает http://localhost:8000/ui/. При первом запуске сам вызывает
+`setup_mac.sh`. Если Finder не даёт открыть файл («не удалось проверить разработчика») — правый клик →
+Открыть, один раз.
+
+Остальные программы — тем же окружением:
+```bash
+.venv-mac/bin/python apps/web/server.py --no-robot
+.venv-mac/bin/python experiments/wall_scan/run_wall_scan.py
+.venv-mac/bin/python -m rawshan.calib.collect
+.venv-mac/bin/python -m unittest discover -s tests
+```
+(в старых записях и докстрингах это `.\.venv\Scripts\python.exe ...` — на Mac то же самое через
+`.venv-mac/bin/python`, пути через `/`).
+
+## Сеть к роботу
+
+Как на Windows: кабель Ethernet к контроллеру, у Mac статический адрес **192.168.157.3 / 255.255.255.0**
+(Системные настройки → Сеть → адаптер Ethernet/USB-Ethernet → Подробнее → TCP/IP → Вручную).
+Контроллер — 192.168.157.2. Порты 8000, 7001, 9999, 9977 на Mac свободны (AirPlay занимает 5000 и 7000,
+не наши). Если macOS спросит «разрешить входящие подключения для python» — разрешить.
+
+## Камера
+
+- Ferret — только в **USB 3** (порт Mac или хаб/переходник USB-C с USB 3; синий разъём кабеля).
+- Проверка без сервера:
+  ```bash
+  .venv-mac/bin/python -c "import pyorbbecsdk as ob; d=ob.Context().query_devices(); print(d.get_count(), d.get_device_by_index(0).get_device_info().get_name() if d.get_count() else '')"
+  ```
+  Должно быть `1 CR-Scan Ferret`.
+
+### Камера не находится / Permission denied
+
+macOS отдаёт USB-камеру программе через libusb не всегда: системный драйвер UVC может держать
+устройство. Orbbec для этого случая пишет запускать с правами администратора
+([FAQ pyorbbecsdk](https://orbbec.github.io/pyorbbecsdk/source/7_FAQ/FAQ.html), раздел «Permission denied on macOS»).
+По порядку:
+1. Переподключить камеру, проверить командой выше.
+2. Системные настройки → Конфиденциальность → **Камера**: включить Терминал (при первом обращении macOS
+   спрашивает сам).
+3. Запустить с правами: `./Rawshan.command --sudo` (спросит пароль Mac). Файлы, которые сервер при этом
+   запишет (`data/`, `calib/`), после остановки возвращаются вашему пользователю.
+
+## Что на Mac иначе, чем на Windows
+
+| | Windows | Mac |
+|---|---|---|
+| окружение | `.venv` в git (готовые DLL) | `.venv-mac`, собирается `setup_mac.sh` |
+| SDK камеры | пропатченный `OrbbecSDK.dll` из форка | тот же форк, собран на месте (`build/orbbec-sdk/`, не в git) |
+| библиотека глубины | `ob_frame_processor.dll`, патч 6×4 байта | `libob_frame_processor.dylib`, патч 6 мест в каждой половине + подпись |
+| запуск | `Rawshan.cmd` | `Rawshan.command` |
+| «ноутбук от батареи» | GetSystemPowerStatus | psutil (работает везде) |
+
+`pose_graph_stitch_gpu.py` (CUDA) на Mac не работает — CUDA на Mac нет; основной сшиватель — CPU,
+он и используется по умолчанию.
+
+## Вернуть оригинальный SDK Orbbec
+
+Оригинальные файлы колеса лежат в `.venv-mac/lib/python3.12/site-packages/pyorbbecsdk/orbbec_wheel_orig/`.
+Проще всего: `rm -rf .venv-mac build` и снова `./setup_mac.sh`.

@@ -1,0 +1,17 @@
+# Rawshan on macOS (and Linux): what setup_mac.sh installs into .venv-mac.
+# Same versions as the Windows .venv in git (.venv/Lib/site-packages/*.dist-info).
+# pyorbbecsdk2 comes as Orbbec's wheel; setup_mac.sh then swaps its libOrbbecSDK for our build with
+# the CR-Scan Ferret (vendor/orbbec-sdk) -- the same thing the patched DLLs do in the Windows .venv.
+numpy==2.5.4
+opencv-python==5.0.0.93
+open3d==0.20.0
+pyorbbecsdk2==2.1.2
+ahrs==0.4.0
+fastapi==0.162.5
+uvicorn==0.54.0
+websockets==17.4
+httpx==0.28.1
+matplotlib==3.11.2
+reportlab==5.1.0
+pypdf==6.21.4
+psutil==7.2.2
