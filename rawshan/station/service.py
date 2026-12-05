@@ -37,8 +37,6 @@ import cv2
 import numpy as np
 
 from rawshan.core import paths as _paths  # noqa: E402
-from pyorbbecsdk import OBDepthPrecisionLevel  # noqa: E402
-from rawshan.hw.camera.ferret_camera import FerretCamera  # noqa: E402
 from rawshan.hw.arm.elfin_arm import ElfinArm, ElfinError  # noqa: E402
 from rawshan.hw.arm.modbus_bridge import ModbusBridge  # noqa: E402
 from rawshan.hw.tool.quicklink import QuickLink  # noqa: E402
@@ -168,15 +166,23 @@ OBJECT_SCAN_COMMANDS = {"object_table", "object_scan"}
 
 
 class RawshanService:
-    def __init__(self, host: str = ELFIN_HOST, port: int = ELFIN_PORT):
+    def __init__(self, host: str = ELFIN_HOST, port: int = ELFIN_PORT, sim: Optional[str] = None,
+                 sim_any_dirs: bool = False):
+        """sim: a scene of the SIMULATION (rawshan/station/sim: wall | box | hood | step | panel) -- "connect" brings up
+        the simulated arm and camera instead of the robot. Only with RAWSHAN_SIM set (rawshan.core.paths then
+        keeps everything in data/sim/), unless sim_any_dirs (tests: they point the files to a temp folder)."""
+        if sim and not _paths.SIM and not sim_any_dirs:
+            raise RuntimeError("симуляция только с RAWSHAN_SIM (apps/web/server.py --sim): иначе она писала бы "
+                               "в калибровки и сканы робота")
         self.host, self.port = host, port
+        self.sim = sim or None
         self._cmds: "queue.Queue[tuple]" = queue.Queue()
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._running = False
 
         self.arm: Optional[ElfinArm] = None
-        self.cam: Optional[FerretCamera] = None
+        self.cam = None                   # FerretCamera (or the simulation's camera)
         self.controller = StandoffController()
         self.wall_cal = WallAxisCalibrator()
         self.safety = SafetyMonitor()
@@ -511,7 +517,7 @@ class RawshanService:
         c, wc = self.controller, self.wall_cal
         cal = c.calibration
         snap = dict(
-            status=self._status, error=self._error,
+            status=self._status, error=self._error, sim=self.sim,
             instruction=self._instruction().replace("\n", " "),
             distance_mm=None if dist_mm is None else round(float(dist_mm), 1),
             target_mm=c.target_mm,
@@ -2049,6 +2055,44 @@ class RawshanService:
 
     # --- commands --------------------------------------------------------------
 
+    def _connect_robot(self):
+        """The real camera, arm and QuickLink."""
+        self._msg("Подключение камеры...")
+        from pyorbbecsdk import OBDepthPrecisionLevel   # the camera SDK: only on the robot's computer
+        from rawshan.hw.camera.ferret_camera import FerretCamera
+        try:
+            self.cam = FerretCamera(depth_precision=OBDepthPrecisionLevel.ZERO_POINT_ZERO_FIVE_MM)
+        except RuntimeError as e:
+            if "No matching stream profile" in str(e):
+                raise RuntimeError("камера подключена через USB 2.0 -- переткните её в синий порт USB 3.0 "
+                                   "(без хабов и удлинителей)") from e
+            if "No Ferret" in str(e):
+                raise RuntimeError("камера не найдена -- проверьте USB-кабель") from e
+            raise
+        self._msg(f"Камера: {self.cam.device_name()}")
+        self._msg(f"Подключение к Elfin {self.host}:{self.port}...")
+        try:
+            self.arm = ElfinArm(self.host, self.port)
+        except ElfinError as e:
+            if "39503" not in str(e):
+                raise
+            # The controller dropped the session right after connect -- seen right after a previous
+            # session was closed; give it a moment and try once more.
+            self._msg("Контроллер оборвал подключение, повтор через 3 с...", "warn")
+            time.sleep(3.0)
+            self.arm = ElfinArm(self.host, self.port)
+        self._msg("Робот подключён (рука стоит)")
+        self._ql, self._ql_state, self._ql_next = QuickLink(ModbusBridge(self.arm)), None, 0.0
+
+    def _connect_sim(self):
+        """SIMULATION (rawshan/station/sim): the arm, camera and QuickLink are simulated, all else is the station."""
+        from rawshan.station import sim as SIMU
+        self._msg(f"СИМУЛЯЦИЯ, сцена «{self.sim}»: робота и камеры нет, рука и камера поддельные. Данные и "
+                  "калибровки -- отдельно, в data/sim/", "warn")
+        self.arm, self.cam, self._ql = SIMU.make_hardware(self.sim, msg=self._msg)
+        self._ql_state, self._ql_next = None, 0.0
+        self._msg(f"Камера: {self.cam.device_name()}")
+
     def _cmd_connect(self):
         if self._status in ("ready", "connecting", "warming"):
             return
@@ -2056,30 +2100,10 @@ class RawshanService:
         self._update_snapshot(None, None, "")
         try:
             # Camera FIRST: if it isn't usable there's no point bringing the arm up (and down again).
-            self._msg("Подключение камеры...")
-            try:
-                self.cam = FerretCamera(depth_precision=OBDepthPrecisionLevel.ZERO_POINT_ZERO_FIVE_MM)
-            except RuntimeError as e:
-                if "No matching stream profile" in str(e):
-                    raise RuntimeError("камера подключена через USB 2.0 -- переткните её в синий порт USB 3.0 "
-                                       "(без хабов и удлинителей)") from e
-                if "No Ferret" in str(e):
-                    raise RuntimeError("камера не найдена -- проверьте USB-кабель") from e
-                raise
-            self._msg(f"Камера: {self.cam.device_name()}")
-            self._msg(f"Подключение к Elfin {self.host}:{self.port}...")
-            try:
-                self.arm = ElfinArm(self.host, self.port)
-            except ElfinError as e:
-                if "39503" not in str(e):
-                    raise
-                # The controller dropped the session right after connect -- seen right after a previous
-                # session was closed; give it a moment and try once more.
-                self._msg("Контроллер оборвал подключение, повтор через 3 с...", "warn")
-                time.sleep(3.0)
-                self.arm = ElfinArm(self.host, self.port)
-            self._msg("Робот подключён (рука стоит)")
-            self._ql, self._ql_state, self._ql_next = QuickLink(ModbusBridge(self.arm)), None, 0.0
+            if self.sim:
+                self._connect_sim()
+            else:
+                self._connect_robot()
             try:
                 self._arm_tcp = self.arm.read_cur_tcp()
                 self._joint_limits = self.arm.read_joint_limits()
@@ -2102,10 +2126,13 @@ class RawshanService:
             self._update_snapshot(None, None, "")
             if self._pool is None:  # capture-processing workers: spawn now, not on the first scan frame
                 import concurrent.futures
-                self._pool = concurrent.futures.ProcessPoolExecutor(max_workers=PROCESS_WORKERS)
+                import multiprocessing
+                # spawn, as on Windows always: a forked worker (Linux default) can hang on Open3D's threads
+                self._pool = concurrent.futures.ProcessPoolExecutor(max_workers=PROCESS_WORKERS,
+                                                                    mp_context=multiprocessing.get_context("spawn"))
                 for _ in range(PROCESS_WORKERS):
                     self._pool.submit(_warm_up_worker)
-            t_end = time.time() + WARMUP_SECONDS
+            t_end = time.time() + (0.0 if self.sim else WARMUP_SECONDS)
             while time.time() < t_end:
                 self.cam.read(timeout_ms=500)
             self._status = "ready"

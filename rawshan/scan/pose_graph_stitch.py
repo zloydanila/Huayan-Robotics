@@ -673,7 +673,10 @@ def stitch_serpentine_grid_parallel(clouds: list, poses_mm: list, rows: int, col
     ]
 
     results_by_pair = {}
-    with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as pool:
+    import multiprocessing
+    # spawn, as on Windows always: a forked worker (Linux default) can hang on Open3D's threads
+    with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers,
+                                                mp_context=multiprocessing.get_context("spawn")) as pool:
         for (source, target, transformation, information, is_loop_closure) in pool.map(_register_pair_worker, tasks):
             results_by_pair[(source, target)] = Edge(
                 source=source, target=target, transformation=transformation,

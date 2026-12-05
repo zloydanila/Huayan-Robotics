@@ -22,8 +22,7 @@ import numpy as np
 import cv2
 import open3d as o3d
 
-from pyorbbecsdk import OBDepthPrecisionLevel
-from rawshan.hw.camera.ferret_camera import FerretCamera, Intrinsics
+from rawshan.hw.camera.intrinsics import Intrinsics
 
 
 def _reject_glitched_frames(depth_stack: np.ndarray, max_bad_fraction: float = 0.15,
@@ -59,7 +58,7 @@ def _reject_glitched_frames(depth_stack: np.ndarray, max_bad_fraction: float = 0
     return keep
 
 
-def average_depth_frames(cam: FerretCamera, n_frames: int, warmup_seconds: float = 8.0,
+def average_depth_frames(cam: "FerretCamera", n_frames: int, warmup_seconds: float = 8.0,
                           reject_glitches: bool = True):
     """Captures n_frames depth maps (camera assumed static) and averages them
     pixel-wise, ignoring invalid (0) pixels per-pixel rather than dragging the
@@ -294,6 +293,8 @@ def main():
     parser.add_argument("--no-ir-confidence", action="store_true", help="Don't drop pixels with weak/saturated IR")
     args = parser.parse_args()
 
+    from pyorbbecsdk import OBDepthPrecisionLevel
+    from rawshan.hw.camera.ferret_camera import FerretCamera
     with FerretCamera(depth_precision=OBDepthPrecisionLevel.ZERO_POINT_ZERO_FIVE_MM) as cam:
         print(f"Connected: {cam.device_name()}")
         print(f"Intrinsics: {cam.intrinsics}")

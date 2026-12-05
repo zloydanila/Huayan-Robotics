@@ -1905,6 +1905,7 @@
     $("rs-conn").textContent = scanBusy ? (s.scan.kind === "autocal" ? "автокалибровка" : s.scan.kind === "dry" ? "сухой прогон" :
       s.scan.kind === "object" ? "скан детали" : "скан") +
       " " + s.scan.done + "/" + s.scan.total : s.state === "FAULT" ? "ошибка удержания" : holding ? "удержание дистанции" : st;
+    if (s.sim) $("rs-conn").textContent = "СИМУЛЯЦИЯ (" + s.sim + ") · " + $("rs-conn").textContent;
     $("rs-connect").style.display = ready ? "none" : "";
     $("rs-battery").style.display = s.on_battery ? "" : "none";
     $("rs-connect").disabled = s.status === "connecting" || s.status === "warming";

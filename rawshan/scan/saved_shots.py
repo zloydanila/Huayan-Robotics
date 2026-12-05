@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 import open3d as o3d
 
-from rawshan.hw.camera.ferret_camera import Intrinsics
+from rawshan.hw.camera.intrinsics import Intrinsics
 from rawshan.hw.camera.frame_processing import process_capture
 
 

@@ -4,7 +4,6 @@ depth+color frames, aligned to the depth frame, as numpy arrays plus intrinsics.
 import math
 import threading
 import time
-from dataclasses import dataclass
 
 import numpy as np
 import cv2
@@ -13,32 +12,7 @@ from pyorbbecsdk import (
 )
 from ahrs.filters import Madgwick
 
-
-@dataclass
-class Intrinsics:
-    width: int
-    height: int
-    fx: float
-    fy: float
-    cx: float
-    cy: float
-
-
-@dataclass
-class ImuSample:
-    linear_acceleration: tuple  # (x, y, z), m/s^2
-    angular_velocity: tuple  # (x, y, z), rad/s
-    orientation: tuple  # (qx, qy, qz, qw), unit quaternion from Madgwick fusion
-
-
-@dataclass
-class RGBDFrame:
-    depth_mm: np.ndarray  # float32, HxW, millimetres (may carry sub-mm precision
-    # depending on FerretCamera's depth_precision setting), 0 = invalid
-    color_bgr: np.ndarray  # uint8, HxW x 3, aligned to depth's resolution
-    ir_gray: np.ndarray  # uint8, HxW, raw IR (structured-light pattern visible)
-    timestamp_us: int
-    imu: ImuSample | None = None  # latest accel/gyro sample available at read() time, if any
+from rawshan.hw.camera.intrinsics import Intrinsics, ImuSample, RGBDFrame  # noqa: F401  (they used to live here)
 
 
 def _find_profile(sensor, fmt=None, width=None, height=None, fps=None):

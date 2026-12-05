@@ -72,6 +72,9 @@ rawshan/                      ← корень репозитория
 │   │                  скана → ходы пистолета; модель плёнки), run (→ очередь MoveL + точки клапана), README
 │   └── station/    6  service.py — RawshanService: один поток владеет камерой и рукой; общее для всех
 │                      процессов + активный процесс (select_process). Процессы знает только через registry
+│       └── sim/       СИМУЛЯЦИЯ станции без робота и камеры (docs/simulation.md): SimArm (рука: SpeedL,
+│                      MoveL, очередь, ServoEsJ, DO бокса), SimCamera (картинка лучами по сцене + hand-eye),
+│                      world (сцены: стена штукатурки, деталь на столе), SimQuickLink
 ├── apps/web/                 веб-панель: server.py (FastAPI поверх пульта Huayan, общие маршруты) +
 │                             static/obj3d.js — 3D-просмотр сетки скана детали (three.js из vendor/) +
 │                             routes/<процесс>.py (маршруты процесса: plaster — план, стены, отчёт…) + static/
@@ -83,6 +86,7 @@ rawshan/                      ← корень репозитория
 │   ├── ferret/               точность камеры (отчёт PDF, рекомендуемая дистанция 260 мм), single_shot UI,
 │   │                         live_scanner (ICP/TSDF)
 │   ├── elfin/                пробы руки, QuickLink, IK, ql.py
+│   ├── sim/                  run_cycle.py — целый цикл (plaster | paint) в симуляции + отчёт
 │   ├── paint/                spray_plan.py — траектория распыления по скану (или --sim) → json + картинка
 │   ├── milling/              ucs_try.py — UCS на контроллере против нашего расчёта (рука не двигается);
 │   │                         gcode_preview.py — G-code → итог + 3D-страница; samples/ — примеры .nc
@@ -190,6 +194,13 @@ SDK, вендорные XU-команды активации проектора,
   сканом детали и запомненным столом — стоп, когда корпус в 10 см от стола. В `tests/fakes.py` стена вдоль +X
   при фланце rpy 0 не сходится с настоящей hand-eye — там `svc._jog_X = None`; джог над столом —
   `tests/test_object_jog.py`.
+- **Симуляция** (`rawshan/station/sim/`, `docs/simulation.md`): `apps\web\server.py --sim [wall|box|hood|step|panel]`
+  или `Rawshan-sim.cmd` — вся станция и панель без робота и камеры. Включается только явно: `RAWSHAN_SIM` →
+  `rawshan.core.paths` кладёт всё в `data/sim/` (свои `calib/`, `runs/`, `objects/`), калибровки и сканы робота
+  не трогает. IK там — шар 1,3 м, не настоящая кинематика Elfin. Поддельная рука тестов (`tests/fakes.py`
+  FakeArm) — это `SimArm`. Пакет грузится без `pyorbbecsdk` (SDK камеры импортируется только при настоящем
+  подключении; `Intrinsics`/`RGBDFrame` — в `hw/camera/intrinsics.py`). Пулы рабочих процессов — `spawn` везде
+  (на Linux `fork` зависал на потоках Open3D).
 - **Старая раскладка** (`modules/...`, `robot/`): веб-сервер при старте сам переносит данные
   компьютера в `data/` и `calib/` (`rawshan.core.migrate`, ничего не перезаписывает). Вручную:
   `.\.venv\Scripts\python.exe -m rawshan.core.migrate`.
