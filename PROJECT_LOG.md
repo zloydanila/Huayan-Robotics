@@ -1624,3 +1624,8 @@ MoveL/MoveC, поток ServoEsJ, вкладка «Демо») и пробное
   root — тогда `Rawshan.command --sudo` (FAQ Orbbec советует `sudo -E`); (2) на Linux/macOS SDK ходит к
   камере через libuvc, а не через Media Foundation, — исходный Linux-порт Ferret шёл другим путём (DaBaiA),
   путь G2 через libuvc ещё не пробовался. Если поток глубины не пойдёт — смотреть `Log/OrbbecSDK.log.txt`.
+- Два «только Windows» теста (`test_resume`, `test_scan_flow`) висели в облаке не из-за Windows: пулы
+  `ProcessPoolExecutor` на Linux по умолчанию делают fork, а копия процесса с потоками Open3D/фейковой станции
+  встаёт на «Waiting for background processing». Windows и macOS делают spawn. Теперь spawn задан явно (станция,
+  `pose_graph_stitch`, `run_wall_scan`, тесты) — оба теста в облаке проходят (114 и 101 с); остальные 39 модулей
+  тестов прошли в `.venv-mac`-окружении на Linux.

@@ -24,9 +24,9 @@
 
 - [ ] `git fetch`, `git checkout claude/rawshan-dev`, `git pull`.
 - [ ] Все тесты: `.\.venv\Scripts\python.exe -m unittest discover -s tests`.
-- [ ] **Два теста, которые в облаке (Linux) прогнать не удалось**, гонять обязательно на Windows:
-  - [ ] `.\.venv\Scripts\python.exe -m unittest tests.test_resume -v`
-  - [ ] `.\.venv\Scripts\python.exe -m unittest tests.test_scan_flow -v`
+- [ ] `test_resume` и `test_scan_flow` раньше в облаке (Linux) висели: пулы процессов там делались через fork. С 05.12
+  везде spawn (как на Windows и Mac), в облаке оба проходят; на Windows прогнать их всё равно (входят во «все тесты»).
+  На Mac то же самое: `.venv-mac/bin/python -m unittest discover -s tests` (`docs/mac.md`).
 - [ ] Известные «плавающие» тесты, которые падают и на master на медленной машине (если упадут только они, это не повод не ехать):
   `test_object_scan…Exploration.test_top_and_every_side_are_covered` (покрытие 0,84 при пороге 0,85) и
   `test_resume…test_stop_reconnect_and_continue` («resumed scan hung»). Если `test_resume` падает в **другом** месте, остановиться и разобраться.

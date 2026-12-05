@@ -317,6 +317,7 @@ class StationRunsIt(unittest.TestCase):
 
     def setUp(self):
         import concurrent.futures
+        import multiprocessing
         import fakes
         from rawshan.calib import to_base as TB
         from rawshan.scan.object import job as J, store
@@ -335,7 +336,7 @@ class StationRunsIt(unittest.TestCase):
         self.svc, self.arm = fakes.make_service(calibrated=True)
         self.arm.p[:] = SimIO(self.world, start_cam_pos=(550.0, 40.0, 360.0), look_at_pt=(550.0, 0.0, 80.0)).pose()  # over the part
         self.svc.cam = _SimCam(self.arm, self.world)
-        self.pool = self.svc._pool = concurrent.futures.ProcessPoolExecutor(max_workers=2)
+        self.pool = self.svc._pool = concurrent.futures.ProcessPoolExecutor(max_workers=2, mp_context=multiprocessing.get_context("spawn"))
 
     def tearDown(self):
         from rawshan.calib import to_base as TB

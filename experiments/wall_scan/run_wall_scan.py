@@ -33,6 +33,7 @@ Usage (from the repo root):
 """
 import argparse
 import concurrent.futures
+import multiprocessing
 import json
 import os
 import sys
@@ -373,7 +374,7 @@ def main():
         # Worker processes for capture processing -- started now so their
         # (slow, ~seconds on Windows) spawn happens while the operator is
         # still picking corners, not on the first capture.
-        pool = concurrent.futures.ProcessPoolExecutor(max_workers=PROCESS_WORKERS)
+        pool = concurrent.futures.ProcessPoolExecutor(max_workers=PROCESS_WORKERS, mp_context=multiprocessing.get_context("spawn"))
         for _ in range(PROCESS_WORKERS):
             pool.submit(_warm_up_worker)
         ci = cam.intrinsics

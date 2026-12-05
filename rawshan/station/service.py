@@ -2102,7 +2102,10 @@ class RawshanService:
             self._update_snapshot(None, None, "")
             if self._pool is None:  # capture-processing workers: spawn now, not on the first scan frame
                 import concurrent.futures
-                self._pool = concurrent.futures.ProcessPoolExecutor(max_workers=PROCESS_WORKERS)
+                import multiprocessing
+                # spawn, as on Windows and macOS: Linux's default fork copies Open3D/camera threads and hangs
+                self._pool = concurrent.futures.ProcessPoolExecutor(
+                    max_workers=PROCESS_WORKERS, mp_context=multiprocessing.get_context("spawn"))
                 for _ in range(PROCESS_WORKERS):
                     self._pool.submit(_warm_up_worker)
             t_end = time.time() + WARMUP_SECONDS

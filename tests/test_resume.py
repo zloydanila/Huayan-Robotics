@@ -1,6 +1,7 @@
 """Continue an interrupted scan: STOP after a few frames, lose the processing pool
 (like a reconnect), continue -> all frames, a finished map (~70 s)."""
 import concurrent.futures
+import multiprocessing
 import os
 import shutil
 import time
@@ -14,7 +15,7 @@ from test_scan_flow import press
 class ResumeScan(unittest.TestCase):
     def test_stop_reconnect_and_continue(self):
         svc, arm = fakes.make_service(calibrated=True)
-        pools = [concurrent.futures.ProcessPoolExecutor(max_workers=S.PROCESS_WORKERS)]
+        pools = [concurrent.futures.ProcessPoolExecutor(max_workers=S.PROCESS_WORKERS, mp_context=multiprocessing.get_context("spawn"))]
         svc._pool = pools[0]
         run_dir = None
         try:
@@ -42,7 +43,7 @@ class ResumeScan(unittest.TestCase):
 
             # "reconnect": the old worker pool dies with whatever it was still processing
             pools[0].shutdown(wait=False, cancel_futures=True)
-            pools.append(concurrent.futures.ProcessPoolExecutor(max_workers=S.PROCESS_WORKERS))
+            pools.append(concurrent.futures.ProcessPoolExecutor(max_workers=S.PROCESS_WORKERS, mp_context=multiprocessing.get_context("spawn")))
             svc._pool = pools[1]
             arm.p[:3] = [x + 5, -60.0, 30.0]          # the operator jogged around meanwhile
 

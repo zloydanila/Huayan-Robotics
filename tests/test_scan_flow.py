@@ -1,6 +1,7 @@
 """Full scan through the service on the fake hardware: plan, dry run, STOP, scan,
 saved heightmap (~90 s, uses worker processes like the real scan)."""
 import concurrent.futures
+import multiprocessing
 import os
 import shutil
 import time
@@ -23,7 +24,7 @@ def press(svc, cmd):
 class ScanFlow(unittest.TestCase):
     def test_dry_run_stop_and_scan(self):
         svc, arm = fakes.make_service(calibrated=True)
-        pool = svc._pool = concurrent.futures.ProcessPoolExecutor(max_workers=S.PROCESS_WORKERS)
+        pool = svc._pool = concurrent.futures.ProcessPoolExecutor(max_workers=S.PROCESS_WORKERS, mp_context=multiprocessing.get_context("spawn"))
         run_dir = None
         try:
             for _ in range(S.PROCESS_WORKERS):
