@@ -2844,11 +2844,34 @@ _power = {"t": 0.0, "battery": False}
 
 
 def _on_battery() -> bool:
-    """True when the laptop runs on battery (Windows throttles the CPU: scans ~3x slower).
-    GetSystemPowerStatus via ctypes, cached for 10 s; False if unknown / not Windows."""
+    """True when the laptop runs on battery (the OS throttles the CPU: scans ~3x slower).
+    Cached for 10 s; False if unknown. psutil (Windows, macOS, Linux), else GetSystemPowerStatus via
+    ctypes on Windows."""
     now = time.monotonic()
     if now - _power["t"] < 10.0:
         return _power["battery"]
+    _power["t"] = now
+    _power["battery"] = False
+    try:
+        import psutil
+        b = psutil.sensors_battery()
+        _power["battery"] = b is not None and b.power_plugged is False
+        return _power["battery"]
+    except Exception:
+        pass
+    try:
+        import ctypes
+
+        class _SPS(ctypes.Structure):
+            _fields_ = [("ACLineStatus", ctypes.c_ubyte), ("BatteryFlag", ctypes.c_ubyte),
+                        ("BatteryLifePercent", ctypes.c_ubyte), ("SystemStatusFlag", ctypes.c_ubyte),
+                        ("BatteryLifeTime", ctypes.c_ulong), ("BatteryFullLifeTime", ctypes.c_ulong)]
+        sps = _SPS()
+        if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+            _power["battery"] = sps.ACLineStatus == 0
+    except Exception:
+        _power["battery"] = False
+    return _power["battery"]
     _power["t"] = now
     try:
         import ctypes

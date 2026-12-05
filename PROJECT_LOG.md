@@ -1599,3 +1599,28 @@ MoveL/MoveC, поток ServoEsJ, вкладка «Демо») и пробное
 (общий сервер для неё закрывается). Пистолет, насос и шпиндель помечены «отложено». Отдельно — два теста, которые
 гоняются только на Windows (`test_resume`, `test_scan_flow`), до поездки. Подробный шаг 5 фрезеровки остаётся в
 `docs/milling_step5_checklist.md`, общий чек-лист на него ссылается.
+
+## 2026-12-05 — Rawshan на Mac (вся программа, включая камеру)
+
+Просьба: чтобы всё, в том числе камера, ставилось и запускалось с Mac. Что мешало: Windows-`.venv` в git
+(`python.exe`, `.pyd`, `.dll`), `Rawshan.cmd`/`setup_venv.ps1`, патч SDK камеры только под Windows, проверка
+«от батареи» через `ctypes.windll`. Остальное (рука — CPS.py на сокетах, сервер, расчёты) от ОС не зависит.
+- Камера. Готового SDK с Ferret под Mac нет (форк — «Windows x64 only»), но в `vendor/orbbec-sdk` есть всё, что
+  нужно: исходники форка 2.10.6 (`FerretDevice` без Windows-кода, кроме выбора формата цвета под `#ifdef WIN32`,
+  у не-Windows ветка MJPG) и macOS-расширения Orbbec (universal x86_64 + arm64). Сборка форка на Linux здесь
+  прошла; `pyorbbecsdk2==2.1.2` (колесо есть под macOS arm64 и Linux) с подменённой на 2.10.6 библиотекой
+  грузится и ищет устройства (на Windows та же связка).
+- Библиотека глубины `libob_frame_processor.dylib`: в ней тот же статический список `Gemini210DevPids` в 6 местах.
+  В x86_64-половине — те же байты `08 08 09 08`, что в DLL; в arm64-половине — пара `mov w8,#0x808` /
+  `movk w8,#0x809,lsl#16`, патчится immediate у `movk` на `0x69c`. Новый `setup/mac/patch_frameprocessor.py`
+  (PE, ELF, Mach-O thin/fat) на Windows-DLL даёт байт в байт тот файл, что лежит в рабочем `.venv`; после патча
+  на Mac — `codesign -s -` (arm64 с битой подписью не загрузится).
+- Окружение: `.venv-mac` (не в git) + `requirements-mac.txt` с теми же версиями; всё собирает `setup_mac.sh`
+  (Homebrew python@3.12, cmake, libusb — Open3D для Mac линкуется с Homebrew-libusb). Запуск — `Rawshan.command`.
+  Альтернатива «положить готовый .venv-mac в git, как Windows-.venv» отклонена: нельзя собрать и подписать
+  dylib под Mac отсюда, а сборка на месте — 5–10 минут один раз.
+- `_on_battery` — сначала psutil (Windows/macOS/Linux), потом старый путь через ctypes.
+- Открыто: на настоящем Mac с камерой не проверялось. Риски: (1) macOS может не отдать UVC-устройство libusb без
+  root — тогда `Rawshan.command --sudo` (FAQ Orbbec советует `sudo -E`); (2) на Linux/macOS SDK ходит к
+  камере через libuvc, а не через Media Foundation, — исходный Linux-порт Ferret шёл другим путём (DaBaiA),
+  путь G2 через libuvc ещё не пробовался. Если поток глубины не пойдёт — смотреть `Log/OrbbecSDK.log.txt`.

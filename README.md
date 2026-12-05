@@ -13,7 +13,7 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-web%20panel-009688?logo=fastapi&logoColor=white)
 ![Robot](https://img.shields.io/badge/robot-Elfin%20E12-3790fc)
 ![Camera](https://img.shields.io/badge/camera-Orbbec%20Gemini%20215-555)
-![Platform](https://img.shields.io/badge/platform-Windows-0078D6?logo=windows&logoColor=white)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-0078D6)
 ![Status](https://img.shields.io/badge/status-R%26D-orange)
 
 </div>
@@ -52,7 +52,7 @@
 | Рука | **Huayan Robotics Elfin E12**, контроллер в сети `192.168.157.x`, SDK `HRIF_*` (`vendor/elfin-sdk`) |
 | Камера | **Creality CR-Scan Ferret** = Orbbec Gemini 215, структурированный свет, 1280×800 Y16. Нужен **USB 3** |
 | Крепление | Сейчас — шаровая головка на фланце (временно). Жёсткий кронштейн и hand-eye калибровка — в планах |
-| ПК | Windows-ноутбук, кабель Ethernet к контроллеру (статический IP `192.168.157.3/24`) |
+| ПК | Windows-ноутбук или Mac (macOS 13+, [docs/mac.md](docs/mac.md)), кабель Ethernet к контроллеру (статический IP `192.168.157.3/24`) |
 
 ## Быстрый старт
 
@@ -76,6 +76,15 @@ git lfs pull                                   # Open3D.dll хранится в 
 > Вручную: `powershell -ExecutionPolicy Bypass -File setup_venv.ps1` (или `-PythonHome <папка>`).
 > `.venv\pyvenv.cfg` у каждого компьютера свой и в git не хранится.
 > Без робота: `server.py --no-robot` — только пульт через `/ui`.
+
+### На Mac
+
+```bash
+./setup_mac.sh        # один раз: Homebrew-пакеты, .venv-mac, сборка SDK камеры с Ferret, патч глубины
+./Rawshan.command     # или двойной клик в Finder
+```
+
+Подробно (камера, сеть к роботу, права USB) — [docs/mac.md](docs/mac.md).
 
 ## Как это устроено
 
