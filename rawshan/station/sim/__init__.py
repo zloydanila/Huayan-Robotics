@@ -11,16 +11,17 @@ anything is imported) or RawshanService(sim="wall") in tests. Then rawshan.core.
 simulation writes or learns in data/sim/ (its own calib/, runs/, objects/...) -- the robot's own scans and
 calibrations are never touched. With no flag nothing here is imported and the robot code runs as always.
 
-What it is NOT: the Elfin's kinematics (IK = a reach sphere, no singularities, no real joint limits), its
-dynamics (constant speed, no blending), the Ferret's real noise and phantoms, the tool's physics (the valve
+The arm has the Elfin E10-L's own kinematics (rawshan/hw/arm/elfin_kinematics.py: Huayan's URDF, the
+controller's joint limits): IK, joint limits and singularities as on the robot, a move that runs into one stops
+the arm in an error like the controller's (SimArm module doc).
+
+What it is NOT: the arm's dynamics (constant speed, no blending), the Ferret's real noise and phantoms, the tool's physics (the valve
 is a bit in io_log, no paint). Those are checked only on the robot.
 """
 import os
 
 from rawshan.station.sim.world import SCENES, make_scene  # noqa: F401
 
-REACH_MM = 1300.0          # the simulated arm reaches this far from its base (the IK says no beyond); the
-                           # real Elfin model's reach is not in the repo -- 1.3 m is a guess, not a spec
 
 
 class SimQuickLink:
@@ -65,12 +66,13 @@ def start_pose(scene, T_flange_depth):
 def make_hardware(scene_name: str, msg=None):
     """(arm, camera, quicklink) of a simulated station with the scene scene_name. msg(text): where the
     simulated IO switches are reported (the station's messages)."""
+    from rawshan.hw.arm import elfin_kinematics
     from rawshan.station.sim.arm import SimArm
     from rawshan.station.sim.camera import SimCamera, flange_depth_or_default
     scene = make_scene(scene_name)
     X = flange_depth_or_default()
     arm = SimArm(start_pose=start_pose(scene, X), on_io=msg)
-    arm.REACH_MM = REACH_MM
+    arm.use_kinematics(elfin_kinematics)
     cam = SimCamera(arm, scene, X)
     return arm, cam, SimQuickLink(msg)
 

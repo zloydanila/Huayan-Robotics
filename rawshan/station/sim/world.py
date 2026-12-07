@@ -14,7 +14,9 @@ image matching and the texture joins of the wall scan see a real-looking, moving
 """
 import numpy as np
 
-WALL_X_MM = 700.0              # the wall plane, in front of the robot along +X
+WALL_X_MM = 1000.0             # the wall plane, in front of the robot along +X. Was 700 until the arm got the
+                               # Elfin's kinematics (2026-12-07): from 70 cm the start view needs J3 = 159 deg
+                               # (limit 153) -- the robot stands too close; from 1 m the start is J3 132, J5 -50
 WALL_Y_MM = (-1000.0, 1000.0)
 WALL_Z_MM = (-300.0, 1300.0)
 TEX_MM_PX = 0.5                # texture: mm per texel

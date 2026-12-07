@@ -9,9 +9,15 @@ processes call, with a simple physics instead of the controller.
   * box DO (set_box_do) and "switch dist_mm before the end of a move" (box_do_before_target): the bit
     really switches when the move being run comes that close to its target -- io_log keeps every switch
     with where the flange was, so a run can be checked afterwards;
-  * kinematics: a smooth fake -- joints = position * 0.05, J5 = 60 deg; poses farther than REACH_MM from the
-    base are unreachable. NOT the Elfin's real kinematics: singularities and joint limits of the real arm
-    show up only on the robot.
+  * kinematics, two kinds:
+      - kin = None (the tests' FakeArm): a smooth fake -- joints = position * 0.05, J5 = 60 deg; poses farther
+        than REACH_MM from the base are unreachable;
+      - kin = rawshan.hw.arm.elfin_kinematics (the station simulation, make_hardware): the Elfin E10-L's own
+        geometry and joint limits. inverse_kin / read_joint_pose / ServoEsJ / MoveJ go through it, and every
+        move is followed in joints as the controller follows it -- a move that runs into a joint limit, out
+        of reach or through a singularity (a joint turning faster than its limit, J5 or J3 ~ 0) stops the arm
+        in an error like the controller's: read_state().error, the code (20031 / 49503 / SIM_JOINT_LIMIT),
+        and every next motion command raises ElfinError -- what the station's fault handling sees on the robot.
 
 on_io(text) -- called on every DO switch (the station puts it into its messages in the simulation).
 This class is also the fake arm of the tests (tests/fakes.py).
@@ -24,6 +30,17 @@ import numpy as np
 ACC = 500.0                  # SpeedL acceleration, mm/s^2
 ROT_DEG_S = 60.0             # how fast the wrist turns on a move that is (almost) a pure rotation
 
+# the controller's codes the simulation stops with (kin set)
+IK_UNREACHABLE = 20031       # HRIF_GetInverseKin / MoveL: no solution (measured, ik_probe 2026-11-23)
+SINGULAR = 49503             # "error point of singularity" -- the controller stopped a MoveL with it (2026-11-27)
+SIM_JOINT_LIMIT = 49900      # a joint ran into its limit: the controller's own code is not known -- a sim code
+CODE_TEXT = {IK_UNREACHABLE: "точка недостижима (нет решения IK)",
+             SINGULAR: "особая точка (сингулярность)",
+             SIM_JOINT_LIMIT: "сустав за пределом (код симуляции)"}
+TRACK_MM = 4.0               # a move is followed in joints every this many mm ...
+TRACK_DEG = 2.0              # ... and degrees of wrist turn
+SINGULAR_DEG = 0.5           # |J5| or |J3| this close to 0 on a Cartesian move = the controller's singularity stop
+
 
 class _Pose(tuple):
     def as_tuple(self):
@@ -34,6 +51,15 @@ class _State:
     error = False
     emergency_stop = False
     error_code = 0
+
+    def __init__(self, fault=None):
+        if fault is not None:
+            self.error, self.error_code = True, int(fault[0])
+
+
+def _elfin_error(text):
+    from rawshan.hw.arm.elfin_arm import ElfinError
+    return ElfinError(text)
 
 
 def _rpy_to_R(rx, ry, rz):
@@ -70,6 +96,11 @@ class SimArm:
     REACH_MM = 1500.0        # farther from the base: no IK solution (the simulation sets the arm's own)
     J5_DEG = 60.0
     ik_j5 = None             # a test may set: pose -> J5 (deg)
+    kin = None               # rawshan.hw.arm.elfin_kinematics -> the real arm's kinematics (see the module doc)
+    # the controller's joint speed limits (ReadJointMaxVel on our robot, PROJECT_LOG 2026-11-23: J1/J2 100,
+    # J3/J4 150, J5/J6 180 deg/s) and accelerations (180 deg/s^2)
+    JOINT_VMAX = (100.0, 100.0, 150.0, 150.0, 180.0, 180.0)
+    JOINT_AMAX = (180.0,) * 6
 
     def __init__(self, start_pose=None, on_io=None):
         self.p = np.zeros(6)
@@ -95,6 +126,81 @@ class SimArm:
         self.armed = []          # box_do_before_target not fired yet: dict(bit, on, dist, cmd)
         self.io_log = []         # (time, "now" | "armed" | "fired", bit, state, xyz of the flange, cmd id, dist mm)
         self.closed = False
+        self.q = None            # kin: the joints now (deg)
+        self.fault = None        # kin: (code, text) -- the arm stopped in an error, like the controller
+        self.faults = []         # every fault: (code, text, joints, pose)
+        self._mj = None          # kin: a MoveJ under way: dict(q0, q1, T, t)
+
+    # --- the real kinematics (kin set) ------------------------------------------------------------------
+    def use_kinematics(self, kin, seed=(0.0, 0.0, 120.0, 0.0, 60.0, 0.0)):
+        """Switch to the arm's own kinematics; the joints now -- the branch of the start pose nearest seed (elbow
+        up, the wrist bent). Raises ValueError when the start pose cannot be reached at all."""
+        q = kin.ik(self.p.tolist(), seed)
+        if q is None:
+            raise ValueError(f"поза старта {[round(v) for v in self.p]} недостижима для {kin.MODEL}")
+        self.kin, self.q = kin, list(q)
+
+    def _fail(self, code, detail):
+        """Stop as the controller does on an error: everything dropped, the error state up."""
+        text = f"{CODE_TEXT.get(code, '')}: {detail}"
+        self.fault = (int(code), text)
+        self.faults.append((int(code), text, None if self.q is None else list(self.q), self.p.tolist()))
+        self.stop()
+        self.vel[:] = 0
+        if self.on_io is not None:
+            self.on_io(f"СИМ: рука встала с ошибкой {code} -- {text}")
+
+    def _refuse_if_faulted(self, what):
+        if self.fault is not None:
+            raise _elfin_error(f"{what}: рука в ошибке {self.fault[0]} ({self.fault[1]}) -- код {self.fault[0]}")
+
+    def reset_fault(self):
+        """The operator cleared the error on the pendant."""
+        self.fault = None
+
+    def _follow(self, p_new, dt):
+        """kin: the joints that take the flange from where it was (self.p) to p_new, followed in small steps as
+        the controller follows a Cartesian move; False (and the arm faulted) when it cannot."""
+        if self.kin is None:
+            return True
+        p0 = self.p.copy()
+        if np.array_equal(p0, p_new):
+            return True
+        q0, q1 = _quat(p0[3:6]), _quat(p_new[3:6])
+        ang = 2.0 * math.degrees(math.acos(min(1.0, abs(float(np.dot(q0, q1))))))
+        n = max(1, int(math.ceil(max(float(np.linalg.norm(p_new[:3] - p0[:3])) / TRACK_MM, ang / TRACK_DEG))))
+        q = list(self.q)
+        lo, hi = self.read_joint_limits()
+        for k in range(1, n + 1):
+            s = k / n
+            pk = np.empty(6)
+            pk[:3] = p0[:3] + s * (p_new[:3] - p0[:3])
+            pk[3:6] = p_new[3:6] if ang < 1e-6 else _quat_to_rpy(_slerp(q0, q1, s))
+            # the branch the arm is on (nearest to where it is, limits aside: the controller does not jump branch)
+            qk = self.kin.ik(pk.tolist(), q, limits=((-1e9,) * 6, (1e9,) * 6))
+            if qk is None:
+                self._fail(IK_UNREACHABLE, f"фланец ({pk[0]:.0f}, {pk[1]:.0f}, {pk[2]:.0f}) вне досягаемости")
+                return False
+            out = [i for i in range(6) if not lo[i] <= qk[i] <= hi[i]]
+            if out:
+                j = out[0]
+                self._fail(SIM_JOINT_LIMIT, f"J{j + 1} = {qk[j]:.0f}° (предел {lo[j]:.0f}..{hi[j]:.0f}°), "
+                                            f"фланец ({pk[0]:.0f}, {pk[1]:.0f}, {pk[2]:.0f})")
+                return False
+            sg = self.kin.singularity(qk)
+            step_dt = max(dt / n, 1e-3)
+            fast = [i for i in range(6) if abs(qk[i] - q[i]) / step_dt > self.JOINT_VMAX[i] * 1.05
+                    and abs(qk[i] - q[i]) > 1.0]
+            if sg["wrist"] < SINGULAR_DEG or sg["elbow"] < SINGULAR_DEG or fast:
+                why = (f"J5 = {qk[4]:.1f}°" if sg["wrist"] < SINGULAR_DEG else
+                       f"J3 = {qk[2]:.1f}°" if sg["elbow"] < SINGULAR_DEG else
+                       ", ".join(f"J{i + 1} {abs(qk[i] - q[i]) / step_dt:.0f}°/с (предел {self.JOINT_VMAX[i]:.0f})"
+                                 for i in fast))
+                self._fail(SINGULAR, f"{why}, фланец ({pk[0]:.0f}, {pk[1]:.0f}, {pk[2]:.0f})")
+                return False
+            q = list(qk)
+            self.p[:], self.q = pk, q          # the arm stops where it last could be (a fault keeps it there)
+        return True
 
     # --- physics -----------------------------------------------------------------------------------
     def _begin(self, target, speed):
@@ -120,7 +226,21 @@ class SimArm:
                 if sv["t0"] is None:
                     sv["t0"] = now
                 k = min(int((now - sv["t0"]) / sv["dt"]), len(sv["pts"]) - 1)
-                self.p[:3] = np.asarray(sv["pts"][k][:3], dtype=float) / 0.05
+                if self.kin is not None:
+                    self.q = [float(v) for v in sv["pts"][k][:6]]
+                    self.p[:] = self.kin.fk(self.q)
+                else:
+                    self.p[:3] = np.asarray(sv["pts"][k][:3], dtype=float) / 0.05
+            return
+        if self._mj is not None:                            # kin: MoveJ, all joints at once in joint space
+            mj = self._mj
+            mj["t"] += dt
+            s = 1.0 if mj["T"] <= 0 else min(1.0, mj["t"] / mj["T"])
+            self.q = [a + s * (b - a) for a, b in zip(mj["q0"], mj["q1"])]
+            self.p[:] = self.kin.fk(self.q)
+            if s >= 1.0:
+                self._mj, self.target, self._m = None, None, None
+            self._fire_armed()
             return
         if self.target is None and self.queue:              # next queued command (an arc: via, then end)
             cid, targets, speed = self.queue[0]
@@ -141,19 +261,28 @@ class SimArm:
                 rate = min(rate, ROT_DEG_S / m["A"])
             m["s"] = 1.0 if rate == math.inf else min(1.0, m["s"] + rate * dt)
             if m["s"] >= 1.0:
+                if not self._follow(self.target.copy(), dt):
+                    return
                 self.p[:] = self.target
                 self.target, self._m = None, None
                 self.vel[:] = 0
             else:
-                self.p[:3] = m["p0"][:3] + m["s"] * (self.target[:3] - m["p0"][:3])
+                pn = self.p.copy()
+                pn[:3] = m["p0"][:3] + m["s"] * (self.target[:3] - m["p0"][:3])
                 if m["A"] > 1e-3:
-                    self.p[3:6] = _quat_to_rpy(_slerp(m["q0"], m["q1"], m["s"]))
+                    pn[3:6] = _quat_to_rpy(_slerp(m["q0"], m["q1"], m["s"]))
+                if not self._follow(pn, dt):
+                    return
+                self.p[:] = pn
             self._fire_armed()
             return
         self._fire_armed()
         tgt = self.cmd if now - self.t_cmd <= self.runtime else np.zeros(6)
         self.vel += np.clip(tgt - self.vel, -ACC * dt, ACC * dt)
-        self.p[:3] += self.vel[:3] * dt
+        pn = self.p.copy()
+        pn[:3] += self.vel[:3] * dt
+        if self._follow(pn, dt):
+            self.p[:] = pn
 
     # --- reading -----------------------------------------------------------------------------------
     def read_tcp_pose(self):
@@ -161,7 +290,8 @@ class SimArm:
         return _Pose(self.p.tolist())
 
     def read_state(self):
-        return _State()
+        self.physics()
+        return _State(self.fault)
 
     def is_motion_done(self):
         self.physics()
@@ -175,17 +305,21 @@ class SimArm:
         while (np.abs(self.vel).max() > 1e-6 or self.target is not None) and time.monotonic() - t0 < timeout_s:
             time.sleep(0.005)
             self.physics()
+        if self.fault is not None:
+            raise _elfin_error(f"Motion aborted: robot state error during wait: код {self.fault[0]} ({self.fault[1]})")
 
     wait_motion_done = wait_until_ready
 
     # --- motion ------------------------------------------------------------------------------------
     def set_speed_along_axis(self, axis, speed, linear_acc=500, angular_acc=150, runtime_s=0.5):
+        self._refuse_if_faulted("SpeedL")
         self.cmd = np.zeros(6)
         self.cmd[axis] = speed
         self.runtime = runtime_s
         self.t_cmd = time.monotonic()
 
     def set_speed_vector(self, speeds, **kw):
+        self._refuse_if_faulted("SpeedL")
         self.cmd = np.zeros(6)
         for a, v in speeds.items():
             self.cmd[a] = v
@@ -201,15 +335,39 @@ class SimArm:
         self.held = False
         self.servo = None
         self.armed = []
+        self._mj = None
+
+    def _target_ok(self, pose, what):
+        """kin: the controller solves the target's IK when it takes the command -- no solution, a refusal."""
+        if self.kin is not None and self.inverse_kin(pose, self.q) is None:
+            raise _elfin_error(f"{what}: код {IK_UNREACHABLE} ({CODE_TEXT[IK_UNREACHABLE]}), цель "
+                               f"{[round(float(v)) for v in pose[:3]]}")
 
     def move_to_pose(self, pose, speed_mm_s=50.0, acc_mm_s2=50.0, radius_mm=0.0):
         self.physics()
+        self._refuse_if_faulted("MoveL")
+        self._target_ok(pose, "MoveL")
         self._begin(pose, speed_mm_s)
         self.moves.append(tuple(pose))
 
     def move_joints(self, joints, speed_deg_s=30.0, acc_deg_s2=100.0, pose=None):
         """MoveJ: here -- straight to `pose` (or the pose of these fake joints) at speed_deg_s * 10 mm/s."""
         self.physics()
+        self._refuse_if_faulted("MoveJ")
+        if self.kin is not None:
+            q1 = [float(v) for v in joints[:6]]
+            lo, hi = self.read_joint_limits()
+            bad = [i for i in range(6) if not lo[i] <= q1[i] <= hi[i]]
+            if bad:
+                raise _elfin_error(f"MoveJ: код {SIM_JOINT_LIMIT} ({CODE_TEXT[SIM_JOINT_LIMIT]}), J{bad[0] + 1} = "
+                                   f"{q1[bad[0]]:.0f}°")
+            # the slowest joint sets the time: |dq| / v, v = speed_deg_s capped by the joint's limit
+            T = max(abs(b - a) / max(1e-6, min(float(speed_deg_s), vm))
+                    for a, b, vm in zip(self.q, q1, self.JOINT_VMAX))
+            self._mj = dict(q0=list(self.q), q1=q1, T=T, t=0.0)
+            self.target, self._m = np.array(self.kin.fk(q1)), None
+            self.moves.append(tuple(self.target))
+            return
         if pose is None:
             pose = list(np.asarray(joints[:3], dtype=float) / 0.05) + list(self.p[3:6])
         self._begin(pose, speed_deg_s * 10.0)
@@ -218,6 +376,10 @@ class SimArm:
     def queue_line(self, pose, seed, speed_mm_s, acc_mm_s2, radius_mm, cmd_id):
         if len(self.queue) >= self.queue_max:
             return 20099
+        if self.fault is not None:
+            return self.fault[0]
+        if self.kin is not None and self.inverse_kin(pose, self.q) is None:
+            return IK_UNREACHABLE
         self.queue.append((int(cmd_id), [list(pose[:6])], speed_mm_s))
         self.queued.append(("L", int(cmd_id), radius_mm))
         self.physics()
@@ -226,6 +388,10 @@ class SimArm:
     def queue_arc(self, start, via, end, speed_mm_s, acc_mm_s2, radius_mm, cmd_id):
         if len(self.queue) >= self.queue_max:
             return 20099
+        if self.fault is not None:
+            return self.fault[0]
+        if self.kin is not None and any(self.inverse_kin(p, self.q) is None for p in (via, end)):
+            return IK_UNREACHABLE
         self.queue.append((int(cmd_id), [list(via[:6]), list(end[:6])], speed_mm_s))
         self.queued.append(("C", int(cmd_id), radius_mm))
         self.physics()
@@ -244,9 +410,10 @@ class SimArm:
         self.t = time.monotonic()
 
     def error_text(self, code):
-        return "очередь полна" if code == 20099 else ""
+        return "очередь полна" if code == 20099 else CODE_TEXT.get(int(code), "")
 
     def servo_start(self, dt_s, lookahead_s):
+        self._refuse_if_faulted("ServoEsJ")
         self.servo = dict(dt=float(dt_s), pts=[], t0=None)
 
     def servo_can_push(self):
@@ -258,6 +425,14 @@ class SimArm:
 
     def servo_push(self, joints_list):
         assert self.servo is not None and 1 <= len(joints_list) <= 500
+        self._refuse_if_faulted("PushServoEsJ")
+        if self.kin is not None:
+            lo, hi = self.read_joint_limits()
+            for q in joints_list:
+                bad = [i for i in range(6) if not lo[i] <= q[i] <= hi[i]]
+                if bad:
+                    raise _elfin_error(f"PushServoEsJ: код {SIM_JOINT_LIMIT} ({CODE_TEXT[SIM_JOINT_LIMIT]}), "
+                                       f"J{bad[0] + 1} = {q[bad[0]]:.0f}°")
         self.servo["pts"].extend(list(q) for q in joints_list)
         self.servo_log.extend(list(q) for q in joints_list)
 
@@ -310,13 +485,16 @@ class SimArm:
 
     # --- kinematics (the reachability check before a scan) -------------------------------------------
     def read_joint_pose(self):
+        if self.kin is not None:
+            self.physics()
+            return tuple(self.q)
         return tuple(self._joints(self.read_tcp_pose()))
 
     def read_cur_tcp(self):
         return (0.0,) * 6
 
     def read_joint_max_vel(self):
-        return (120.0, 120.0, 150.0, 180.0, 180.0, 180.0)
+        return self.JOINT_VMAX if self.kin is not None else (120.0, 120.0, 150.0, 180.0, 180.0, 180.0)
 
     def read_linear_max_vel(self):
         return 250.0
@@ -325,6 +503,8 @@ class SimArm:
         return (300.0, 300.0, 400.0, 600.0, 600.0, 600.0)
 
     def read_joint_limits(self):
+        if self.kin is not None:
+            return tuple(self.kin.JOINT_MIN), tuple(self.kin.JOINT_MAX)
         return (-360.0, -135.0, -153.0, -360.0, -180.0, -360.0), (360.0, 135.0, 153.0, 360.0, 180.0, 360.0)
 
     def read_safety_space(self):
@@ -337,6 +517,8 @@ class SimArm:
     _fake_joints = _joints
 
     def inverse_kin(self, pose, seed, tcp=None):
+        if self.kin is not None:
+            return self.kin.ik(pose, seed if seed is not None else self.q, tcp, self.read_joint_limits())
         if float(np.linalg.norm(np.asarray(pose[:3], dtype=float))) > self.REACH_MM:
             return None
         return tuple(self._joints(pose))

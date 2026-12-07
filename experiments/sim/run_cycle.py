@@ -55,11 +55,16 @@ class Runner:
         """Like the operator: press; the page asks to confirm a long first move -- press again."""
         self.svc.heartbeat()
         self.svc.command(name, **kw)
-        time.sleep(0.5)
-        if self.snap().get("confirm"):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 8.0:          # the route check before the question may take a few s
+            time.sleep(0.25)
             self.svc.heartbeat()
-            self.svc.command(name, **kw)
-            time.sleep(0.3)
+            if self.snap().get("confirm"):
+                self.svc.command(name, **kw)
+                time.sleep(0.3)
+                return
+            if not self.idle():                      # the job started: no question
+                return
 
     def step(self, name, fn, cond, timeout, note=lambda: ""):
         if self.failed:
@@ -150,6 +155,13 @@ def paint(r: Runner, gun_rz=None):
     r.step("проверка: кинематика + корпус против детали и стола", lambda: svc.command("paint_check"),
            lambda: r.snap()["paint"]["check"] is not None, 600,
            lambda: f"итог: {r.snap()['paint']['check'].get('worst')} | " + r.msgs(1)[0])
+    ik = (r.snap()["paint"].get("check") or {}).get("ik")
+    if ik:                                  # the arm's own part, apart from the body against the table / part
+        c = ik["counts"]
+        print(f"   кинематика (IK, пределы, сингулярности): ok {c.get('ok', 0)}, жёлтых {c.get('warn', 0)}, "
+              f"красных {c.get('bad', 0)}")
+        for st, t in ik["issues"][:6]:
+            print(f"     {'красное' if st == 'bad' else 'жёлтое'}: {t}")
     if not r.failed and r.snap()["paint"]["check"].get("worst") == "bad":
         r.steps.append(("запуск", False, 0.0, "проверка нашла красные точки -- запускать нельзя (так и на роботе)"))
         r.failed = True

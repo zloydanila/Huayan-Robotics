@@ -41,7 +41,8 @@ PX_PER_MM = 956.29 / 260.0
 
 class FakeArm(SimArm):
     """The simulated arm of the station (rawshan/station/sim/arm.py): SpeedL with a watchdog, MoveL at a
-    constant speed, the MoveL/MoveC queue, ServoEsJ, box DO; IK = a reach sphere of 1.5 m."""
+    constant speed, the MoveL/MoveC queue, ServoEsJ, box DO; IK = a reach sphere of 1.5 m (kin = None: not
+    the Elfin's kinematics -- the station simulation switches those on, tests/test_elfin_kinematics.py)."""
 
 
 class _Frame:

@@ -40,7 +40,8 @@ rawshan/                      ← корень репозитория
 │   │   ├── camera/    ferret_camera (драйвер), frame_processing (усреднение, IR-шумодав, облако,
 │   │   │              colorize_depth), camera_color (цвет на сетку глубины), depth_pattern (волна),
 │   │   │              body (что висит на фланце — капсулы корпуса камеры, крепления, запястья)
-│   │   ├── arm/       elfin_arm, modbus_bridge; __init__ кладёт vendor/elfin-sdk (CPS) в sys.path
+│   │   ├── arm/       elfin_arm, modbus_bridge, elfin_kinematics (E10-L по URDF: FK/IK, пределы, сингулярности —
+│   │   │              для симуляции); __init__ кладёт vendor/elfin-sdk (CPS) в sys.path
 │   │   └── tool/      quicklink (замок), tool_station (взять/вернуть инструмент), actuators (клапан на DO
 │   │                  бокса; станция гасит при любом конце задания)
 │   ├── calib/      2  board, calib_color, collect, solve (hand-eye), color_depth, to_base
@@ -205,8 +206,10 @@ SDK, вендорные XU-команды активации проектора,
 - **Симуляция** (`rawshan/station/sim/`, `docs/simulation.md`): `apps\web\server.py --sim [wall|box|hood|step|panel]`
   или `Rawshan-sim.cmd` — вся станция и панель без робота и камеры. Включается только явно: `RAWSHAN_SIM` →
   `rawshan.core.paths` кладёт всё в `data/sim/` (свои `calib/`, `runs/`, `objects/`), калибровки и сканы робота
-  не трогает. IK там — шар 1,3 м, не настоящая кинематика Elfin. Поддельная рука тестов (`tests/fakes.py`
-  FakeArm) — это `SimArm`. Пакет грузится без `pyorbbecsdk` (SDK камеры импортируется только при настоящем
+  не трогает. Рука там — **Elfin E10-L по URDF Huayan** (`rawshan/hw/arm/elfin_kinematics.py`: FK/IK, пределы
+  контроллера, сингулярности; ход в сингулярность / за предел — стоп с ошибкой как у контроллера; с роботом не
+  сверено — `experiments/elfin/kin_check.py`). Поддельная рука тестов (`tests/fakes.py` FakeArm) — это `SimArm`
+  без кинематики (`kin = None`, фальшивые суставы). Пакет грузится без `pyorbbecsdk` (SDK камеры импортируется только при настоящем
   подключении; `Intrinsics`/`RGBDFrame` — в `hw/camera/intrinsics.py`). Пулы рабочих процессов — `spawn` везде
   (на Linux `fork` зависал на потоках Open3D).
 - **Старая раскладка** (`modules/...`, `robot/`): веб-сервер при старте сам переносит данные

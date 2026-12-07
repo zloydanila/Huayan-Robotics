@@ -402,6 +402,7 @@ class PaintProcess(Process):
             for st, _why in rep.get("statuses", []):
                 counts[st] = counts.get(st, 0) + 1
             issues = list(rep.get("issues", []))
+            ik = dict(counts=dict(counts), issues=issues[:8])      # the arm's own part (IK, limits, singularities)
             worst = rep.get("worst", "bad")
             body = None
             if col is None or col["error"] is not None:
@@ -414,7 +415,7 @@ class PaintProcess(Process):
                     counts["bad"] += len(body["issues"])
                     issues = [("bad", t) for _k, t in body["issues"]] + issues
             self.check = dict(key=j["key"], away=j["away"], worst=worst, counts=counts,
-                              issues=issues[:8], seconds=round(time.monotonic() - j["t0"], 1),
+                              issues=issues[:8], ik=ik, seconds=round(time.monotonic() - j["t0"], 1),
                               body=None if body is None else dict(min_part_mm=body["min_part_mm"],
                                                                   min_table_mm=body["min_table_mm"]))
             text = {"ok": "все точки в порядке", "warn": f"жёлтых {counts['warn']} (близко к пределу)",

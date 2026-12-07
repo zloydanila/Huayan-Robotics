@@ -189,11 +189,13 @@ def route_check(route, ik, start_pose, start_joints, limits=None, joint_vmax=Non
             rate = turn[j] * SR.REACH_STEP_MM / span
             SR.judge_turn(rate, j, pt, detail=f" (J{j + 1} {turn[j]:.2f}° на {step:.2f} мм)")
             if joint_vmax is not None and step > 0:
-                fr = max(turn[q] / max(step, MIN_RATE_STEP_MM) * v / max(joint_vmax[q], 1e-6) for q in range(6))
+                frs = [turn[q] / max(step, MIN_RATE_STEP_MM) * v / max(joint_vmax[q], 1e-6) for q in range(6)]
+                jf = max(range(6), key=lambda q: frs[q])
+                fr = frs[jf]
                 if fr > SR.SPEED_BAD_FRAC:
-                    pt.flag("bad", f"суставу нужно {fr * 100:.0f}% макс. скорости")
+                    pt.flag("bad", f"суставу J{jf + 1} нужно {fr * 100:.0f}% макс. скорости (J5 {sol[4]:.0f}°)")
                 elif fr > SR.SPEED_WARN_FRAC:
-                    pt.flag("warn", f"суставу нужно {fr * 100:.0f}% макс. скорости")
+                    pt.flag("warn", f"суставу J{jf + 1} нужно {fr * 100:.0f}% макс. скорости (J5 {sol[4]:.0f}°)")
             SR._judge(sol, limits, pt)
             seed = list(sol)
         statuses.append((pt.status, pt.reason))
