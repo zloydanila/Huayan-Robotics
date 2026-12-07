@@ -152,6 +152,9 @@ class PaintProcess(Process):
             self._store["io_mode"] = io_mode
         self._save_store()
         self.check = None
+        if self.plan is not None and (self.plan_info or {}).get("gun_tcp") not in (None, g):
+            self.st._msg("Траектория считалась под прежнее крепление пистолета (как его держать над каждым участком) -- "
+                         "постройте её заново («Траектория»)", "warn")
         self.st._msg(f"Пистолет: сопло {g[0]:.0f}, {g[1]:.0f}, {g[2]:.0f} мм от фланца, углы {g[3]:.0f}/{g[4]:.0f}/{g[5]:.0f}°; "
                      f"клапан открыть за {self._store['open_lead_mm']:.0f} мм, закрыть за {self._store['close_lead_mm']:.0f} мм "
                      f"({self._store['io_mode']})")
@@ -207,11 +210,14 @@ class PaintProcess(Process):
         from rawshan.scan.object import table as TBL
         table = TBL.load()
         job = dict(scan=os.path.basename(folder), t0=time.monotonic(), result=None, error=None,
-                   table_newer=_table_newer(folder))
+                   table_newer=_table_newer(folder), gun_tcp=list(self._store["gun_tcp"]))
+        from rawshan.processes.paint import collide as CL
+        # the planner holds the gun so that the body + camera on the flange keep off the table and the part
+        fit = CL.planner_fit(self._store, self._flange_depth(), table)
 
         def work():
             try:
-                job["result"] = SP.plan_for_scan(folder, s, table=table)
+                job["result"] = SP.plan_for_scan(folder, s, table=table, fit=fit)
             except Exception as e:           # reported from idle_tick (this thread must not touch the station)
                 job["error"] = e
         job["thread"] = threading.Thread(target=work, name="paint-plan", daemon=True)
@@ -233,10 +239,12 @@ class PaintProcess(Process):
         st = self.plan.stats()
         self.plan_info = dict(scan=j["scan"], stats=st, at=time.strftime("%Y-%m-%d %H:%M:%S"),
                               seconds=round(time.monotonic() - j["t0"], 1), source=getattr(self.plan, "source", "cloud"),
-                              scan_at=_scan_time(j["scan"]), table_newer=j.get("table_newer", False))
+                              scan_at=_scan_time(j["scan"]), table_newer=j.get("table_newer", False),
+                              gun_tcp=j.get("gun_tcp"))
         w = st["warnings"]
         extra = "".join(f", {t}: {w[k]}" for k, t in (("near_part", "сопло близко к детали"),
-                                                      ("over_incidence", "косой угол")) if w.get(k))
+                                                      ("over_incidence", "косой угол"),
+                                                      ("body_blocked", "корпус у стола/детали, не обойти")) if w.get(k))
         if j.get("table_newer"):
             self.st._msg(f"Стол перезапомнен ПОСЛЕ скана {j['scan']}: деталь могли переложить -- лучше снять её заново",
                          "warn")
@@ -244,6 +252,10 @@ class PaintProcess(Process):
                      f"{st['patches']} участков, {st['stripes']} полос, "
                      f"{st['time_s']:.0f} с, краски ~{st['paint_ml']:.0f} мл, плёнка ~{st['wet_film_um']:.0f} мкм{extra}. "
                      "Дальше «Проверить»", "warn" if extra else "info")
+        if w.get("turned_for_body"):
+            held = [p.hold for p in self.plan.patches if p.stripes and p.hold and p.hold != "полосы вдоль"]
+            self.st._msg(f"Чтобы камера и корпус на фланце не задели стол и деталь, на {len(held)} участках из "
+                         f"{st['patches']} пистолет держится иначе: {'; '.join(held)}")
         return True
 
     # --- the check through the controller's IK ----------------------------------------------------------
@@ -327,18 +339,21 @@ class PaintProcess(Process):
 
     # --- the body check (collide.py): a thread next to the IK check -------------------------------------
 
-    def _checker(self):
-        from rawshan.processes.paint import collide as CL
-        from rawshan.scan.object import table as TBL
-        X = None
+    @staticmethod
+    def _flange_depth():
+        """T_flange_depth of this robot's hand-eye (where the camera hangs on the flange), None without one."""
         try:
             from rawshan.calib import to_base as TB
             from rawshan.scan.object.geometry import flange_depth
             cal = TB.calibration()
-            X = None if cal is None else flange_depth(cal)
+            return None if cal is None else flange_depth(cal)
         except Exception:
-            X = None
-        return CL.Checker(CL.flange_segments(self._store, X), self.plan.points, TBL.load())
+            return None
+
+    def _checker(self):
+        from rawshan.processes.paint import collide as CL
+        from rawshan.scan.object import table as TBL
+        return CL.Checker(CL.flange_segments(self._store, self._flange_depth()), self.plan.points, TBL.load())
 
     def _start_collide(self, start, cmds):
         job = dict(result=None, error=None)

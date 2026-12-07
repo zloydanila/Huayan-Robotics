@@ -63,9 +63,25 @@ def build(plan, T_flange_gun, current_flange_pose, air: bool = False, standoff_e
     top = max(float(p[2]) for p in (pos_of(x) for x in w)) + SAFE_ABOVE_MM
 
     def lifted(i):
-        T = gun[i].copy()
-        T[2, 3] = max(T[2, 3], top)
-        return flange_pose_for(T, X)
+        """Over waypoint i at the safe height: the gun as it is there, or turned straight down (the shortest turn) --
+        whichever puts the flange nearer the arm's base. A gun lying sideways on the far side of the part has
+        its flange 38 cm farther out; lifted as it is, that can be out of the arm's reach (the simulation,
+        2026-12-07: 1.36 m)."""
+        out = []
+        for down in (False, True):
+            T = gun[i].copy()
+            if down:                                       # the shortest turn of the gun's axis to straight down
+                a, b = T[:3, 2], np.array([0.0, 0.0, -1.0])
+                v, c = np.cross(a, b), float(a @ b)
+                if c < -0.999:                             # pointing up: nothing sensible to turn to
+                    continue
+                K = np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
+                T[:3, :3] = (np.eye(3) + K + K @ K / (1.0 + c)) @ T[:3, :3]
+            T[2, 3] = max(T[2, 3], top)
+            out.append(flange_pose_for(T, X))
+        if len(out) > 1 and math.hypot(*out[1][:3]) < math.hypot(*out[0][:3]) - 1.0:
+            return out[1]
+        return out[0]
 
     cmds = []
     cur = [float(v) for v in current_flange_pose[:6]]

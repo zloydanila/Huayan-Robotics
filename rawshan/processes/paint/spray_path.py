@@ -32,8 +32,10 @@ The film: Q = flow_ml_min * transfer_eff (what lands on the part), over a stripe
 mean wet film is Q / (v p) -- wet_film_um(); speed_for_film() solves it for v. simulate_film() lays the
 fan (Gaussian across W/4 and along L/4, spreading with distance, cos of the incidence) along the real path.
 
-NOT here yet: whether the arm can drive it (IK, joint limits, the gun's body near the part) -- the station's
-route check does that for scans; the gun's tool frame on the flange (T_flange_gun) is not measured;
+With fit (collide.Fit: the gun's body + the camera on the flange) the planner also chooses how to hold the gun
+over each patch -- flipped about its axis, leaned down, strokes turned -- so that what hangs on the flange keeps
+off the table and the part (_fit_patch); the station's «Проверить» still checks every move.
+NOT here yet: whether the arm can drive it (IK, joint limits) -- the station's route check does that; the gun's tool frame on the flange (T_flange_gun) is not measured;
 self-shadowing in the film model (a point behind another bit of the part still gets paint).
 """
 import math
@@ -104,6 +106,7 @@ class Waypoint:
     stripe: int                # -1: approach / retract, -2: transit between patches
     aim: np.ndarray = None     # the surface point it aims at
     incidence_deg: float = 0.0
+    normal: np.ndarray = None  # the local surface normal there (raw)
 
     def T(self) -> np.ndarray:
         """T_base_gun: z = spray axis, x = fan, origin = nozzle."""
@@ -125,6 +128,7 @@ class Patch:
     stripes: int = 0
     edges: tuple = (None, None)             # (v-min, v-max) edges: None = free, else the angle to the next patch
     speed: float = 0.0                      # aim speed on it (film on target with its stripe spacing)
+    hold: str = ""                          # how the gun is held over it when the planner had to choose (fit)
 
 
 @dataclass
@@ -314,7 +318,9 @@ def _patch_frame(P, N, idx, up):
 
 # --- the path -----------------------------------------------------------------------------------------
 
-def plan_spray(points_mm, s: SpraySettings = None, table=None, grid=None) -> SprayPlan:
+def plan_spray(points_mm, s: SpraySettings = None, table=None, grid=None, fit=None) -> SprayPlan:
+    """fit: what hangs on the flange (collide.Fit) -- with it the planner holds the gun so that the body and
+    the camera keep off the table and the part (_fit_patch); None: the nozzle alone, as before."""
     import open3d as o3d
     s = s or SpraySettings()
     P, N, down = prepare(points_mm, s, table, grid)
@@ -327,6 +333,9 @@ def plan_spray(points_mm, s: SpraySettings = None, table=None, grid=None) -> Spr
     for k, idx in enumerate(groups):
         label[idx] = k
     pnorm = np.array([N[idx].mean(axis=0) / np.linalg.norm(N[idx].mean(axis=0)) for idx in groups]).reshape(-1, 3)
+    if fit is not None:
+        fit.set_part(P)
+        warn.update(turned_for_body=0, tilted_for_body=0, body_blocked=0)
     for k, idx in enumerate(groups):
         area = len(idx) * s.voxel_mm ** 2
         n0, u, v = _patch_frame(P, N, idx, up)
@@ -334,7 +343,11 @@ def plan_spray(points_mm, s: SpraySettings = None, table=None, grid=None) -> Spr
         patches.append(p)
         if area < s.min_patch_mm2:
             continue
-        strokes = _patch_strokes(P, N, p, s, table, up, warn, tree3, label, pnorm, k)
+        if fit is None:
+            strokes = _patch_strokes(P, N, p, s, table, up, warn, tree3, label, pnorm, k)
+        else:
+            p, strokes = _fit_patch(P, N, p, s, table, up, warn, tree3, label, pnorm, k, fit)
+            patches[-1] = p
         if not strokes:
             continue
         p.stripes = len(strokes)
@@ -481,16 +494,144 @@ def _patch_strokes(P, N, p, s, table, up, warn, tree3, label, pnorm, me):
                 _, _, d2 = tree3.search_knn_vector_3d(pos, 1)
                 if d2 and math.sqrt(d2[0]) < s.min_clear_mm:
                     warn["near_part"] += 1
-            stroke.append(Waypoint(pos, axis, p.v.copy(), bool(on[i]), speed, -1, k, aims[i], inc))
-        for i, (a, b) in enumerate(zip(stroke, stroke[1:])):   # the aim moves at speed_mm_s, the nozzle as it must
-            da = float(np.linalg.norm(b.aim - a.aim))
-            dg = float(np.linalg.norm(b.pos - a.pos))
-            if da > 1e-6:
-                b.speed = float(np.clip(speed * dg / da, 0.5 * speed, 2.0 * speed))
+            stroke.append(Waypoint(pos, axis, p.v.copy(), bool(on[i]), speed, -1, k, aims[i], inc, raw[i]))
+        for i, (a, b) in enumerate(zip(stroke, stroke[1:])):
             b.spray = bool(on[i] and on[i + 1])
+        if table is not None:                             # a stroke across the table's edge (one running down a
+            keep = [i for i, w in enumerate(stroke) if _height(table, w.aim) >= 0.0]    # side wall): it stops there
+            if len(keep) < 2:
+                continue
+            stroke = stroke[keep[0]: keep[-1] + 1]
+        _stroke_speeds(stroke, speed)
         stroke[0].spray = False
         strokes.append(stroke)
     return strokes
+
+
+def _stroke_speeds(stroke, speed):
+    """The aim moves at `speed`, the nozzle as it must."""
+    for a, b in zip(stroke, stroke[1:]):
+        da = float(np.linalg.norm(b.aim - a.aim))
+        dg = float(np.linalg.norm(b.pos - a.pos))
+        if da > 1e-6:
+            b.speed = float(np.clip(speed * dg / da, 0.5 * speed, 2.0 * speed))
+
+
+# --- how to hold the gun: the body on the flange off the table and the part --------------------------
+
+BODY_TILT_STEP_DEG = 3.0
+BODY_TILT_MAX_DEG = 45.0        # more than this on top of the plan's own tilt -> the pose stays red
+
+
+def _fit_patch(P, N, p, s, table, up, warn, tree3, label, pnorm, me, fit):
+    """The gun's roll about its own axis is not free: the fan lies across the stroke. What is free: which
+    side of the fan is the gun's +x (180 deg about the axis -- the same fan, the camera on the other side),
+    which way the strokes run (the patch's long axis u, or across it -- the fan and the whole flange turn
+    90 deg with them), and how far down the gun leans. On a side wall with horizontal strokes the fan is
+    vertical and so is the camera's long body hanging off the flange: at the bottom stripe it is in the
+    table (2026-12-05, the simulation: -111 mm on the box).
+
+    Per patch, holds in this order: strokes along u as planned, then flipped; each with the gun leaned
+    further down where the body is still short of air (_body_tilt). The one with no red pose and the least
+    extra lean wins. Strokes across u only when neither along-hold can be made clear (more, shorter strokes
+    and a stroke that ends at the table's edge -- the film is a little less even). Neither clear: the one
+    with the fewest red poses, and the check stays red there."""
+    opts = []
+    for turned, (u, v) in enumerate(((p.u, p.v), (p.v, -p.u))):
+        if any(o[0] == 0 for o in opts):
+            break
+        q = Patch(p.normal, u, v, p.idx, p.area_mm2)
+        w = dict(tilted_for_table=0, over_incidence=0, near_part=0)
+        base = _patch_strokes(P, N, q, s, table, up, w, tree3, label, pnorm, me)
+        if not base:
+            continue
+        for sign in (1.0, -1.0):
+            strokes = [[_wp_copy(x, fan=sign * v) for x in st] for st in base]
+            red, extra = _body_tilt(strokes, fit, s, table, up, q.speed)
+            hold = ("полосы поперёк" if turned else "полосы вдоль") + (", пистолет перевёрнут" if sign < 0 else "")
+            opts.append((red, extra, turned, sign, q, strokes, w, hold))
+            if red == 0 and extra == 0.0:                 # clear as planned: nothing better to look for
+                break
+    if not opts:
+        return p, []
+    red, extra, turned, sign, q, strokes, w, hold = min(opts, key=lambda o: (o[0] > 0, o[0], o[2], o[1]))
+    for key, n in w.items():
+        warn[key] += n
+    q.hold = hold
+    if turned or sign < 0:
+        warn["turned_for_body"] += 1
+    warn["tilted_for_body"] += sum(1 for st in strokes for x in st if getattr(x, "_body_tilt", 0.0) > 0)
+    warn["body_blocked"] += red
+    return q, strokes
+
+
+def _wp_copy(w, **kw):
+    c = Waypoint(w.pos.copy(), w.axis.copy(), w.fan.copy(), w.spray, w.speed, w.patch, w.stripe,
+                 None if w.aim is None else w.aim.copy(), w.incidence_deg,
+                 None if w.normal is None else w.normal.copy())
+    for k, v in kw.items():
+        setattr(c, k, np.asarray(v, float).copy() if isinstance(v, np.ndarray) else v)
+    return c
+
+
+def _body_tilt(strokes, fit, s, table, up, speed):
+    """Where the body on the flange is short of air: tilt the gun further towards the table (the nozzle stays
+    on its aim at standoff, the flange behind it goes up), BODY_TILT_STEP_DEG at a time, until it is clear.
+    -> (poses still red, sum of the extra tilt in deg / pose over the patch)."""
+    red, total, n = 0, 0.0, 0
+    down = -np.asarray(up, float)
+    for st in strokes:
+        T = np.array([x.T() for x in st])
+        m = fit.margins(T)
+        bad = np.flatnonzero(m < 0)
+        n += len(st)
+        if not len(bad):
+            continue
+        ax0 = {i: st[i].axis.copy() for i in bad}
+        best = {i: (m[i], st[i].axis.copy()) for i in bad}
+        todo = list(bad)
+        for k in range(1, int(BODY_TILT_MAX_DEG / BODY_TILT_STEP_DEG) + 1):
+            if not todo:
+                break
+            th = math.radians(k * BODY_TILT_STEP_DEG)
+            cand = []
+            for i in todo:
+                a = ax0[i]
+                e = down - a * float(down @ a)
+                if np.linalg.norm(e) < 1e-6:                # the gun already straight down: nothing to tilt
+                    cand.append(None)
+                    continue
+                e /= np.linalg.norm(e)
+                cand.append(math.cos(th) * a + math.sin(th) * e)
+            Ts = []
+            for i, a in zip(todo, cand):
+                if a is not None:
+                    Ts.append(Waypoint(st[i].aim - a * s.standoff_mm, a, st[i].fan, False, 0, 0, 0).T())
+            mm = iter(fit.margins(np.array(Ts)) if Ts else [])
+            left = []
+            for i, a in zip(todo, cand):
+                if a is None:
+                    continue
+                mi = float(next(mm))
+                if mi > best[i][0]:
+                    best[i] = (mi, a)
+                if mi < 0:
+                    left.append(i)
+            todo = left
+        for i in bad:
+            mi, a = best[i]
+            if not np.allclose(a, st[i].axis):
+                x = st[i]
+                tilt = math.degrees(math.acos(float(np.clip(a @ ax0[i], -1, 1))))
+                x.axis, x.pos = a, x.aim - a * s.standoff_mm
+                if x.normal is not None:
+                    x.incidence_deg = math.degrees(math.acos(float(np.clip(-a @ x.normal, -1, 1))))
+                x._body_tilt = tilt
+                total += tilt
+            if mi < 0:
+                red += 1
+        _stroke_speeds(st, speed)
+    return red, total / max(n, 1)
 
 
 def _height(table, x):
@@ -665,7 +806,7 @@ def scan_points(folder: str, voxel_mm: float = 5.0, source: str = "auto"):
     return pts, "cloud"
 
 
-def plan_for_scan(folder: str, s: SpraySettings = None, table=None, source: str = "auto") -> SprayPlan:
+def plan_for_scan(folder: str, s: SpraySettings = None, table=None, source: str = "auto", fit=None) -> SprayPlan:
     """data/objects/<scan>/ -> the plan over its surface (scan_points: mesh.ply, else model.ply; metres -> mm),
     normals turned by its grid.npz; table: the taught one (calib/object_table.json) unless given. Writes
     spray_plan.json there. plan.source says which surface it used."""
@@ -680,8 +821,7 @@ def plan_for_scan(folder: str, s: SpraySettings = None, table=None, source: str 
         from rawshan.scan.object.model import TABLE_BAND_MM
         pts = pts[TBL.height(table, pts) > TABLE_BAND_MM]
     g = os.path.join(folder, "grid.npz")
-    plan = plan_spray(pts, s, table=table,
-                      grid=load_grid(g) if os.path.isfile(g) else None)
+    plan = plan_spray(pts, s, table=table, grid=load_grid(g) if os.path.isfile(g) else None, fit=fit)
     plan.source = src
     js = plan.to_json()
     js["source"] = src

@@ -155,12 +155,12 @@ def paint(r: Runner, gun_rz=None):
         r.failed = True
         return
     svc.command("paint_speed", pct=100)
-    for air, name in ((1, "прогон в воздухе"), (0, "покраска (клапан)")):
+    for air, name, done in ((1, "прогон в воздухе", "Прогон в воздухе завершён"),
+                            (0, "покраска (клапан)", "Покраска завершена")):
         n0 = len(arm.io_log)
+        # its own message: the air run's «завершён» is still among the last ones when the paint run starts
         r.step(name, lambda: r.press("paint_run", air=air),
-               lambda: r.idle() and any(k in " ".join(r.msgs(3)) for k in ("Прогон в воздухе завершён",
-                                                                           "Покраска завершена")),
-               1800, lambda: r.msgs(1)[0])
+               lambda: r.idle() and done in " ".join(r.msgs(3)), 1800, lambda: r.msgs(1)[0])
         sw = [e for e in arm.io_log[n0:] if e[1] != "armed"]
         if sw:
             on = sum(1 for e in sw if e[3])

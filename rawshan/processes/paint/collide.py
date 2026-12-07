@@ -149,3 +149,51 @@ class Checker:
         return dict(ok=not issues, issues=issues, samples=len(Ts),
                     min_part_mm=None if min_part is None else round(min_part, 1),
                     min_table_mm=None if min_table is None else round(min_table, 1))
+
+
+FIT_SLACK_MM = 5.0           # the planner keeps this much more than the check: the moves between waypoints
+                             # (position and turn interpolated) may dip a little below the waypoints' own
+
+
+class Fit:
+    """What the spray PLANNER asks while choosing how to hold the gun (spray_path.plan_spray(fit=...)): how
+    much air the body on the flange has at a gun pose, against the table and the part -- the same capsules,
+    gaps and frames as Checker, only at the poses themselves (no moves in between) and for many poses at
+    once. margins() < 0: that pose would be red in the check."""
+
+    def __init__(self, segments: list, T_flange_gun, table: dict = None, part_gap_mm: float = PART_GAP_MM,
+                 table_gap_mm: float = TABLE_GAP_MM, slack_mm: float = FIT_SLACK_MM):
+        self.body = flange_body.Body(segments, step_mm=15.0)
+        self.tip = np.asarray([bool(segments[i].get("tip")) for i in self.body.seg])
+        self.X_inv = np.linalg.inv(np.asarray(T_flange_gun, float))
+        self.table = table
+        self.part_gap, self.table_gap = float(part_gap_mm) + slack_mm, float(table_gap_mm) + slack_mm
+        self._part = None
+
+    def set_part(self, pts_mm):
+        import open3d as o3d
+        P = np.asarray(pts_mm, float)
+        self._part = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(P)) if len(P) else None
+
+    def margins(self, T_base_gun) -> np.ndarray:
+        """T_base_gun (K, 4, 4) -> (K,) the least air over the gap of any sphere of the body (mm)."""
+        import open3d as o3d
+        Tg = np.asarray(T_base_gun, float).reshape(-1, 4, 4)
+        K, nb = len(Tg), len(self.body.pts)
+        Tf = Tg @ self.X_inv
+        pts = (np.einsum("kij,nj->kni", Tf[:, :3, :3], self.body.pts) + Tf[:, None, :3, 3]).reshape(-1, 3)
+        r = np.tile(self.body.r, K)
+        out = np.full(K * nb, np.inf)
+        if self.table is not None:
+            from rawshan.scan.object import table as TBL
+            out = np.minimum(out, TBL.height(self.table, pts) - r - self.table_gap)
+        if self._part is not None:
+            d = np.asarray(o3d.geometry.PointCloud(o3d.utility.Vector3dVector(pts)).compute_point_cloud_distance(
+                self._part)) - r - self.part_gap
+            out = np.minimum(out, np.where(np.tile(self.tip, K), np.inf, d))
+        return out.reshape(K, nb).min(axis=1)
+
+
+def planner_fit(store: dict, T_flange_depth, table: dict = None) -> Fit:
+    """The Fit for the gun in paint.json (gun_tcp, gun_body) + the camera of this hand-eye."""
+    return Fit(flange_segments(store, T_flange_depth), pose_to_T(store["gun_tcp"]), table)
