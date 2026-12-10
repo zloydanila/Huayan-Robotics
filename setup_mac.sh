@@ -85,6 +85,7 @@ LIB="$(find "$BUILD" -name "libOrbbecSDK.*$LIBEXT*" -type f 2>/dev/null | head -
 if [ "$REBUILD" = 1 ] || [ -z "$LIB" ]; then
     say "3/5 Building the Orbbec SDK with the CR-Scan Ferret (vendor/orbbec-sdk) -- a few minutes"
     rm -rf "$BUILD"
+    mkdir -p "$REPO/build"          # the cmake log goes here; a fresh clone has no build/
     EXTRA=()
     [ "$OS" = "Darwin" ] && EXTRA+=("-DCMAKE_OSX_ARCHITECTURES=$ARCH")
     cmake -S "$OB_SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
