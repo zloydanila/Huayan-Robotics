@@ -1,5 +1,6 @@
 """Stops that must not wait: the camera goes quiet while the station drives the arm (every check runs on a
 frame); СТОП pressed while the service thread is busy. Real-time simulation (~15 s)."""
+import threading
 import time
 import unittest
 
@@ -82,6 +83,63 @@ class CameraStall(unittest.TestCase):
         time.sleep(S.CAMERA_STALL_S + 1.0)
         self.assertFalse(any("камера" in t for t in fakes.last_messages(self.svc, 5)))
         self.assertEqual(self.svc.snapshot().get("status", "ready"), "ready")
+
+
+class StopSignal(unittest.TestCase):
+    """The stop flag: a loop that is already running (a route check through IK) must see it and stop, and a
+    command that was queued before СТОП must not start work after it."""
+
+    def tearDown(self):
+        self.svc.shutdown()
+
+    def test_stop_breaks_a_long_reach_check(self):
+        self.svc, arm = fakes.make_service(calibrated=True)
+        started = threading.Event()
+
+        def slow_check():                    # ~50 s if nobody stops it, like ~600 IK calls on the controller
+            started.set()
+            for _ in range(5000):
+                time.sleep(0.01)
+                yield 0
+
+        self.svc._reach = dict(job=slow_check(), kind="check", plan=None, done=0, total=5000)
+        errors = []
+
+        def run():
+            try:
+                self.svc._reach_to_end()
+            except RuntimeError as e:
+                errors.append(e)
+
+        t = threading.Thread(target=run, name="reach-check")
+        t.start()
+        self.assertTrue(started.wait(2.0), "the check never started")
+        t0 = time.monotonic()
+        self.svc.stop_now()
+        t.join(3.0)
+        self.assertFalse(t.is_alive(), "the reach check went on after СТОП")
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertTrue(errors, "the loop ended without saying it was stopped")
+        self.assertIsNone(self.svc._reach)
+
+    def test_a_command_queued_before_stop_is_not_run_after_it(self):
+        self.svc, arm = fakes.make_service(calibrated=True)
+        calls = []
+        self.svc._cmd_busy = lambda: (time.sleep(0.8), calls.append("busy"))
+        self.svc._cmd_probe = lambda: calls.append("probe")
+        self.svc.command("busy")
+        time.sleep(0.15)                     # busy is running now; probe is already in the queue
+        self.svc.command("probe")
+        self.svc.stop_now()
+        time.sleep(1.5)
+        self.assertEqual(calls, ["busy"], "a command queued before СТОП started work after it")
+
+    def test_shutdown_stops_the_arm_at_once(self):
+        self.svc, arm = fakes.make_service(calibrated=True)
+        self.assertTrue(start_dry_run(self.svc, arm))
+        self.assertTrue(fakes.wait_for(lambda: arm.target is not None, 3, self.svc), "no MoveL sent")
+        self.svc.shutdown()
+        self.assertIsNone(arm.target, "the MoveL was left to the controller on shutdown")
 
 
 if __name__ == "__main__":

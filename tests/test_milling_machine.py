@@ -15,6 +15,7 @@ from rawshan.processes.milling.machine import Machine
 SQUARE = "G21 G90\nG0 Z5\nG0 X0 Y0\nG1 Z-1 F600\nG1 X50\nY30\nX0\nY0\nG0 Z5\nM30\n"
 SPINDLE = "G21 G90\nG0 Z5\nM3 S12000\nG0 X0 Y0\nG1 Z-1 F1200\nG1 X20\nG0 Z5\nM5\nM30\n"
 ARCS = "G21 G90\nG0 Z5\nG0 X10 Y0\nG1 Z-1 F1800\nG2 X10 Y0 I10 J0\nG1 X30\nG3 X50 Y0 I10 J0\nG0 Z5\nM30\n"
+DWELL = "G21 G90\nG0 Z5\nG0 X0 Y0\nG1 Z-1 F600\nG1 X10\nG4 P0.6\nG1 X20\nG0 Z5\nM30\n"
 
 
 class MachineTest(unittest.TestCase):
@@ -27,7 +28,7 @@ class MachineTest(unittest.TestCase):
         self.arm = fakes.FakeArm()
         self.m = Machine(self.arm, lambda text, level="info": self.log.append((level, text)), self.store)
         self.m.on_connect()
-        for name, text in (("sq.nc", SQUARE), ("sp.nc", SPINDLE), ("arc.nc", ARCS)):
+        for name, text in (("sq.nc", SQUARE), ("sp.nc", SPINDLE), ("arc.nc", ARCS), ("dw.nc", DWELL)):
             P.save(name, text)
 
     def tearDown(self):
@@ -112,6 +113,28 @@ class MachineTest(unittest.TestCase):
         self.assertIsNone(self.m.check)
         with self.assertRaises(RuntimeError):
             self.m.command("run", lift=10)
+
+    def test_second_start_is_refused_while_a_program_runs(self):
+        self.m.job = dict(cmds=[])                       # «программа идёт»: так выглядит запущенное задание
+        with self.assertRaises(RuntimeError) as e:
+            self.m.run(lift=10)
+        self.assertIn("уже идёт", str(e.exception))
+
+    def test_stop_survives_a_job_without_commands(self):
+        self.m.job = dict(servo=None)                    # недоделанное задание (внутренняя ошибка посреди запуска)
+        self.m.stop("внутренняя ошибка")                 # аварийный путь не падает на «с какой строки продолжать»
+        self.assertIsNone(self.m.job)
+
+    def test_g4_dwell_holds_the_next_move(self):
+        self.checked("dw.nc")
+        self.m.command("run", lift=10)
+        self.assertIsNotNone(self.m.job, self.last())
+        k = next(i for i, c in enumerate(self.m.job["cmds"]) if c.get("dwell_s"))
+        self.assertTrue(self.ticks(lambda: self.m.job is not None and self.m.job["sent"] >= k, 30), self.last())
+        time.sleep(0.2)
+        self.m.tick()
+        self.assertEqual(self.m.job["sent"], k, "команда после G4 ушла до паузы")
+        self.assertTrue(self.ticks(lambda: self.m.job is None, 30), self.last())
 
     def test_air_run_with_arcs(self):
         self.checked("arc.nc")

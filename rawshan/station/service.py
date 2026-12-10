@@ -152,8 +152,11 @@ ELFIN_HOST = "192.168.157.2"
 ELFIN_PORT = 10003
 WARMUP_SECONDS = 8.0
 HEARTBEAT_TIMEOUT_S = 3.0  # no browser ping for this long while the service drives the arm -> stop
-CAMERA_STALL_S = 1.5       # no camera frame for this long while the service drives the arm -> stop: every check
-                           # (obstacle in frame, guard ahead, heartbeat) and every job step runs on a frame
+# no camera frame for this long while the service drives the arm -> stop: every check
+# (obstacle in frame, guard ahead, heartbeat) and every job step runs on a frame
+CAMERA_STALL_S = 1.5
+# commands that may still run while the СТОП flag is set: stopping itself and "make it safe" ones
+STOP_SAFE_COMMANDS = {"stop", "disconnect", "cal_cancel", "jog_stop"}
 PREVIEW_EVERY_N_FRAMES = 3  # ~10fps preview
 PREVIEW_W = 480
 MOTION_STATES = (STATE_RUNNING, STATE_RECOVERING, STATE_AVOIDING)
@@ -180,6 +183,11 @@ class RawshanService:
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._running = False
+        # СТОП from ANY thread: the flag is set before the arm is stopped, and every long loop / motion step
+        # checks it before touching the arm. The queued "stop" tidies the state up and clears it (stop_gen:
+        # only when no newer stop came in between).
+        self._stop = threading.Event()
+        self._stop_gen = 0
 
         self.arm: Optional[ElfinArm] = None
         self.cam = None                   # FerretCamera (or the simulation's camera)
@@ -247,7 +255,11 @@ class RawshanService:
         self._thread.start()
 
     def shutdown(self):
+        """Stop the arm BEFORE waiting for the service thread. The thread may be busy for seconds (a route
+        check through IK, waiting for the arm to settle), it is a daemon, and a process exit that skips
+        _disconnect() would leave an already sent MoveL queue running on the controller."""
         self._running = False
+        self._halt()
         if self._thread:
             self._thread.join(timeout=5.0)
 
@@ -258,18 +270,28 @@ class RawshanService:
         self._last_heartbeat = time.monotonic()
 
     def stop_now(self):
-        """СТОП from the page, called from the web server's thread: the arm is stopped AT ONCE (the controller
-        SDK serialises calls with its own lock), not after whatever the service thread is busy with (a route
-        check through IK, waiting for the arm to settle -- seconds), and the "stop" command then tidies the
-        station's state in order. A move the busy thread sends right after this is stopped again by that command."""
+        """СТОП from the page, called from the web server's thread: the stop flag is set FIRST (the long
+        loops -- a route check through IK, the stream of a milling/painting program -- check it before the
+        next step), then the arm is stopped AT ONCE (the controller SDK serialises calls with its own lock),
+        not after whatever the service thread is busy with. The queued "stop" tidies the station's state in
+        order and clears the flag; a move the busy thread sends right after this is stopped again by it."""
+        with self._lock:
+            self._stop_gen += 1
+            gen = self._stop_gen
+        self._halt()
+        self.command("stop", gen=gen)
+
+    def _halt(self):
+        """Stop the arm and every tool output from ANY thread. Idempotent, never raises: a failure here must
+        not mask the reason the stop was asked for. Sets the stop flag, so no long loop sends the next step."""
+        self._stop.set()
         arm = self.arm
         if arm is not None:
             try:
                 arm.stop()
             except Exception:
-                log.exception("immediate stop failed (the queued stop follows)")
-            self._tools_off()          # the spray valve shuts with the arm, not after the busy thread
-        self.command("stop")
+                log.exception("halt: the arm did not stop (the queued stop follows)")
+        self._tools_off()          # the spray valve shuts with the arm, not after the busy thread
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -339,6 +361,10 @@ class RawshanService:
                 continue
             if name in OBJECT_SCAN_COMMANDS and not self.process.uses_object_scan:
                 self._msg(f"В процессе «{self.process.title}» скан детали не используется", "warn")
+                continue
+            if self._stop.is_set() and name not in STOP_SAFE_COMMANDS:
+                # СТОП already pressed: a command that was queued behind a busy handler must not start new work
+                self._msg(f"Команда «{name}» отклонена: нажат СТОП", "warn")
                 continue
             try:
                 handler(**kw)
@@ -699,6 +725,9 @@ class RawshanService:
         r = self._reach
         if self._scan is not None:
             return
+        if self._stop.is_set():              # СТОП: no new calculation starts, a running one is dropped
+            self._reach = None
+            return
         if r is None:
             if self._area is not None:
                 self._area_tick()
@@ -825,6 +854,9 @@ class RawshanService:
         r = self._reach
         try:
             while True:
+                if self._stop.is_set():
+                    self._reach = None
+                    raise RuntimeError("проверка остановлена кнопкой СТОП")
                 next(r["job"])
         except StopIteration as stop:
             self._reach = None
@@ -1329,6 +1361,9 @@ class RawshanService:
             except ElfinError as e:
                 self._reach = None
                 self._msg(f"Проверка досягаемости перед стартом не удалась: {e}", "warn")
+        if self._stop.is_set():               # СТОП while the reach check was running: do not start the job
+            self._msg("Скан не начат: нажат СТОП", "warn")
+            return
         red = self._reach_report is not None and self._reach_report.worst == "bad"
         if not self._long_move_ok(kind, self._plan.start_pose, "в угол 1", red):
             return
@@ -1471,6 +1506,8 @@ class RawshanService:
 
     def _move_step(self, s: dict, target, speed: float, acc: float = 50.0) -> bool:
         """Non-blocking MoveL with completion polling; True once arrived."""
+        if self._stop.is_set():
+            raise RuntimeError("остановлено кнопкой СТОП")
         if not s["sent"]:
             self.arm.wait_until_ready()
             self.arm.move_to_pose(target, speed_mm_s=speed, acc_mm_s2=acc)
@@ -1487,6 +1524,11 @@ class RawshanService:
 
     def _scan_tick(self, pose, dist_mm):
         s = self._scan
+        if s is None:
+            return
+        if self._stop.is_set():               # the job was running when СТОП came: no further step is sent
+            self._abort_scan("кнопка СТОП")
+            return
         if s["kind"] == "object":
             self._object_tick(s)
             return
@@ -2682,9 +2724,12 @@ class RawshanService:
         with self._lock:
             self._jpeg = None
 
-    def _cmd_stop(self):
+    def _cmd_stop(self, gen: float = 0):
+        """The queued half of СТОП: the state is tidied up in order, then the flag is cleared. gen is the
+        stop_now() counter -- a newer СТОП that came in meanwhile must not be cleared by this one."""
         if self.arm is not None:
             self.arm.stop()
+        self._tools_off()
         if self._demo.run is not None:
             self._demo.stop("кнопка СТОП")
         if self._scan is not None:
@@ -2694,6 +2739,10 @@ class RawshanService:
         c = self.controller
         if c.state in MOTION_STATES or c.state == STATE_CALIBRATING:
             c.state = STATE_READY if c.calibration is not None else STATE_IDLE
+        self._confirm = None
+        self._reach = None
+        if gen == 0 or gen == self._stop_gen:
+            self._stop.clear()
         self._msg("СТОП: рука остановлена")
 
     # --- «Демо»: размах и скорость -- две точки, ход по суставам (rawshan/station/demo.py) ---------

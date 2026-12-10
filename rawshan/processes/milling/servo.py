@@ -139,8 +139,20 @@ def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S):
     if len(P) < 2:
         return []
     F = F * max(1.0, min(100.0, float(pct))) / 100.0
+    # G4 (dwell_s на команде): рука стоит в точке, с которой эта команда начинается. Для потока это
+    # отдельный кусок из одинаковых точек -- суставы держатся на месте, ServoEsJ не прерывается.
+    dwell_at, dwell_cmd = {}, {}
+    for k, c in enumerate(cmds):
+        sec = float(c.get("dwell_s") or 0.0)
+        if sec <= 0:
+            continue
+        before = np.flatnonzero(K < k)
+        i = int(before[-1]) if len(before) else 0          # the very first command: hold at the start
+        dwell_at[i] = dwell_at.get(i, 0.0) + sec
+        dwell_cmd[i] = k
     # вершина, где начинается команда с паузой: последняя вершина предыдущей команды
-    cut = sorted({int(np.flatnonzero(K < k)[-1]) for k in pauses if k > 0 and (K < k).any() and (K >= k).any()})
+    cut = sorted({int(np.flatnonzero(K < k)[-1]) for k in pauses if k > 0 and (K < k).any() and (K >= k).any()}
+                 | {i for i in dwell_at if 0 < i < len(P) - 1})
     bounds = [0] + [c for c in cut if 0 < c < len(P) - 1] + [len(P) - 1]
     out = []
     for a, b in zip(bounds, bounds[1:]):
@@ -153,8 +165,22 @@ def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S):
         rpy = r[seg] + (r[np.minimum(seg + 1, len(r) - 1)] - r[seg]) * frac[:, None]
         k_next = K[a + 1] if a + 1 < len(K) else K[a]
         out.append(dict(poses=np.hstack([pos, rpy]), cmd=K[a:b + 1][np.minimum(seg + 1, len(p) - 1)],
-                        seconds=total, pause_k=int(k_next) if int(k_next) in pauses else None))
-    return out
+                        seconds=total, pause_k=int(k_next) if int(k_next) in pauses else None, start=a))
+    # кусок-пауза ставится перед своим куском; просьба оператору (M3 / M0) на той же точке -- до паузы,
+    # иначе шпиндель включался бы уже после неё
+    final = []
+    for ch in out:
+        a = ch.pop("start")
+        sec = dwell_at.get(a)
+        if sec:
+            n = max(1, int(round(sec / dt)))
+            hold = np.hstack([np.repeat(P[a][None, :], n, axis=0), np.repeat(R[a][None, :], n, axis=0)])
+            pause_k = ch["pause_k"]
+            ch["pause_k"] = None
+            final.append(dict(poses=hold, cmd=np.full(n, dwell_cmd.get(a, K[a])), seconds=n * dt,
+                              pause_k=pause_k))
+        final.append(ch)
+    return final
 
 
 def jump_limits(vmax):

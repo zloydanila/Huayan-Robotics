@@ -133,7 +133,13 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
         cut = next((c["speed"] for c in cmds if c["speed"] != rapid), None)
         pre[-1]["speed"] = min(rapid, cut) if cut else rapid
     cmds = pre + cmds
-    # паузы: перед первой командой, строка которой позже события
+    # G4: the robot waits at that point of the program itself (before the next move of that line)
+    for e in events:
+        if e.kind == "dwell" and e.value and e.value > 0:
+            k = next((i for i, c in enumerate(cmds) if c["line"] and c["line"] >= e.line), None)
+            if k is not None:
+                cmds[k]["dwell_s"] = cmds[k].get("dwell_s", 0.0) + float(e.value)
+    # паузы: перед первой командой, строка которой позже события (или на ней же: M3 в одной строке с G1)
     pauses = {}
     if from_line and spindle_on is not None and not lift_mm and pre:     # продолжение резки: шпиндель -- до спуска
         pauses[len(pre) - 1] = (f"продолжение со строки {from_line}: включите шпиндель ({G.rpm_text(spindle_on)}) "
@@ -142,11 +148,16 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
         text = None
         if e.kind == "spindle" and e.start and not lift_mm:     # any M3 / M4, also without S
             text = f"строка {e.line}: включите шпиндель ({G.rpm_text(e.value)}) и нажмите «Продолжить»"
+        elif e.kind == "spindle" and not lift_mm:               # M5: the spindle is switched by hand, not by us
+            text = f"строка {e.line}: выключите шпиндель и нажмите «Продолжить»"
+        elif e.kind == "tool" and not lift_mm:                  # M6: the tool is changed by hand (QuickLink later)
+            text = (f"строка {e.line}: смените инструмент на T{int(e.value)} "
+                    "и нажмите «Продолжить»")
         elif e.kind == "pause":
             text = f"строка {e.line}: пауза в программе (M{e.value}) -- «Продолжить»"
         if text is None:
             continue
-        k = next((i for i, c in enumerate(cmds) if c["line"] > e.line), None)
+        k = next((i for i, c in enumerate(cmds) if c["line"] >= e.line), None)
         if k is not None and k not in pauses:
             pauses[k] = text
     # скругление стыков: 0 -- в конце, перед паузой, на очень коротких командах

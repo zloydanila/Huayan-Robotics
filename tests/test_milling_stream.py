@@ -59,6 +59,43 @@ class Build(unittest.TestCase):
         self.assertGreater(len(hel), 30)                                     # ~63 mm at ~1 mm
         self.assertAlmostEqual(hel[-1]["to"][2], 18.0, delta=1e-6)
 
+    def test_g4_waits_before_the_next_move(self):
+        cmds, _ = build("G21 G90\nG0 X0 Y0 Z0\nG1 X10 F600\nG4 P1.5\nG1 X20\nM30\n")
+        dwell = [c for c in cmds if c.get("dwell_s")]
+        self.assertEqual(len(dwell), 1)
+        self.assertAlmostEqual(dwell[0]["dwell_s"], 1.5)
+        self.assertEqual(dwell[0]["line"], 5)                            # the move after G4, not before it
+
+    def test_g4_sum_of_two_dwells_on_one_line(self):
+        cmds, _ = build("G21 G90\nG0 X0 Y0 Z0\nG4 P0.5\nG4 P0.25\nG1 X10 F600\nM30\n")
+        dwell = [c for c in cmds if c.get("dwell_s")]
+        self.assertEqual(len(dwell), 1)
+        self.assertAlmostEqual(dwell[0]["dwell_s"], 0.75)
+
+    def test_m3_on_the_same_line_pauses_before_that_move(self):
+        cmds, pauses = build("G21 G90\nG0 X0 Y0 Z0\nG1 X10 F600 M3 S9000\nM30\n")
+        self.assertEqual(len(pauses), 1)
+        k = next(iter(pauses))
+        self.assertEqual(cmds[k]["line"], 3)                             # the cut itself, not the next one
+        self.assertEqual(cmds[k - 1]["radius"], 0.0)                     # stops before the spindle prompt
+
+    def test_m6_tool_change_pauses_before_the_next_move(self):
+        cmds, pauses = build("G21 G90\nG0 X0 Y0 Z0\nM6 T2\nG1 X10 F600\nM30\n")
+        self.assertEqual(len(pauses), 1)
+        k = next(iter(pauses))
+        self.assertEqual(cmds[k]["line"], 4)
+        self.assertIn("смените инструмент на T2", pauses[k])
+
+    def test_m5_stops_the_spindle_before_the_next_move(self):
+        cmds, pauses = build("G21 G90\nG0 X0 Y0 Z0\nM3 S9000\nG1 X10 F600\nM5\nG0 Z5\nM30\n")
+        self.assertIn("выключите шпиндель", " ".join(pauses.values()))
+        k = next(i for i, text in pauses.items() if "выключите" in text)
+        self.assertEqual(cmds[k]["line"], 6)                             # before the G0 that follows M5
+
+    def test_m5_at_the_end_needs_no_pause(self):
+        _cmds, pauses = build("G21 G90\nG0 X0 Y0 Z0\nM3 S9000\nG1 X10 F600\nM5\nM30\n")
+        self.assertNotIn("выключите", " ".join(pauses.values()))
+
     def test_pause_before_spindle_has_radius_zero(self):
         cmds, pauses = build("G21 G90\nG0 Z5\nM3 S12000\nG0 X10\nG1 Z-1 F600\nG1 X20\nM30\n")
         self.assertEqual(len(pauses), 1)
@@ -112,8 +149,8 @@ class Merge(unittest.TestCase):
 
     def test_spindle_without_s_still_pauses(self):
         cmds, pauses = build("G21 G90\nG0 X0 Y0 Z0\nM3\nG1 X10 F600\nM5\nG1 X20\nM30\n")
-        self.assertEqual(len(pauses), 1)
-        self.assertIn("не заданы", list(pauses.values())[0])
+        self.assertEqual(len(pauses), 2)                     # M3: turn on (rpm unknown), M5: turn off
+        self.assertIn("не заданы", next(t for t in pauses.values() if "включите" in t))
 
     def test_from_line_after_m3_without_s(self):
         text = "G21 G90\nG0 Z5\nM3\nG0 X10 Y0\nG1 Z-1 F600\nG1 X40\nG1 Y20\nG0 Z5\nM5\nM30\n"

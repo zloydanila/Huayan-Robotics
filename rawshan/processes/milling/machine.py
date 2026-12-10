@@ -89,6 +89,7 @@ def _plan_times(cmds, acc=None):
     out, t = [0.0], 0.0
     a = float(acc) if acc else None
     for c in cmds:
+        t += float(c.get("dwell_s") or 0.0)             # G4 before this command
         L, v = float(c.get("length") or 0.0), max(float(c.get("speed") or 1.0), 1e-3)
         t += 2.0 * math.sqrt(L / a) if a and L < v * v / a else L / v
         out.append(t)
@@ -626,6 +627,9 @@ class Machine:
             raise RuntimeError("номер строки -- 0 и больше")
         if not 0.0 <= lift <= 100.0:
             raise RuntimeError("подъём для прогона в воздухе: 0…100 мм")
+        if self.job is not None:
+            # a second program would replace the running one while its commands are still in the controller
+            raise RuntimeError("программа уже идёт -- сначала «Стоп»")
         if self.ucs is None:
             raise RuntimeError("сначала задайте UCS детали")
         if not self.program:
@@ -719,9 +723,14 @@ class Machine:
         if self.arm is not None:
             self.arm.stop()
         was = self.job is not None
-        if was:
-            self._remember_stop(self.job)
-        self.job = None
+        try:
+            if was:
+                self._remember_stop(self.job)
+        except Exception:
+            # the resume line is a convenience; the emergency path must never fail on it
+            self.resume_at = None
+        finally:
+            self.job = None
         self._confirm = None
         self.msg("СТОП" + (f": {reason}" if reason else ": рука остановлена") +
                  (" -- программа прервана" if was else "") +
@@ -731,12 +740,14 @@ class Machine:
     def _remember_stop(self, job):
         """Строка, с которой продолжать: команда, которую рука выполняла (её начало ещё не дорезано);
         пока рука в подходе (команды без строки программы) -- первая строка программы после него."""
-        cmds = job["cmds"]
+        cmds = job.get("cmds") or []
         if not cmds:
             return
-        k = min(job["cur"], len(cmds) - 1)
+        k = min(int(job.get("cur") or 0), len(cmds) - 1)
         line = next((c.get("line0", c["line"]) for c in cmds[k:] if c.get("line")), job.get("from_line") or 0)
-        self.resume_at = dict(program=job["program"], line=int(line), lift=job["lift"])
+        if not line:
+            return                                  # nothing of the program has been reached yet
+        self.resume_at = dict(program=job.get("program", ""), line=int(line), lift=job.get("lift", 0.0))
 
     def _stream_tick(self, s: dict) -> bool:
         """Подкладывает команды в очередь контроллера (до STREAM_AHEAD после текущей), у паузы (M3 / M0)
@@ -759,9 +770,25 @@ class Machine:
             s.update(paused=True, pause_k=limit, prompt=s["pauses"][limit])
             self.msg(s["pauses"][limit], "warn")
             return False
+        sent0 = s["sent"]
         while s["sent"] < limit and s["sent"] - s["cur"] < STREAM_AHEAD:
             k = s["sent"]
             c = cmds[k]
+            if c.get("dwell_s"):
+                # G4: the arm waits at this point of the program itself, no «Продолжить». The queue before it
+                # must run out first -- otherwise the controller executes buffered moves during the pause.
+                # A tick that queued something must not start the timer: the controller has not begun moving it.
+                dwell = float(c["dwell_s"])
+                if not idle or s["sent"] != sent0:
+                    return False
+                until = s.get("dwell_until")
+                if until is None:
+                    s.update(dwell_until=time.monotonic() + dwell, prompt=f"пауза {dwell:g} с (G4)")
+                    return False
+                if time.monotonic() < until:
+                    return False
+                s.update(dwell_until=None, prompt="")
+                c.pop("dwell_s", None)
             if c["kind"] == "C":
                 start = cmds[k - 1]["to"] if k > 0 else s["start_pose"]
                 ret = arm.queue_arc(start, c["via"], c["to"], c["speed"], s["acc"], c["radius"], k + 1)
@@ -885,7 +912,7 @@ class Machine:
         self.pose = self._read_pose()
         if self.job is not None:
             j, now = self.job, time.monotonic()
-            if not (j["paused"] or j["held"]):           # время в движении -- без пауз (для остатка)
+            if not (j.get("paused") or j.get("held")):   # время в движении -- без пауз (для остатка)
                 j["t_move"] = j.get("t_move", 0.0) + now - j.get("t_tick", now)
                 _remaining_tick(j, self._speed_pct)
             j["t_tick"] = now

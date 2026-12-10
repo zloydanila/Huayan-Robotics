@@ -49,6 +49,29 @@ class Servo(unittest.TestCase):
         fast = SV.chunks(cmds, {}, (0.0, 0, 0, 180, 0, 0), 2500.0, 100)
         self.assertGreater(slow[0]["seconds"], 1.8 * fast[0]["seconds"])
 
+    def test_g4_is_a_holding_chunk(self):
+        cmds = [dict(kind="L", to=(10.0, 0, 0, 180, 0, 0), speed=20.0, line=1, length=10.0),
+                dict(kind="L", to=(20.0, 0, 0, 180, 0, 0), speed=20.0, line=2, length=10.0, dwell_s=0.5)]
+        ch = SV.chunks(cmds, {}, (0.0, 0, 0, 180, 0, 0), 2500.0, 100)
+        self.assertEqual(len(ch), 3)                                         # подъезд, пауза, остаток
+        before, hold, after = ch
+        self.assertGreaterEqual(len(hold["poses"]), 48)
+        self.assertLess(float(np.ptp(hold["poses"], axis=0).max()), 1e-9)    # суставы стоят на месте
+        self.assertAlmostEqual(hold["seconds"], 0.5, delta=0.02)
+        self.assertTrue(np.allclose(hold["poses"][0], before["poses"][-1]))   # пауза -- в точке стыка
+        self.assertTrue(np.allclose(after["poses"][0], hold["poses"][0]))
+        self.assertAlmostEqual(sum(c["seconds"] for c in ch), before["seconds"] + after["seconds"] + 0.5,
+                               delta=0.03)
+
+    def test_pause_on_the_dwell_point_comes_before_it(self):
+        cmds = [dict(kind="L", to=(10.0, 0, 0, 180, 0, 0), speed=20.0, line=1, length=10.0),
+                dict(kind="L", to=(20.0, 0, 0, 180, 0, 0), speed=20.0, line=2, length=10.0, dwell_s=0.3)]
+        ch = SV.chunks(cmds, {1: "включите шпиндель"}, (0.0, 0, 0, 180, 0, 0), 2500.0, 100)
+        self.assertEqual(len(ch), 3)
+        self.assertIsNone(ch[0]["pause_k"])
+        self.assertEqual(ch[1]["pause_k"], 1)                                # просьба -- ДО паузы
+        self.assertIsNone(ch[2]["pause_k"])
+
     def test_angles_do_not_wrap_the_wrist_round(self):
         cmds = [dict(kind="L", to=(10.0, 0, 0, 180.0, 0, 0), speed=20.0, line=1, length=10.0)]
         ch = SV.chunks(cmds, {}, (0.0, 0, 0, -179.9, 0, 0), 2500.0, 100)
