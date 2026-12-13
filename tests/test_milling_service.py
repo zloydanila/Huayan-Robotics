@@ -32,8 +32,14 @@ class MillingOnStation(unittest.TestCase):
         paths.MILLING_DIR, MP.store_file = self._old
 
     def run_cmd(self, _cmd, **kw):
+        # Wait for the worker to process the command AND publish its next snapshot before moving
+        # the simulated arm to the next contact. A fixed sleep could record two touches at one pose.
+        seen = []
+        self.svc._cmd_test_barrier = lambda: seen.append(self.svc._snapshot)
         self.svc.command(_cmd, **kw)
-        time.sleep(0.3)
+        self.svc.command("test_barrier")
+        self.assertTrue(fakes.wait_for(lambda: seen and self.svc._snapshot is not seen[0], 3, self.svc, step=0.02),
+                        f"Нет снимка после {_cmd}")
 
     def msgs(self, n=4):
         return " | ".join(fakes.last_messages(self.svc, n))

@@ -7,6 +7,7 @@
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import sys
  
@@ -51,12 +52,12 @@ def command_args(name, body):
         if k not in ALL_COMMANDS.get(name, set()):
             continue
         if k == "dir":
-            if v in JOG_DIRS:
+            if isinstance(v, str) and v in JOG_DIRS:
                 args[k] = v
         elif k in NAME_ARGS:
             if isinstance(v, str) and len(v) <= 120 and not any(c in v for c in "/\\\0"):
                 args[k] = v.strip()
-        elif isinstance(v, (int, float)) and not isinstance(v, bool):
+        elif isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
             args[k] = v
     return args
  
@@ -77,10 +78,14 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
     async def lifespan(app: FastAPI):
         app.state.client = httpx.AsyncClient(base_url=upstream, timeout=20.0, follow_redirects=False)
         app.state.forwarders = await start_forwarders(controller, FORWARD_PORTS) if pendant else []
-        yield
-        for srv in app.state.forwarders:
-            srv.close()
-        await app.state.client.aclose()
+        try:
+            yield
+        finally:
+            if service is None:
+                await asyncio.to_thread(app.state.svc.shutdown)
+            for srv in app.state.forwarders:
+                srv.close()
+            await app.state.client.aclose()
 
     app = FastAPI(title="Rawshan -- фрезеровщик", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.svc = service or MillService(host=controller)
@@ -115,8 +120,13 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
             return JSONResponse({"ok": False, "error": f"unknown command {name}"}, status_code=404)
         body = await _json(request)
         svc = request.app.state.svc
+        args = command_args(name, body)
+        if name == "run" and ("lift" not in args or set(args) != set(body)):
+            return _err("Укажите числовое смещение прогона. Для резки нужен явный ноль")
+        if name == "ucs_point" and args.get("n") not in (1, 2, 3, 4):
+            return _err("Укажите номер точки от 1 до 4")
         svc.heartbeat()
-        svc.command(name, **command_args(name, body))
+        svc.command(name, **args)
         return {"ok": True}
  
     # --- программы G-code (без робота) -----------------------------------------

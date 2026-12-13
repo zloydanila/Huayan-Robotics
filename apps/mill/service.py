@@ -38,6 +38,10 @@ class MillService:
         self.messages = collections.deque(maxlen=50)
         self.machine = Machine(None, self.msg, store_file or paths.calib_file("milling.json"))
         self._cmds = queue.Queue()
+        self._generation = 0
+        self._command_lock = threading.Lock()
+        self._stopping = threading.Event()
+        self.machine.stop_requested = self._stopping.is_set
         self._lock = threading.Lock()
         self._snapshot = {}
         self._last_heartbeat = time.monotonic()
@@ -48,7 +52,23 @@ class MillService:
 
     # --- то, что зовёт сервер --------------------------------------------------
     def command(self, name, **kw):
-        self._cmds.put((name, kw))
+        with self._command_lock:
+            if name == "stop":
+                self._stopping.set()
+                self._generation += 1
+            if self._stopping.is_set() and name not in ("stop", "disconnect", "jog_stop"):
+                return
+            self._cmds.put((self._generation, name, kw))
+        if name == "stop":
+            self._halt()
+
+    def _halt(self):
+        arm = self.arm
+        if arm is not None:
+            try:
+                arm.stop()
+            except Exception:
+                log.exception("Immediate stop failed")
 
     def heartbeat(self):
         self._last_heartbeat = time.monotonic()
@@ -59,6 +79,8 @@ class MillService:
 
     def shutdown(self):
         self._running = False
+        self._stopping.set()
+        self._halt()
         self._thread.join(timeout=3)
 
     # --- внутри ------------------------------------------------------------------
@@ -69,7 +91,7 @@ class MillService:
     def _loop(self):
         while self._running:
             self._handle_commands()
-            if self.status == "ready":
+            if self.status == "ready" and not self._stopping.is_set():
                 try:
                     self._watchdog()
                     self.machine.tick()
@@ -93,11 +115,21 @@ class MillService:
     def _handle_commands(self):
         while True:
             try:
-                name, kw = self._cmds.get_nowait()
+                generation, name, kw = self._cmds.get_nowait()
             except queue.Empty:
                 return
+            if not self._running:
+                return
+            if generation != self._generation and name != "disconnect":
+                continue
             try:
-                if name == "connect":
+                if name == "stop":
+                    self._jog_until = 0.0
+                    self.machine.stop()
+                    with self._command_lock:
+                        if self._running and generation == self._generation:
+                            self._stopping.clear()
+                elif name == "connect":
                     self._connect()
                 elif name == "disconnect":
                     self._disconnect()
@@ -109,15 +141,20 @@ class MillService:
                         raise RuntimeError("сначала подключитесь к роботу")
                     if name in ("run", "check", "ucs_point", "zero_here"):
                         self._jog_halt()
-                    if name == "stop":
-                        self._jog_until = 0.0
                     self.machine.command(name, **kw)
                 else:
                     raise RuntimeError(f"неизвестная команда {name}")
-            except RuntimeError as e:
-                self.msg(f"«{name}» не выполнена: {e}", "warn")
             except ElfinError as e:
                 self.msg(f"Ошибка робота: {e}", "error")
+                self._halt()
+                self._disconnect()
+            except (RuntimeError, ValueError, TypeError, OverflowError) as e:
+                self.msg(f"«{name}» не выполнена: {e}", "warn")
+            except Exception:
+                log.exception("Command failed: %s", name)
+                self._halt()
+                self._disconnect()
+                self.msg(f"Сбой команды «{name}». Подключение сброшено", "error")
 
     # --- джог -------------------------------------------------------------------------
     def _jog_vector(self, dir, frame):
@@ -136,8 +173,8 @@ class MillService:
     def _jog_ready(self):
         if self.status != "ready" or self.arm is None:
             raise RuntimeError("сначала подключитесь к роботу")
-        if self.machine.job is not None:
-            raise RuntimeError("идёт программа -- джог нельзя")
+        if self.machine.job is not None or self.machine._check_job is not None or self._stopping.is_set():
+            raise RuntimeError("Идёт программа, проверка или остановка. Джог недоступен")
 
     def _jog(self, dir="", speed=10.0, frame=0):
         """Один тик «держу кнопку»: SpeedL на JOG_WATCHDOG_S. Отпустили / связь пропала -- рука встаёт сама."""

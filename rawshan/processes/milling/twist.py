@@ -30,7 +30,7 @@ class Twist:
             raise TwistError("точки 2 и 3 на одной прямой с нулём")
         self._inv = (d / det, -b / det, -c / det, a / det)
         self.u4, self.v4 = self._uv(p4[0], p4[1])
-        if self.u4 * self.v4 < MIN_UV:
+        if min(self.u4, self.v4) <= 0 or self.u4 * self.v4 < MIN_UV:
             raise TwistError("точка 4 слишком близко к краю 0→2 или 0→3 -- коснитесь в дальнем углу детали "
                              f"(сейчас {self.u4:.2f} и {self.v4:.2f} сторон, нужно около 1 и 1)")
         self.z4 = float(p4[2])
@@ -48,6 +48,13 @@ class Twist:
         u = min(max(u, 0.0), self._umax)
         v = min(max(v, 0.0), self._vmax)
         return self._k * u * v
+
+    @property
+    def max_dz(self):
+        """Upper bound over the entire clamped patch, including beyond the fourth touch."""
+        return max(0.0, self._k * self._umax * self._vmax)
+
+    __call__ = dz
 
     def to_dict(self):
         return dict(p2=self.p2, p3=self.p3, p4=self.p4)

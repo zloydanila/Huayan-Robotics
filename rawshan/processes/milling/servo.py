@@ -153,6 +153,9 @@ def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S):
     # вершина, где начинается команда с паузой: последняя вершина предыдущей команды
     cut = sorted({int(np.flatnonzero(K < k)[-1]) for k in pauses if k > 0 and (K < k).any() and (K >= k).any()}
                  | {i for i in dwell_at if 0 < i < len(P) - 1})
+    # Each approach leg must end at rest. The machine verifies its endpoint before the next chunk.
+    cut = sorted(set(cut) | {int(np.flatnonzero(K == i)[-1]) for i, c in enumerate(cmds)
+                             if c.get("approach") and (K == i).any()})
     bounds = [0] + [c for c in cut if 0 < c < len(P) - 1] + [len(P) - 1]
     out = []
     for a, b in zip(bounds, bounds[1:]):

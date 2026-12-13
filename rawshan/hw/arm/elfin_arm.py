@@ -219,6 +219,11 @@ class ElfinArm:
         self._check(self.cps.HRIF_ReadCurTCP(self.box_id, self.rbt_id, result), "ReadCurTCP")
         return tuple(float(v) for v in result[0:6])
 
+    def read_cur_ucs(self) -> tuple:
+        result = []
+        self._check(self.cps.HRIF_ReadCurUCS(self.box_id, self.rbt_id, result), "ReadCurUCS")
+        return tuple(float(v) for v in result[:6])
+
     def read_joint_limits(self) -> tuple:
         """(joint_min[6], joint_max[6]) in degrees, as set on the controller (HRIF_ReadMaxRange)."""
         result = []

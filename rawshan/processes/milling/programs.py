@@ -3,6 +3,7 @@
 Names are plain file names (letters, digits, space, . _ - and Cyrillic), with a G-code extension; anything
 with a path in it is refused, so a request can never reach outside the folder.
 """
+import hashlib
 import os
 import re
 import time
@@ -48,6 +49,12 @@ def load_text(name: str) -> str:
         raise ProgramError("нет такой программы")
     with open(path, encoding="utf-8", errors="replace") as f:
         return f.read()
+
+
+def parse_saved(name):
+    """Bind the check to the content read, even if an upload overwrites the same name."""
+    text = load_text(name)
+    return G.parse(text), hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def listing(limit: int = 30) -> list:

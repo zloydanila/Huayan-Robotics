@@ -116,6 +116,84 @@ RUN_MIN_GAP_MM = 1.0        # point-by-point MoveL: no stops closer than this (a
 SAFE_ABOVE_MM = 5.0         # the approach passes this much above the highest point of the program
 
 
+def require_frame(arm):
+    """The queue targets TCP/Base. Coordinates read in another frame cannot be reused as flange/base."""
+    for name, read in (("TCP", arm.read_cur_tcp), ("UCS", getattr(arm, "read_cur_ucs", None))):
+        if read is None:  # simulated arm only has the base frame
+            continue
+        v = read()
+        if len(v) != 6 or not np.allclose(v, 0.0, atol=1e-3):
+            raise RuntimeError(f"Контроллер: ненулевой {name}. Для фрезеровки нужны базовые оси и нулевой TCP")
+
+
+def require_orientation(pose, rpy):
+    # With no measured cutter length a rotation at a contact has an unknown swept volume.
+    turn = U.axis_angle_deg(pose, (0, 0, 0, *rpy))
+    if not np.isfinite(pose).all() or not np.isfinite(rpy).all() or turn > 0.1:
+        raise RuntimeError(f"Поворот фланца относительно рабочей позы {turn:.2f}°. "
+                           "Нужна одинаковая ориентация при касаниях и старте (допуск 0,1°)")
+
+
+def approach(prog, ucs, zero, current_tip, zcorr=None, from_line=0):
+    """Tip waypoints in base. Travel in one plane parallel to the UCS, clear of the entire twist."""
+    first = next(m for m in prog.moves if m.line >= from_line)
+    cur = U.to_ucs(ucs, current_tip)
+    start = np.add(zero, first.pts[0], dtype=float)
+    peak = getattr(zcorr, "max_dz", 0.0)
+    if zcorr is not None:
+        peak = max(peak, zcorr(*cur[:2]), zcorr(*start[:2]))
+        start[2] += zcorr(*start[:2])
+    top = max(p[2] for m in prog.moves for p in m.pts) + zero[2]
+    safe = max(cur[2], max(0.0, top) + peak + SAFE_ABOVE_MM)
+    targets = [("отход", (*cur[:2], safe)), ("переход", (*start[:2], safe))]
+    # A CAM prologue G0 Z5 starts at an implicit Z0. Never touch that fictitious zero first.
+    if first.kind == "rapid" and first.pts[-1][2] > 0 and not from_line:
+        x, y = np.add(zero[:2], first.pts[-1][:2])
+        targets.append(("над первым G0", (x, y, safe)))
+    else:
+        targets.append(("подвод", start))
+    prev = current_tip[:3]
+    for label, q in targets:
+        pt = U.from_ucs(ucs, q)
+        if not np.isfinite(pt).all():
+            raise RuntimeError("Некорректные координаты подхода")
+        if math.dist(prev, pt) > 1e-4:
+            yield label, pt
+            prev = pt
+
+
+def checked_route(prog, ucs, zero, rpy, current_tip, rapid=RUN_RAPID_MM_S, zcorr=None):
+    route, marks, step = program_route(prog, ucs, zero, rpy, rapid_mm_s=rapid, zcorr=zcorr)
+    pre, labels = [], []
+    for label, p in approach(prog, ucs, zero, current_tip, zcorr):
+        pre.append(((*p, *rpy), rapid, label))
+        labels.append((0, tuple(np.subtract(U.to_ucs(ucs, p), zero))))
+    return pre + route, labels + marks, step
+
+
+def check_entry(arm, pose, cmds, limits, vmax, space, stopped):
+    """Check the actual flange path now, including a changed starting pose, lift or resume line."""
+    from rawshan.motion.arm_route import route_check
+    route = []
+    for c in cmds:
+        if not c.get("approach"):
+            break
+        route.append((c["to"], c["speed"], c["approach"]))
+    if not route:
+        return
+    job = route_check(route, lambda p, seed: arm.inverse_kin(p, seed, (0.0,) * 6),
+                      pose, arm.read_joint_pose(), limits, vmax, space, start_speed=route[0][1])
+    try:
+        while not stopped():
+            next(job)
+        raise RuntimeError("Подход отменён кнопкой СТОП")
+    except StopIteration as result:
+        rep = result.value
+    if rep["worst"] == "bad":
+        reason = next(text for status, text in rep["issues"] if status == "bad")
+        raise RuntimeError(f"Подход недоступен. {reason}")
+
+
 def flange_pose(tip_pose, tcp):
     """Tip pose [x y z rx ry rz] -> the flange pose for the controller's default (zero) TCP."""
     r = U.rot(*tip_pose[3:6])
@@ -136,13 +214,9 @@ def run_route(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0):
         return [], [], {}
     route = [(pose, min(speed, RUN_RAPID_MM_S), lbl) for pose, speed, lbl in route_t]   # nothing faster for now
     lines = [ln for ln, _ in marks]
-    top = max(p[2] for m in prog.moves for p in m.pts) + z0[2] + SAFE_ABOVE_MM
-    cur_u = U.to_ucs(ucs, current_tip[:3])
-    first_u = U.to_ucs(ucs, route[0][0][:3])
-    safe = max(top, cur_u[2])
-    pre = [U.from_ucs(ucs, (cur_u[0], cur_u[1], safe)), U.from_ucs(ucs, (first_u[0], first_u[1], safe))]
-    route = [((*p, *rpy), RUN_RAPID_MM_S, "подход") for p in pre] + route
-    lines = [0, 0] + lines
+    pre = [((*p, *rpy), RUN_RAPID_MM_S, label) for label, p in approach(prog, ucs, z0, current_tip)]
+    route = pre + route
+    lines = [0] * len(pre) + lines
     # machine events -> pauses before the first route item of a later line
     pauses = {}
     for e in prog.events:

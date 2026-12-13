@@ -19,19 +19,41 @@ class Build(unittest.TestCase):
     def test_lines_and_approach(self):
         cmds, pauses = build("G21 G90\nG0 Z5\nG0 X10 Y0\nG1 Z-1 F600\nG1 X40\nG0 Z5\nM30\n",
                              here=(130.0, 50.0, 60.0))                       # to the side, above the safe height
-        self.assertEqual([c["kind"] for c in cmds], ["L"] * 7)
-        self.assertEqual([c["line"] for c in cmds[:3]], [0, 0, 2])          # (up: already above) over, down
+        self.assertEqual([c["kind"] for c in cmds], ["L"] * 6)
+        self.assertEqual([c["line"] for c in cmds[:3]], [0, 2, 3])          # above, then direct to G0 Z5
         self.assertAlmostEqual(cmds[0]["to"][2], 60.0)                       # over the first point at Z60
         self.assertAlmostEqual(cmds[0]["to"][0], 100.0)
-        self.assertAlmostEqual(cmds[1]["to"][2], 20.0)                       # down to it: program start Z0
+        self.assertAlmostEqual(cmds[1]["to"][2], 25.0)                       # never dive to the implicit Z0
         low, _ = build("G21 G90\nG0 Z5\nG1 X10 F600\nM30\n", here=(150.0, 50.0, 22.0))
-        self.assertEqual([c["line"] for c in low[:3]], [0, 0, 0])            # up, over, down
+        self.assertEqual([c["line"] for c in low[:3]], [0, 0, 2])            # up, over, down
         self.assertAlmostEqual(low[0]["to"][2], 30.0)                        # top Z5 + 5 above the part
         cut = [c for c in cmds if c["line"] == 5][0]
         self.assertAlmostEqual(cut["speed"], 10.0)                           # F600 = 10 mm/s
         self.assertEqual(cmds[-1]["radius"], 0.0)                            # the last one stops
-        self.assertTrue(all(0 < c["radius"] <= S.BLEND_MM for c in cmds[:-1]))
+        self.assertEqual(cmds[0]["radius"], 0)
+        self.assertTrue(all(0 < c["radius"] <= S.BLEND_MM for c in cmds[1:-1]))
         self.assertEqual(pauses, {})
+
+    def test_air_run_must_clear_the_surface(self):
+        with self.assertRaisesRegex(RuntimeError, "задевает"):
+            build("G0 Z5\nG1 Z-12 F300", lift=10)
+
+    def test_first_combined_rapid_never_dives_to_implicit_zero(self):
+        cmds, _ = build("G0 X10 Y20 Z5\nG1 Z-1 F300", here=(150, 50, 20))
+        self.assertEqual([c["approach"] for c in cmds[:3]], ["отход", "переход", "над первым G0"])
+        self.assertTrue(all(c["to"][2] == 30 for c in cmds[:3]))
+        self.assertEqual(cmds[2]["to"][:2], cmds[3]["to"][:2])
+        self.assertEqual(cmds[3]["to"][2], 25)
+
+    def test_same_speed_does_not_merge_cut_into_rapid(self):
+        cmds, _ = build("G0 X10 Z0\nG1 X20 F1800")
+        self.assertEqual([c["line"] for c in cmds if c["line"]], [1, 2])
+
+    def test_multiple_prompts_before_one_move(self):
+        cmds, pauses = build("G0 Z5\nM5\nT2 M6\nM3 S7000\nG1 X20 F600")
+        text = pauses[len(cmds) - 1]
+        for word in ("выключите", "смените", "включите"):
+            self.assertIn(word, text)
 
     def test_arc_is_one_movec_on_the_arc(self):
         cmds, _ = build("G21 G90\nG0 X0 Y0 Z0\nG1 X10 F600\nG3 X30 Y0 I10 J0\nG1 X40\nM30\n")

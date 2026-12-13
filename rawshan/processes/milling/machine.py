@@ -25,7 +25,6 @@ import time
 import numpy as np
 
 from rawshan.processes.milling import check as C
-from rawshan.processes.milling import gcode as G
 from rawshan.processes.milling import programs as P
 from rawshan.processes.milling import servo as SV
 from rawshan.processes.milling import stream as S
@@ -159,6 +158,8 @@ class Machine:
         self.limits = self.vmax = self.space = None   # пределы руки для проверки (on_connect)
         self.lin_vmax = None                           # линейная скорость контроллера, мм/с (on_connect)
         self._confirm = None
+        self.touch_seq = 0
+        self.stop_requested = lambda: False
         self._speed_pct = 30
         self._ovr_pending = None
         self._store = self._load_store()
@@ -183,7 +184,7 @@ class Machine:
 
     def on_disconnect(self):
         self.job = None
-        self._check_job = None
+        self._changed()
         self.arm = None
         self.pose = None
 
@@ -232,6 +233,25 @@ class Machine:
         """Сменились UCS / ноль / инструмент / программа: прошлая проверка больше не годится."""
         self.check_cancel(quiet=True)
         self.check = None
+        self._confirm = None
+        self.resume_at = None
+
+    def _invalidate_ucs(self):
+        self.ucs = self.fixed_rpy = self.twist = None
+        self.ucs_name = ""
+        self.zero = [0.0] * 3
+        self._changed()
+
+    def _working_pose(self):
+        C.require_frame(self.arm)
+        if not self.arm.is_motion_done():
+            raise RuntimeError("Рука ещё движется")
+        pose = self._read_pose()
+        if self.fixed_rpy is not None:
+            C.require_orientation(pose, self.fixed_rpy)
+            if not self.tool_to_part_deg <= C.TILT_MAX_DEG:
+                raise RuntimeError("Ось фрезы не согласуется с нормалью UCS. Проверьте ось и касания")
+        return pose
 
     # --- команды -------------------------------------------------------------------------------------
 
@@ -270,7 +290,7 @@ class Machine:
     def set_limits(self, feed=None, rapid=None, acc=None, blend=None, merge=None):
         """Макс. подача, скорость холостых ходов (мм/с), ускорение (мм/с²) -- для следующего запуска. Во время
         программы скорость меняет только ползунок % (override контроллера)."""
-        lim = self._store["limits"]
+        lim = self.limits_run
         rng = self.limits_range
         for k, v in (("feed", feed), ("rapid", rapid), ("acc", acc), ("blend", blend), ("merge", merge)):
             if v is None:
@@ -281,6 +301,9 @@ class Machine:
                 raise RuntimeError(f"{LIMIT_NAMES[k]}: {lo:g}…{hi:g}" +
                                    (" (предел контроллера)" if k in ("feed", "rapid") and self.lin_vmax and hi == self.lin_vmax else ""))
             lim[k] = round(v, 3 if k in ("blend", "merge") else 1)
+        if lim != self.limits_run:
+            self._store["limits"] = lim
+            self._changed()
         self._save_store()
         self.msg(f"Запуск: подача до {lim['feed']:g} мм/с, холостой ход {lim['rapid']:g} мм/с, "
                  f"ускорение {lim['acc']:g} мм/с², скругление углов {lim.get('blend', S.BLEND_MM):g} мм, "
@@ -307,9 +330,9 @@ class Machine:
             raise RuntimeError("ось фрезы к фланцу: углы от −180 до 180°")
         self._store["tool_axis"] = [round(ax, 2), round(ay, 2)]
         self._save_store()
-        self._changed()
+        self._invalidate_ucs()
         self.msg("Ось фрезы " + ("соосна фланцу" if ax == ay == 0 else f"к фланцу: {ax:g}° вокруг X, {ay:g}° вокруг Y") +
-                 (" -- UCS «по фрезе» снимите заново" if self.fixed_rpy is not None else ""))
+                 (" -- UCS «по фрезе» снимите заново" if any(self.points) else ""))
 
     def tool_axis_down(self):
         """Фреза сейчас смотрит строго вниз (по уровню): направление вниз в осях фланца -> углы ax, ay оси фрезы."""
@@ -320,7 +343,7 @@ class Machine:
         ax = math.degrees(math.atan2(-float(d[1]), float(d[2])))
         self._store["tool_axis"] = [round(ax, 2), round(ay, 2)]
         self._save_store()
-        self._changed()
+        self._invalidate_ucs()
         tilt = math.degrees(math.acos(max(-1.0, min(1.0, float(d[2])))))
         self.msg(f"Ось фрезы взята: к оси фланца {tilt:.1f}° (X {ax:.1f}°, Y {ay:.1f}°). "
                  + ("UCS «по фрезе» -- «Посчитать заново» (точки снимать не нужно, если фрезу между ними не поворачивали)"
@@ -332,10 +355,17 @@ class Machine:
         бы зеркальной -- ошибка с подсказкой). Высота поверхности в крайних точках фигуры попадает в UCS: наклон
         стола или просадка руки между ними учтены. Фреза всю программу под той ориентацией, что в точке 1 (к
         плоскости она может стоять чуть наклонно -- это показывается), поэтому длина фрезы не нужна."""
+        self._invalidate_ucs()
         p1, p2, p3, p4 = self.points
-        q1, q2 = self.point_poses[0], self.point_poses[1]
+        q1 = self.point_poses[0]
         if p1 is None or p2 is None or p3 is None or q1 is None:
             raise RuntimeError("нужны точка 1 (ноль), точка 2 (вдоль +X) и точка 3 (вдоль +Y)")
+        for point, pose in zip(self.points, self.point_poses):
+            if point is None:
+                continue
+            if pose is None:
+                raise RuntimeError("Нет ориентации касания. Снимите точки заново")
+            C.require_orientation(pose, q1[3:6])
         v, w = np.subtract(p2, p1), np.subtract(p3, p1)
         if np.linalg.norm(v) < 20.0:
             raise RuntimeError("точка 2 ближе 2 см к нулю -- отведите её дальше вдоль края")
@@ -350,6 +380,8 @@ class Machine:
             raise RuntimeError("точка 3 не с той стороны: при таком X ось +Y смотрит в другую сторону (иначе "
                                "деталь вырежется зеркально). Поменяйте края местами: точку 2 снимите вдоль края, где "
                                "была точка 3, а точку 3 -- вдоль края, где была точка 2. Или возьмите ноль в другом углу")
+        if float(z @ up) < math.cos(math.radians(C.TILT_MAX_DEG)):
+            raise RuntimeError("Ось фрезы не согласуется с нормалью детали. Проверьте калибровку оси и порядок точек")
         x = v - z * float(v @ z)
         x = x / np.linalg.norm(x)
         y = np.cross(z, x)
@@ -363,7 +395,8 @@ class Machine:
             try:
                 self.twist = T.Twist(*(U.to_ucs(self.ucs, p) for p in (p2, p3, p4)))
             except T.TwistError as e:
-                self.msg(f"Точка 4 не учтена: {e}", "warn")
+                self._invalidate_ucs()
+                raise RuntimeError(f"Точка 4: {e}. Переснимите её или явно уберите поправку") from e
         self._changed()
         tool_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(z @ up)))))
         self.msg(f"UCS по трём касаниям: начало в точке 1, X к точке 2 ({float(v @ x):.1f} мм), +Y к точке 3 "
@@ -380,12 +413,6 @@ class Machine:
             self.msg(f"Дальний угол на {abs(z4):.2f} мм {'выше' if z4 > 0 else 'ниже'} плоскости трёх точек -- "
                      "поправка Z включена: программа идёт по поверхности через все четыре угла",
                      "warn" if abs(z4) > 1.0 else "info")
-        if q2 is not None:
-            from rawshan.scan.scan_region import rotation_diff_deg
-            turn = rotation_diff_deg(q1, q2)
-            if turn > 1.0:
-                self.msg(f"Между точками 1 и 2 фреза повернулась на {turn:.1f}° -- двигайте джойстиком, не поворачивая",
-                         "warn")
 
     @property
     def tool_to_part_deg(self):
@@ -446,22 +473,32 @@ class Machine:
         if n not in (1, 2, 3, 4):
             raise RuntimeError("точка 1, 2, 3 или 4")
         self._need_arm()
+        C.require_frame(self.arm)
+        if not self.arm.is_motion_done():
+            raise RuntimeError("Дождитесь остановки руки перед касанием")
         pose = self._read_pose()
+        if not np.isfinite(pose).all():
+            raise RuntimeError("Некорректная поза касания")
+        self._invalidate_ucs()
+        if n == 1:  # starting another part must not inherit the previous far corner
+            self.points, self.point_poses = [None] * 4, [None] * 4
         tip = self._tip(pose)
         self.points[n - 1] = [round(v, 3) for v in tip]
         self.point_poses[n - 1] = [round(v, 4) for v in pose]
+        self.touch_seq += 1
         self.msg(f"UCS: точка {n} = ({tip[0]:.1f}, {tip[1]:.1f}, {tip[2]:.1f}) мм")
 
     def ucs_point_clear(self, n=4):
         n = int(n)
         if n not in (1, 2, 3, 4):
             raise RuntimeError("точка 1, 2, 3 или 4")
+        self._invalidate_ucs()
         self.points[n - 1] = None
         self.point_poses[n - 1] = None
         self.msg(f"UCS: точка {n} забыта" + (" -- UCS без поправки по дальнему углу (пересчитайте)" if n == 4 else ""))
 
     def _zcorr(self):
-        return self.twist.dz if self.twist is not None else None
+        return self.twist
 
     def ucs_save(self, ucs=""):
         name = str(ucs).strip()
@@ -469,7 +506,8 @@ class Machine:
             raise RuntimeError("имя UCS: буквы, цифры, пробел, _ - (до 40)")
         if self.ucs is None:
             raise RuntimeError("UCS не задан")
-        self._store["ucs"][name] = dict(pose=self.ucs, points=self.points, zero=self.zero, fixed_rpy=self.fixed_rpy,
+        self._store["ucs"][name] = dict(pose=self.ucs, points=list(self.points), zero=self.zero, fixed_rpy=self.fixed_rpy,
+                                        point_poses=list(self.point_poses), tool_axis=list(self.tool_axis),
                                         twist=None if self.twist is None else self.twist.to_dict(),
                                         created=time.strftime("%Y-%m-%d %H:%M"))
         self._save_store()
@@ -484,13 +522,22 @@ class Machine:
         if not d.get("fixed_rpy"):
             raise RuntimeError(f"UCS «{name}» снят старым способом (по трём точкам, с длиной фрезы) -- снимите его "
                                "заново: «Настройка UCS»")
+        if "tool_axis" in d and not np.allclose(d["tool_axis"], self.tool_axis):
+            raise RuntimeError("Ось фрезы изменилась после сохранения UCS. Снимите точки заново")
+        self._invalidate_ucs()
+        try:
+            twist = T.Twist.from_dict(d.get("twist"))
+        except T.TwistError as e:
+            raise RuntimeError(str(e)) from e
+        if len(d.get("points", [])) > 3 and d["points"][3] and twist is None:
+            raise RuntimeError("Для точки 4 нет поправки. Снимите точки заново")
         self.ucs, self.ucs_name = list(d["pose"]), str(name)
         pts = [list(p) if p else None for p in d.get("points", [])]
         self.points = (pts + [None] * 4)[:4]
         self.zero = list(d.get("zero", [0.0, 0.0, 0.0]))
         self.fixed_rpy = list(d["fixed_rpy"])
-        self.point_poses = [None, None, None, None]
-        self.twist = T.Twist.from_dict(d.get("twist"))
+        self.point_poses = list(d.get("point_poses", [None] * 4))
+        self.twist = twist
         self._changed()
         self.msg(f"UCS «{name}» загружен (от {d.get('created', '?')}). Проверьте: поводите руку -- "
                  "координаты в UCS должны совпасть с деталью")
@@ -508,7 +555,7 @@ class Machine:
         if self.ucs is None:
             raise RuntimeError("сначала UCS")
         self._need_arm()
-        u = U.to_ucs(self.ucs, self._tip(self._read_pose()))
+        u = U.to_ucs(self.ucs, self._tip(self._working_pose()))
         if self.twist is not None:                    # Z ноля -- от поверхности с поправкой
             u[2] -= self.twist.dz(u[0], u[1])
         self.zero = [round(v, 3) for v in u]
@@ -533,7 +580,7 @@ class Machine:
 
     def _parse(self):
         try:
-            prog = G.parse(P.load_text(self.program))
+            prog, digest = P.parse_saved(self.program)
         except P.ProgramError as e:
             raise RuntimeError(str(e))
         if not prog.ok:
@@ -541,7 +588,7 @@ class Machine:
                                f"{prog.errors[0][1]}")
         if not prog.moves:
             raise RuntimeError("в программе нет перемещений")
-        return prog
+        return prog, digest
 
     # --- «Проверить»: вся траектория через кинематику контроллера, рука стоит ---------------------------
 
@@ -552,16 +599,19 @@ class Machine:
         if not self.program:
             raise RuntimeError("откройте программу")
         self._need_arm()
-        prog = self._parse()
+        self.check_cancel(quiet=True)
+        self.check = self._confirm = None
+        prog, digest = self._parse()
         arm = self.arm
-        pose = self._read_pose()
+        pose = self._working_pose()
         rpy = self._tool_rpy(pose)
-        route, marks, step = C.program_route(prog, self.ucs, self.zero, rpy, zcorr=self._zcorr())
+        rapid = self.limits_run["rapid"]
+        route, marks, step = C.checked_route(prog, self.ucs, self.zero, rpy, self._tip(pose), rapid, self._zcorr())
         tcp = self._tcp()
         start = (*self._tip(pose), *pose[3:6])
         job = route_check(route, lambda p, seed: arm.inverse_kin(p, seed, tcp), start, arm.read_joint_pose(),
-                          self.limits, self.vmax, self.space, step_mm=step)
-        self._check_job = dict(job=job, marks=marks, done=0, total=0, t0=time.monotonic(), program=self.program,
+                          self.limits, self.vmax, self.space, start_speed=rapid, step_mm=step)
+        self._check_job = dict(job=job, digest=digest, marks=marks, done=0, total=0, t0=time.monotonic(), program=self.program,
                                points=len(route))
         self.check = None
         self.msg(f"Проверяю «{self.program}»: {len(route)} точек, шаг {step:.0f} мм, через кинематику "
@@ -597,7 +647,7 @@ class Machine:
             if st != "ok" and len(marks) < MAX_MARKS:
                 marks.append([*p, st, line])
         unchecked = len(j["marks"]) - len(sts)
-        self.check = dict(program=j["program"], worst=rep["worst"], counts=counts, issues=rep["issues"][:12],
+        self.check = dict(program=j["program"], digest=j["digest"], worst=rep["worst"], counts=counts, issues=rep["issues"][:12],
                           n_issues=len(rep["issues"]), marks=marks, calls=rep.get("calls", 0),
                           seconds=round(time.monotonic() - j["t0"], 1), unchecked=max(0, unchecked))
         text = {"ok": "все точки в порядке", "warn": f"жёлтых {counts['warn']} (близко к пределу)",
@@ -612,8 +662,8 @@ class Machine:
         """Первый ход дальше LONG_MOVE_MM -- только со второго нажатия в течение CONFIRM_WINDOW_S."""
         dist = float(np.linalg.norm(np.subtract(target[:3], self._read_pose()[:3])))
         c = self._confirm
-        if dist > LONG_MOVE_MM and not (c and time.monotonic() < c):
-            self._confirm = time.monotonic() + CONFIRM_WINDOW_S
+        if dist > LONG_MOVE_MM and not (c and time.monotonic() < c[0] and c[1] == target):
+            self._confirm = (time.monotonic() + CONFIRM_WINDOW_S, target)
             self.msg(f"Рука уедет на {dist / 10:.0f} см {where}. Проверьте, что путь свободен, и нажмите кнопку "
                      f"ещё раз в течение {CONFIRM_WINDOW_S:.0f} с", "warn")
             return False
@@ -622,9 +672,10 @@ class Machine:
 
     def run(self, lift=0.0, force=0, from_line=0):
         lift = float(lift)
-        from_line = int(float(from_line or 0))
-        if from_line < 0:
-            raise RuntimeError("номер строки -- 0 и больше")
+        line_number = float(from_line)
+        if not line_number.is_integer() or line_number < 0:
+            raise RuntimeError("номер строки должен быть целым числом от нуля")
+        from_line = int(line_number)
         if not 0.0 <= lift <= 100.0:
             raise RuntimeError("подъём для прогона в воздухе: 0…100 мм")
         if self.job is not None:
@@ -645,7 +696,10 @@ class Machine:
         self._need_arm()
         if self._check_job is not None:
             raise RuntimeError("идёт проверка")
-        prog = self._parse()
+        prog, digest = self._parse()
+        if digest != c["digest"]:
+            self._changed()
+            raise RuntimeError("Файл программы изменён. Нажмите «Проверить» заново")
         spindle_on = None
         if from_line:
             if not any(m.line >= from_line for m in prog.moves):
@@ -653,7 +707,7 @@ class Machine:
             before = [e for e in prog.events if e.kind == "spindle" and e.line < from_line]
             spindle_on = before[-1].value if before and before[-1].start else None   # on (rpm may be 0 = unknown)
         arm = self.arm
-        pose = self._read_pose()
+        pose = self._working_pose()
         rpy = self._tool_rpy(pose)
         lim = self._store["limits"]
         cmds, pauses = S.build(prog, self.ucs, self.zero, rpy, self.tcp_offset, self._tip(pose), lift,
@@ -662,8 +716,11 @@ class Machine:
                                from_line=from_line, spindle_on=spindle_on)
         if not cmds:
             raise RuntimeError("в программе нет перемещений")
-        if not self._long_move_ok(cmds[min(1, len(cmds) - 1)]["to"], "к началу программы"):
+        far = max((c["to"] for c in cmds[:3] if c.get("approach")),
+                  key=lambda p: math.dist(p[:3], pose[:3]), default=cmds[0]["to"])
+        if not self._long_move_ok(far, "к началу программы"):
             return
+        C.check_entry(arm, pose, cmds, self.limits, self.vmax, self.space, self.stop_requested)
         servo = self._store.get("mode") == "servo"
         if servo:
             if not hasattr(arm, "servo_start"):
@@ -673,6 +730,9 @@ class Machine:
                 raise RuntimeError("в программе нет перемещений")
         arm.stop()
         arm.wait_until_ready()
+        if self.stop_requested():
+            return
+        S.verify_target(arm, dict(to=pose, approach="исходная поза"))
         self._set_override(100 if servo else self._speed_pct)   # поток: скорость уже в расчёте пути
         seed = list(arm.read_joint_pose()) if hasattr(arm, "read_joint_pose") else [0.0] * 6
         self.job = dict(acc=lim["acc"], cmds=cmds, pauses=pauses, asked=set(), sent=0, cur=0, start_pose=tuple(pose), seed=seed,
@@ -691,7 +751,7 @@ class Machine:
             tot = sum(c["seconds"] for c in self.job["servo"]["chunks"])
             what += f" ПОТОКОМ (ServoEsJ, {len(self.job['servo']['chunks'])} кусков, по расчёту {tot / 60:.1f} мин)"
         self.msg(f"{what}: «{self.program}», {len(cmds)} команд ({len(cmds) - n_arc} прямых, {n_arc} дуг), "
-                 f"скорость {self._speed_pct}%. СТОП -- красная кнопка. Сначала подъём над деталью и подход "
+                 f"скорость {self._speed_pct}%. СТОП -- красная кнопка. Сначала отход по +Z детали и переход "
                  "к первой точке")
 
     def pause(self):
@@ -720,8 +780,14 @@ class Machine:
 
     def stop(self, reason=""):
         """СТОП: рука встаёт, очередь контроллера очищается (GrpStop), программа снимается."""
-        if self.arm is not None:
-            self.arm.stop()
+        self.check_cancel(quiet=True)
+        try:
+            if self.arm is not None:
+                self.arm.stop()
+        except Exception:
+            self.job = None
+            self._confirm = None
+            raise
         was = self.job is not None
         try:
             if was:
@@ -763,6 +829,8 @@ class Machine:
             s["cur"] = s["sent"]
         if s["held"] or s["paused"]:
             return False
+        if self.stop_requested() or not S.queue_ready(s, arm, idle, now):
+            return False
         if self._ovr_pending is not None and idle:
             self._set_override(self._ovr_pending)
         limit = next((k for k in sorted(s["pauses"]) if k >= s["sent"] and k not in s["asked"]), n)
@@ -774,21 +842,8 @@ class Machine:
         while s["sent"] < limit and s["sent"] - s["cur"] < STREAM_AHEAD:
             k = s["sent"]
             c = cmds[k]
-            if c.get("dwell_s"):
-                # G4: the arm waits at this point of the program itself, no «Продолжить». The queue before it
-                # must run out first -- otherwise the controller executes buffered moves during the pause.
-                # A tick that queued something must not start the timer: the controller has not begun moving it.
-                dwell = float(c["dwell_s"])
-                if not idle or s["sent"] != sent0:
-                    return False
-                until = s.get("dwell_until")
-                if until is None:
-                    s.update(dwell_until=time.monotonic() + dwell, prompt=f"пауза {dwell:g} с (G4)")
-                    return False
-                if time.monotonic() < until:
-                    return False
-                s.update(dwell_until=None, prompt="")
-                c.pop("dwell_s", None)
+            if self.stop_requested() or not S.dwell_ready(s, c, idle, sent0, now):
+                return False
             if c["kind"] == "C":
                 start = cmds[k - 1]["to"] if k > 0 else s["start_pose"]
                 ret = arm.queue_arc(start, c["via"], c["to"], c["speed"], s["acc"], c["radius"], k + 1)
@@ -800,7 +855,10 @@ class Machine:
                     raise RuntimeError(f"контроллер не принял команду {k + 1} (строка {c['line']}): код {ret} "
                                        f"{arm.error_text(ret)}")
                 break
-            s.update(rej_since=None, sent=k + 1, t_last=now)
+            s.update(rej_since=None, sent=k + 1, t_last=time.monotonic())
+            if c.get("approach"):
+                s["await_pose"] = True
+                return False
         return s["sent"] >= n and idle and now - s["t_last"] > 0.5
 
     def _servo_tick(self, s: dict) -> bool:
@@ -834,6 +892,8 @@ class Machine:
             sv["joints"].append(list(q))
             sv["seed"] = list(q)
             sv["k_ik"] += 1
+        if self.stop_requested():
+            return False
         if sv["started"] is None:
             if sv["k_ik"] < min(n, int(SV.PREFILL_S / SV.DT_S)):
                 return False
@@ -842,7 +902,7 @@ class Machine:
         # отдать контроллеру
         if sv["k_push"] < sv["k_ik"] and now - sv["t_read"] >= SV.READ_EVERY_S:
             sv["t_read"] = now
-            if arm.servo_can_push():
+            if arm.servo_can_push() and not self.stop_requested():
                 m = min(SV.BATCH, sv["k_ik"] - sv["k_push"])
                 arm.servo_push(sv["joints"][sv["k_push"]:sv["k_push"] + m])
                 sv["k_push"] += m
@@ -850,6 +910,9 @@ class Machine:
         s["cur"] = int(ch["cmd"][max(i, 0)])
         # кусок пройден
         if sv["k_push"] >= n and now - sv["started"] > ch["seconds"] + 0.3 and arm.is_motion_done():
+            end = s["cmds"][int(ch["cmd"][-1])]
+            if end.get("approach"):
+                S.verify_target(arm, end)
             arm.stop()                                    # выйти из ServoEsJ (как servo_try.py) ...
             arm.wait_until_ready()                        # ... и дождаться StandBy: следующий кусок / MoveL
             if ch["pause_k"] is not None:
@@ -954,9 +1017,10 @@ class Machine:
                     mode=self._store.get("mode", "queue"), limits=self.limits_run,
                     limits_range=self.limits_range, lin_vmax=self.lin_vmax,
                     tool_axis=list(self.tool_axis),
+                    outward=None if self.ucs is None else U.rot(*self.ucs[3:6])[:, 2].round(4).tolist(),
                     tool_to_part_deg=None if self.tool_to_part_deg is None else round(self.tool_to_part_deg, 2),
                     ucs_mode=None if self.ucs is None else ("tool" if self.fixed_rpy else "3pt"),
-                    points=self.points, ucs=self.ucs,
+                    points=list(self.points), touch_seq=self.touch_seq, ucs=self.ucs,
                     ucs_name=self.ucs_name, zero=self.zero,
                     ucs_points=[U.to_ucs(self.ucs, p) if (self.ucs and p) else None for p in self.points],
                     twist=None if self.twist is None else dict(z4=round(self.twist.z4, 3),
