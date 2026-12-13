@@ -32,6 +32,7 @@ from rawshan.processes.milling import servo as SV
 from rawshan.processes.milling import stream as S
 from rawshan.processes.milling import twist as T
 from rawshan.processes.milling.surface import Survey
+from rawshan.processes.milling.guided import Guide
 from rawshan.processes.milling import ucs as U
 
 CHECK_CALLS_PER_TICK = 400          # расчётов кинематики за такт -- не больше, и не дольше CHECK_TICK_BUDGET_S
@@ -49,6 +50,10 @@ _UCS_NAME = re.compile(r"^[\w\- .Ѐ-ӿ]{1,40}$")
 
 # команды страницы и их аргументы (сервер пропускает только эти)
 COMMANDS = {
+    "surface_plan": {"rev", "clearance"},
+    "surface_start": {"rev", "owner"},
+    "surface_step": {"rev", "owner", "step"},
+    "surface_next": {"rev", "owner"},
     "surface_mode": {"mode", "size", "rev"},
     "surface_scan": {"rev"},
     "surface_anchor": {"n", "u", "v", "rev"},
@@ -151,7 +156,7 @@ class Machine:
         self.arm = arm                    # None -- не подключено
         self.msg = msg
         self.store_file = store_file
-        self.survey = self.scanning = None
+        self.guide = self.survey = self.scanning = None
         self.surface_method = "fast"
         self.surface_rev = time.time_ns() // 1000
         self.surface_notice = ""
@@ -275,6 +280,8 @@ class Machine:
         if name not in COMMANDS:
             raise RuntimeError(f"неизвестная команда {name}")
         kw = {k: v for k, v in kw.items() if k in COMMANDS[name]}
+        if self.guiding and name not in ("stop", "surface_step", "surface_next"):
+            raise RuntimeError("Идёт обход поверхности. Для отмены нажмите СТОП")
         if self.job is not None and name in ("ucs_tool", "ucs_load", "ucs_point_clear", "tool_axis",
                                              "tool_axis_down", "zero_reset", "program"):
             raise RuntimeError("Нельзя менять параметры детали во время движения")
@@ -288,6 +295,10 @@ class Machine:
                 raise RuntimeError("Карта уже изменилась. Проверьте текущий шаг")
             if name != "surface_mode" and self.survey is None:
                 raise RuntimeError("Сначала выберите режим карты")
+            if name in ("surface_step", "surface_next", "surface_start") and not self.guide:
+                raise RuntimeError("Сначала рассчитайте маршрут")
+            if name not in ("surface_step", "surface_next", "surface_start"):
+                self.guide = None
             getattr(self, name)(**kw)
             self.surface_rev += 1
             self.surface_notice = ""
@@ -531,7 +542,24 @@ class Machine:
         self.point_poses[n - 1] = None
         self.msg(f"UCS: точка {n} забыта" + (" -- UCS без поправки по дальнему углу (пересчитайте)" if n == 4 else ""))
 
+    @property
+    def guiding(self):
+        return bool(self.guide and self.guide.active)
+
+    def surface_plan(self, clearance=20):
+        self.guide = Guide(self, clearance)
+
+    def surface_start(self, owner=None):
+        self.guide.start_motion(self, owner)
+
+    def surface_step(self, owner=None, step=0):
+        self.guide.manual(self, owner, step=float(step))
+
+    def surface_next(self, owner=None):
+        self.guide.manual(self, owner)
+
     def _drop_map(self):
+        self.guide = None
         if self.scanning:
             self.scanning[1].set()
             self.scanning = None
@@ -606,6 +634,7 @@ class Machine:
                 self.survey.add_view(shot)
             else:
                 self.survey.shot = shot
+                self.survey.shot_origin = U.to_ucs(self.ucs, pose[:3])
         except RuntimeError as exc:
             cancel.set()
             self.surface_notice = str(exc)
@@ -914,6 +943,10 @@ class Machine:
             self.scanning = None
             self.surface_rev += 1
             self.surface_notice = "Съёмка отменена"
+        if self.guide:
+            self.guide = None
+            self.surface_rev += 1
+            self.surface_notice = reason or "Обход отменён. Для продолжения пересчитайте маршрут"
         self.check_cancel(quiet=True)
         try:
             if self.arm is not None:
@@ -1109,6 +1142,12 @@ class Machine:
         self.pose = self._read_pose()
         if self.scanning:
             self._scan_tick()
+        if self.guiding:
+            try:
+                self.guide.tick(self)
+            except RuntimeError as exc:
+                self.stop(str(exc))
+            return
         if self.job is not None:
             j, now = self.job, time.monotonic()
             if not (j.get("paused") or j.get("held")):   # время в движении -- без пауз (для остатка)
@@ -1146,7 +1185,8 @@ class Machine:
                     live["turn"] = round(rotation_diff_deg((0, 0, 0, *self.pose[3:6]), (0, 0, 0, *self.fixed_rpy)), 1)
         surface = self.survey.snapshot() if self.survey else dict(
             mode=self.surface_method, ready=self.surface_method == "fast", missing=None)
-        surface.update(rev=self.surface_rev, scanning=bool(self.scanning), notice=self.surface_notice)
+        surface.update(rev=self.surface_rev, scanning=bool(self.scanning), notice=self.surface_notice,
+                       guide=self.guide.snapshot() if self.guide else None)
         j = self._check_job
         r = self.job
         run = None if r is None else dict(

@@ -193,3 +193,17 @@ body.tab-surface #col-surface { display: flex; grid-column: span 2; }
 
 #sf-frame-choice { max-width:100%; height:auto; min-height:32px; white-space:normal; }
 #sf-loupe { display:block; margin-top:10px; max-width:100%; cursor:crosshair; border-radius:4px; }
+
+#walk-plan, #walk-preview { margin:10px 0; border-top:1px solid var(--border); padding-top:4px; }
+#walk-list { max-height:155px; overflow:auto; margin:10px 0; padding:6px; background:var(--bg); border-radius:5px; font-size:13px; font-variant-numeric:tabular-nums; }
+#walk-list div { display:grid; grid-template-columns:24px 1.4fr 1fr 1fr 1fr; gap:4px; padding:3px; }
+#walk-list .now { color:#82f0c2; background:#244642; }
+#walk-stage { display:block; min-height:24px; color:var(--green); }
+#walk-z { font-size:18px; font-variant-numeric:tabular-nums; margin:8px 0; }
+.walk-steps { display:grid; grid-template-columns:1.6fr repeat(3,1fr); align-items:center; gap:6px; margin:10px 0; }
+.walk-steps button { height:42px; padding:0; font-size:16px; }
+#walk-next { width:100%; margin-top:12px; }
+#walk-control .danger { width:100%; margin-bottom:12px; }
+#walk-control { border-color:var(--blue-h); }
+@media (min-width:801px) { body.walking #col-right { position:sticky; top:68px; } }
+@media (max-width:800px) { body.walking #col-right { order:-1; } }

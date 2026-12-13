@@ -1,0 +1,292 @@
+"""Opt-in, finite measurement itinerary. No contact search or autonomous cutting."""
+import math
+import time
+
+import numpy as np
+
+from rawshan.motion.arm_route import route_check
+from rawshan.processes.milling import check as C, ucs as U
+from rawshan.processes.milling.surface import MAX_Z
+
+TRANSFER = 20.0       # relative to the taught plane, never inferred from unverified camera Z
+WAIT_Z = 12.0
+STEPS = (.1, .5, 2.)
+MAX_VIEWS = 24
+HEARTBEAT = 2.
+SETTLE = .5
+POSE_TOL = .2
+
+
+def _frames(survey, low, high, clearance):
+    """Translate a measured first footprint by integer node pitches.
+
+    Predict overlap for planning only. Actual observations must still pass
+    Survey.add_view. Never improvise further motions if a forecast was wrong.
+    """
+    if not survey.views or survey.footprint is None:
+        raise RuntimeError("Сначала снимите и привяжите первый кадр")
+    source, origin = survey.footprint
+    if not clearance <= origin[2] <= 400:
+        raise RuntimeError(f"Первый снимок нужен на Z от {clearance:g} до 400 мм в UCS")
+    seen = np.isfinite(survey.raw)
+    rows, cols = seen.shape
+    dx, dy = survey.x[1]-survey.x[0], survey.y[1]-survey.y[0]
+    # Cross-correlation counts overlaps for every possible displacement.
+    shape = 2*rows-1, 2*cols-1
+    kernel = np.fft.rfft2(source[::-1, ::-1], s=shape, axes=(0, 1))
+
+    def overlap_count(mask):
+        product = np.fft.rfft2(mask, s=shape, axes=(0, 1)) * kernel
+        return np.rint(np.fft.irfft2(product, s=shape, axes=(0, 1)))
+
+    shifts = np.indices(shape)
+    yy, xx = shifts[0]-rows+1, shifts[1]-cols+1
+    x, y = origin[0]+xx*dx, origin[1]+yy*dy
+    allowed = ((low[0] <= x) & (x <= high[0]) & (low[1] <= y) & (y <= high[1]))
+    area = overlap_count(np.ones(seen.shape))
+    prev = origin[:2]
+    frames = []
+    while not seen.all():
+        overlap = overlap_count(seen)
+        gain = area - overlap
+        valid = allowed & (gain > 0) & (overlap >= 3)
+        if len(frames) >= MAX_VIEWS or not valid.any():
+            raise RuntimeError("Нет маршрута с перекрытием в границах UCS. Добавьте кадр вручную или смените сетку")
+        best = valid & (gain == gain[valid].max())
+        distance = np.hypot(x-prev[0], y-prev[1])
+        idx = np.unravel_index(np.argmin(np.where(best, distance, np.inf)), x.shape)
+        i, j = int(xx[idx]), int(yy[idx])
+        prev = float(x[idx]), float(y[idx])
+        frames.append(("frame", [*prev, origin[2]]))
+        src = source[max(0, -j):min(rows, rows-j), max(0, -i):min(cols, cols-i)]
+        seen[max(0, j):min(rows, rows+j), max(0, i):min(cols, cols+i)] |= src
+    return frames
+
+
+def itinerary(s, clearance):
+    if not TRANSFER <= clearance <= 80:
+        raise RuntimeError("Высота перехода должна быть от 20 до 80 мм")
+    if s.error or s.grid or s.candidate or s.shot:
+        raise RuntimeError("Проверьте этап измерений")
+    corners = np.array([p for p in s.corners if p], float)
+    if len(corners) < 3 or not np.isfinite(corners).all() or np.max(np.abs(corners[:, 2])) > MAX_Z:
+        raise RuntimeError("Проверьте исходные касания UCS и перепад высот")
+    low, high = corners.min(axis=0)[:2] - .05, corners.max(axis=0)[:2] + .05
+    if s.x[0] < low[0] or s.x[-1] > high[0] or s.y[0] < low[1] or s.y[-1] > high[1]:
+        raise RuntimeError("Программа выходит за границы касаний UCS. Проверьте ноль и размеры")
+    if s.mode == "auto":
+        frames = _frames(s, low, high, clearance) if s.missing else []
+        targets = s.targets[len(s.controls):]
+    else:
+        frames = []
+        targets = [(x, y) for x, y in s.targets if np.isnan(s.raw[s.y.index(y), s.x.index(x)])]
+    return frames + [("contact", [x, y, WAIT_Z]) for x, y in targets]
+
+
+def legs(start, destination, clearance):
+    """Separate, unblended stops. Only a vertical retract after the final contact."""
+    x, y, z = start
+    top = max(z, clearance, destination[2] if destination else clearance)
+    route = []
+    if top-z > .001:
+        route.append(("Отход по +Z детали", [x, y, top], 10.))
+    if destination:
+        a, b, h = destination
+        if math.hypot(a-x, b-y) > .001:
+            route.append(("Переход над деталью", [a, b, top], 20.))
+        if top-h > .001:
+            route.append(("Позиционирование по Z", [a, b, h], 10.))
+    return route
+
+
+class Guide:
+    def __init__(self, m, clearance):
+        self.clearance = float(clearance)
+        self.stops = itinerary(m.survey, self.clearance)
+        if not self.stops:
+            raise RuntimeError("Нет точек для обхода")
+        self.tol = POSE_TOL
+        self.expected = tuple(m._working_pose())
+        self.start = U.to_ucs(m.ucs, self.expected[:3])
+        if not -MAX_Z <= self.start[2] <= 400:
+            raise RuntimeError("Проверьте исходную высоту в UCS")
+        self.index = 0
+        self.owner = None
+        self.phase = "preview"
+        self.label = "Маршрут рассчитан. Движение не начато"
+        self.route = []
+        self.step = False
+        self.reason = ""
+        self.created = time.monotonic()
+
+    @property
+    def active(self):
+        return self.owner is not None
+
+    def snapshot(self):
+        return dict(active=self.active, phase=self.phase, label=self.label, index=self.index,
+                    start=self.start, stops=self.stops, clearance=self.clearance, wait_z=WAIT_Z,
+                    stepping=self.step)
+
+    def alive(self):
+        return time.monotonic() - self.last_seen < HEARTBEAT
+
+    def _stationary(self, m):
+        pose = m._working_pose()
+        if math.dist(pose[:3], self.expected[:3]) > self.tol:
+            raise RuntimeError("Исходная поза изменилась. Рассчитайте маршрут заново")
+        return pose
+
+    def start_motion(self, m, owner):
+        if self.active or not isinstance(owner, int) or owner <= 0 or time.monotonic()-self.created > 120:
+            raise RuntimeError("Рассчитайте маршрут заново")
+        if any(v is None for v in (m.limits, m.space, m.vmax, m.lin_vmax)):
+            raise RuntimeError("Не прочитаны ограничения робота. Переподключите руку")
+        if m._parse()[1] != m.survey.digest:
+            raise RuntimeError("Программа изменилась. Пересоберите карту")
+        self._stationary(m)
+        self.last_seen = time.monotonic()
+        self.owner = owner
+        self.phase, self.label = "armed", "Ожидаю связь с панелью"
+        self.paired = False
+
+    def heartbeat(self, owner):
+        if self.active and self.owner == owner and self.alive():
+            self.last_seen = time.monotonic()
+            self.paired = True
+
+    def _advance(self, m):
+        s = m.survey
+        while self.index < len(self.stops) and self.stops[self.index][0] == "frame" and not s.missing:
+            self.index += 1
+        destination = None
+        if self.index < len(self.stops) and not s.error:
+            kind, destination = self.stops[self.index]
+            if kind == "contact" and (s.target() is None or math.dist(s.target(), destination[:2]) > .001):
+                raise RuntimeError("Карта неполная. Доснимите серые узлы и пересчитайте маршрут")
+        else:
+            kind = "finish"
+            self.reason = s.error
+        pose = self._stationary(m)
+        self._prepare(m, pose, legs(U.to_ucs(m.ucs, pose[:3]), destination, self.clearance), kind)
+
+    def _prepare(self, m, pose, legs_to_check, kind, manual_step=False):
+        self.expected = tuple(pose)
+        self.route = [((*U.from_ucs(m.ucs, xyz), *pose[3:6]),
+                       min(speed, m.lin_vmax, m.limits_run["rapid"]), name)
+                      for name, xyz, speed in legs_to_check]
+        if any(not np.isfinite(p).all() or not 0 < speed <= 20 for p, speed, _ in self.route):
+            raise RuntimeError("Некорректный маршрут")
+        self.kind = kind
+        self.step = manual_step
+        self.phase, self.label = "check", "Проверка перехода"
+
+        def ik(p, seed):
+            solution = m.arm.inverse_kin(p, seed, m._tcp())
+            if solution is None or len(solution) != 6 or not np.isfinite(solution).all():
+                raise RuntimeError("Обход недоступен. Нет решения кинематики")
+            return solution
+
+        joints = m.arm.read_joint_pose()
+        if len(joints) != 6 or not np.isfinite(joints).all():
+            raise RuntimeError("Не удалось прочитать положение суставов")
+        self.check = route_check(self.route, ik,
+                                 pose, joints, m.limits, m.vmax, m.space,
+                                 start_speed=self.route[0][1] if self.route else 1., step_mm=5.)
+        self.deadline = time.monotonic()+30
+
+    def manual(self, m, owner, step=None):
+        if not self.active or self.phase != "wait" or owner != self.owner or not self.alive():
+            raise RuntimeError("Нет активного ожидания касания на этой странице")
+        pose = self._stationary(m)
+        p = U.to_ucs(m.ucs, pose[:3])
+        t = m.survey.target()
+        if not t or math.dist(p[:2], t) > m.survey.tolerance:
+            raise RuntimeError("Рука ушла с контрольной точки")
+        if step is not None:
+            if abs(step) not in STEPS or not -MAX_Z <= p[2]+step <= self.clearance+.01:
+                raise RuntimeError("Шаг Z вне диапазона")
+            p[2] += step
+            self._prepare(m, pose, [("Ручной шаг Z", p, 2.)], "contact", manual_step=True)
+        else:
+            m.survey.touch(p)
+            self.index += 1
+            try:
+                self._advance(m)
+            except Exception:
+                m.stop("Не удалось подготовить отход")
+                raise
+
+    def _arrive(self, m):
+        self._stationary(m)
+        m.surface_rev += 1
+        if self.kind == "contact":
+            self.phase, self.label = "wait", "Ожидаю ручное касание"
+        elif self.kind == "frame":
+            self.phase, self.label = "scan", "Съёмка Ferret"
+            self.deadline = time.monotonic()+35
+            m.surface_scan()
+        else:
+            m.guide = None
+            m.surface_notice = self.reason
+            m.msg(self.reason or "Обход завершён. Проверьте карту Z", "warn" if self.reason else "info")
+
+    def tick(self, m):
+        now = time.monotonic()
+        if m.stop_requested() or not self.alive():
+            raise RuntimeError("Обход прерван. Потеряна связь со страницей или нажат СТОП")
+        state = m.arm.read_state()
+        if (state.error or state.emergency_stop or getattr(state, "light_curtain_tripped", False)
+                or getattr(state, "paused", False) or not getattr(state, "enabled", True)):
+            raise RuntimeError("Контроллер не готов к движению")
+        C.require_orientation(m.pose, m.fixed_rpy)
+        if self.phase == "armed":
+            if self.paired:
+                self._advance(m)
+            return
+        if self.phase == "wait":
+            if math.dist(m.pose[:3], self.expected[:3]) > POSE_TOL or not m.arm.is_motion_done():
+                raise RuntimeError("Внешнее движение во время ожидания. Обход отменён")
+            return
+        if now > self.deadline:
+            raise RuntimeError("Истекло время этапа обхода")
+        if self.phase == "scan":
+            if not m.scanning:
+                if m.surface_notice or m.survey.error:
+                    raise RuntimeError(m.surface_notice or m.survey.error)
+                self.index += 1
+                self._advance(m)
+            return
+        if self.phase == "check":
+            budget_start = time.monotonic()
+            try:
+                for _ in range(32):
+                    if m.stop_requested() or time.monotonic()-budget_start > .045:
+                        return
+                    next(self.check)
+                return
+            except StopIteration as result:
+                if result.value["worst"] != "ok":
+                    raise RuntimeError("Переход отклонён. " + result.value["issues"][0][1])
+            self.phase = "send"
+        if self.phase == "moving":
+            if now-self.sent < SETTLE or not m.arm.is_motion_done():
+                return
+            self._stationary(m)
+            self.phase = "send"
+            return
+        if not self.route:
+            self._arrive(m)
+            return
+        dest, speed, self.label = self.route.pop(0)
+        actual = self._stationary(m)
+        if not self.alive() or m.stop_requested():
+            raise RuntimeError("Переход отменён")
+        m.arm.move_to_pose(dest, speed_mm_s=speed, acc_mm_s2=min(100., m.limits_run["acc"]), radius_mm=0.)
+        # A concurrent STOP can race the controller's blocking MoveL call.
+        if m.stop_requested() or not self.alive():
+            raise RuntimeError("Обход прерван при отправке движения")
+        self.sent = time.monotonic()
+        self.deadline = self.sent + 5. + math.dist(dest[:3], actual[:3])/speed * 100/max(1, m._speed_pct) * 2
+        self.tol = .04 if self.step else POSE_TOL
+        self.expected, self.phase = dest, "moving"

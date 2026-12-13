@@ -70,8 +70,11 @@ class MillService:
             except Exception:
                 log.exception("Immediate stop failed")
 
-    def heartbeat(self):
+    def heartbeat(self, owner=None):
         self._last_heartbeat = time.monotonic()
+        guide = self.machine.guide
+        if guide:
+            guide.heartbeat(owner)
 
     def snapshot(self):
         with self._lock:
@@ -101,12 +104,12 @@ class MillService:
                 except Exception as e:          # поток не должен умирать молча
                     log.exception("tick failed")
                     self.msg(f"Внутренняя ошибка: {e}", "error")
-                    if self.machine.job is not None:   # программа не идёт дальше на сломанном такте
+                    if self.machine.guiding or self.machine.job is not None:   # программа не идёт дальше на сломанном такте
                         try:
                             self.machine.stop("внутренняя ошибка")
                         except Exception:              # noqa: BLE001 -- рука недоступна: хотя бы снять задание
                             log.exception("stop failed")
-                            self.machine.job = None
+                            self.machine.job = self.machine.guide = None
             self._update_snapshot()
             # идёт «Проверить» -- почти без паузы: такт и так занят расчётами (machine.CHECK_TICK_BUDGET_S)
             time.sleep(CHECK_TICK_S if self.machine._check_job is not None else TICK_S)
@@ -139,7 +142,8 @@ class MillService:
                     if self.status != "ready" and name not in ("program", "zero_reset", "limits", "tool_axis", "ucs_point_clear",
                                                                "ucs_save", "ucs_load", "ucs_delete", "speed"):
                         raise RuntimeError("сначала подключитесь к роботу")
-                    if name in ("run", "check", "ucs_point", "zero_here", "surface_scan", "surface_touch"):
+                    if name in ("run", "check", "ucs_point", "zero_here", "surface_scan", "surface_touch",
+                                "surface_plan", "surface_start"):
                         self._jog_halt()
                     self.machine.command(name, **kw)
                 else:
@@ -175,8 +179,8 @@ class MillService:
     def _jog_ready(self):
         if self.status != "ready" or self.arm is None:
             raise RuntimeError("сначала подключитесь к роботу")
-        if self.machine.scanning:
-            raise RuntimeError("Во время съёмки джог недоступен")
+        if self.machine.scanning or self.machine.guiding:
+            raise RuntimeError("Во время обхода и съёмки джог недоступен")
         if self.machine.job is not None or self.machine._check_job is not None or self._stopping.is_set():
             raise RuntimeError("Идёт программа, проверка или остановка. Джог недоступен")
 
@@ -265,6 +269,8 @@ class MillService:
             self.status = "disconnected"
 
     def _watchdog(self):
+        if self.machine.guiding and not self.machine.guide.alive():
+            self.machine.stop("Потеряна связь со страницей обхода")
         if self.machine.job is not None and time.monotonic() - self._last_heartbeat > HEARTBEAT_TIMEOUT_S:
             self.machine.stop("страница пропала (нет связи с браузером)")
         if self._jog_until and time.monotonic() > self._jog_until:

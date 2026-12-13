@@ -120,7 +120,11 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
 
     @app.post("/mill/api/heartbeat")
     async def heartbeat(request: Request):
-        request.app.state.svc.heartbeat()
+        owner = (await _json(request)).get("owner")
+        if type(owner) is int and owner > 0:
+            request.app.state.svc.heartbeat(owner)
+        else:
+            request.app.state.svc.heartbeat()
         return {"ok": True}
  
     @app.post("/mill/api/cmd/{name}")
@@ -130,6 +134,9 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
         body = await _json(request)
         svc = request.app.state.svc
         args = command_args(name, body)
+        if name in ("surface_plan", "surface_start", "surface_step", "surface_next") and (
+                set(body) != ALL_COMMANDS[name] or set(args) != ALL_COMMANDS[name]):
+            return _err("Неполная команда обхода поверхности")
         if name == "run" and ("lift" not in args or set(args) != set(body)):
             return _err("Укажите числовое смещение прогона. Для резки нужен явный ноль")
         if name == "ucs_point" and args.get("n") not in (1, 2, 3, 4):

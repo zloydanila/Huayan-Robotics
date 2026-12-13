@@ -1,0 +1,246 @@
+"""Guided Ferret and manual surveys. Use a fake wall and deterministic MoveL endpoints."""
+import json
+import time
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+import test_milling_machine as fixture
+import test_milling_surface as depth
+from rawshan.processes.milling import guided, surface_camera, ucs as U
+from apps.mill.service import MillService
+
+
+class GuidedTest(unittest.TestCase):
+    def setUp(self):
+        self.t = fixture.MachineTest()
+        self.t.setUp()
+        self.addCleanup(self.t.tearDown)
+        self.t.wall(0.)
+        self.arm, self.m = self.t.arm, self.t.m
+        self.owner = 37
+        self.arm.move_to_pose = self.move
+        settled = patch.object(guided, "SETTLE", 0)
+        settled.start()
+        self.addCleanup(settled.stop)
+
+    def move(self, pose, speed_mm_s, acc_mm_s2, radius_mm):
+        self.assertEqual(radius_mm, 0)
+        self.assertLessEqual(speed_mm_s, 20)
+        self.arm.moves.append(tuple(pose))
+        self.arm.p[:] = pose
+
+    def cmd(self, name, **args):
+        self.m.command("surface_"+name, rev=self.m.surface_rev, **args)
+        json.dumps(self.m.snapshot(), allow_nan=False)
+
+    def pump(self):
+        for _ in range(500):
+            g = self.m.guide
+            if not g or g.phase == "wait":
+                return
+            g.heartbeat(self.owner)
+            self.m.tick()
+            if self.m.scanning:
+                time.sleep(.002)
+        self.fail(self.m.snapshot()["surface"])
+
+    def start(self, mode="precise"):
+        self.cmd("mode", mode=mode)
+        self.cmd("plan", clearance=20)
+        self.cmd("start", owner=self.owner)
+
+    def approach(self):
+        for _ in range(6):
+            self.cmd("step", owner=self.owner, step=-2)
+            self.pump()
+        self.assertAlmostEqual(self.arm.p[0], 500)
+
+    def test_wall_wait_confirm_retract_and_finish(self):
+        self.start()
+        self.pump()
+        self.assertEqual([p[:3] for p in self.arm.moves], [(480, -100, 180), (480, -25, 100), (488, -25, 100)])
+        with self.assertRaises(RuntimeError):
+            self.cmd("next", owner=self.owner)  # 12 mm from plane
+        for _ in range(10):
+            self.m.tick()
+        self.assertEqual(len(self.arm.moves), 3)
+        for k in range(8):
+            self.approach()
+            xy = self.arm.p[1:3].copy()
+            n = len(self.arm.moves)
+            self.cmd("next", owner=self.owner)
+            self.pump()
+            np.testing.assert_allclose(self.arm.moves[n][:3], [480, *xy], atol=1e-8)
+            if k < 7:
+                self.assertEqual(self.arm.moves[n+1][0], 480)
+        self.assertIsNone(self.m.guide)
+        self.assertIsNotNone(self.m.survey.candidate)
+        self.assertIsNone(self.m.survey.grid)
+        self.assertIsNone(self.m.check)
+
+    def test_first_frame_and_automatic_overlap(self):
+        self.arm.p[:3] = 460, -5, 107
+        first = depth.shot()
+        first.depth[:, 170:] = 0
+        self.cmd("mode", mode="auto")
+        with patch.object(surface_camera, "capture", return_value=first):
+            self.cmd("scan")
+            self.assertTrue(self.t.ticks(lambda: self.m.scanning is None, 2))
+        self.cmd("anchor", n=1, u=25, v=180)
+        self.cmd("plan", clearance=20)
+        stops = self.m.guide.stops
+        self.assertEqual(stops[0][0], "frame")
+        self.assertEqual(stops[-1][0], "contact")
+        self.assertEqual(len(self.arm.moves), 0)
+
+        def capture(ucs, pose, cancel):
+            frame = depth.shot()
+            u, v, z = U.to_ucs(ucs, pose[:3])
+            self.assertAlmostEqual(z, 40.)
+            frame.t[:2] += [u-5, v-7]
+            return frame
+
+        with patch.object(surface_camera, "capture", side_effect=capture):
+            self.cmd("start", owner=self.owner)
+            self.pump()
+        self.assertEqual(self.m.survey.missing, 0, self.m.surface_notice)
+        self.assertGreater(self.m.survey.views, 1)
+        self.assertEqual(self.m.guide.phase, "wait")
+        np.testing.assert_allclose(self.arm.p[:3], [488, -25, 115])
+        self.approach()
+        self.cmd("next", owner=self.owner)
+        self.pump()
+        self.assertEqual(self.m.guide.phase, "wait")
+        self.assertEqual(len(self.m.survey.controls), 1)
+        np.testing.assert_allclose(self.arm.p[:3], [488, -6, 103.6])
+
+    def test_no_blind_travel_after_bad_shot(self):
+        self.cmd("mode", mode="auto")
+        s = self.m.survey
+        s.views, s.offset = 1, np.array([0., 0., -250.])
+        s.raw[:, :5] = 0
+        s.footprint = np.isfinite(s.raw), [0, 0, 45]
+        s.evaluate()
+        self.cmd("plan", clearance=20)
+        self.cmd("start", owner=self.owner)
+        with patch.object(surface_camera, "capture", side_effect=RuntimeError("USB")):
+            self.pump()
+        self.assertIsNone(self.m.guide)
+        self.assertIn("USB", self.m.surface_notice)
+        self.assertTrue(all(c[0] == 455 for c in self.arm.moves))
+
+    def test_reject_stale_pose_limits_and_clearance(self):
+        self.cmd("mode", mode="precise")
+        with self.assertRaises(RuntimeError):
+            self.cmd("plan", clearance=4)
+        self.cmd("plan", clearance=20)
+        self.arm.p[1] += 5
+        with self.assertRaises(RuntimeError):
+            self.cmd("start", owner=self.owner)
+        self.cmd("plan", clearance=20)
+        self.m.limits = None
+        with self.assertRaises(RuntimeError):
+            self.cmd("start", owner=self.owner)
+        self.assertFalse(self.arm.moves)
+
+    def test_controller_rejects_path_before_motion(self):
+        self.arm.inverse_kin = lambda *a: None
+        self.start()
+        self.pump()
+        self.assertFalse(self.m.guiding)
+        self.assertFalse(self.arm.moves)
+        self.assertIn("кинематики", self.m.surface_notice)
+
+    def test_no_crossing_after_failed_retract(self):
+        self.arm.move_to_pose = lambda dest, **kw: self.arm.moves.append(dest)
+        self.start()
+        self.pump()
+        self.assertIsNone(self.m.guide)
+        self.assertEqual(len(self.arm.moves), 1)
+        self.assertEqual(self.arm.moves[0][:3], (480., -100., 180.))
+
+    def test_bad_contact_only_retracts(self):
+        self.cmd("mode", mode="auto")
+        s = self.m.survey
+        s.raw[:] = 0.
+        s.evaluate()
+        self.cmd("plan", clearance=20)
+        self.cmd("start", owner=self.owner)
+        self.pump()
+        for _ in range(5):  # confirm at +2 instead of zero
+            self.cmd("step", owner=self.owner, step=-2)
+            self.pump()
+        before = len(self.arm.moves)
+        self.cmd("next", owner=self.owner)
+        self.pump()
+        self.assertIn("расходится", self.m.surface_notice)
+        self.assertEqual(len(self.arm.moves), before+1)
+        np.testing.assert_allclose(self.arm.moves[-1][:3], [480., -25., 115.])
+        self.assertIsNone(self.m.guide)
+        self.assertIsNone(s.candidate)
+
+    def test_incomplete_capture_does_not_invent_new_motion(self):
+        self.cmd("mode", mode="auto")
+        s = self.m.survey
+        s.views, s.offset = 1, np.array([0., 0., -250.])
+        s.raw[:, :5] = 0.
+        s.footprint = np.isfinite(s.raw), [0, 0, 45]
+        s.evaluate()
+        self.cmd("plan", clearance=20)
+        self.cmd("start", owner=self.owner)
+        incomplete = depth.shot()
+        incomplete.depth[:, 245:] = 0
+        with patch.object(surface_camera, "capture", return_value=incomplete):
+            self.pump()
+        self.assertIsNone(self.m.guide)
+        self.assertEqual(s.views, 2)
+        self.assertGreater(s.missing, 0)
+        self.assertIn("неполная", self.m.surface_notice)
+        self.assertTrue(all(c[0] == 455 for c in self.arm.moves))
+
+    def test_owner_heartbeat_and_stop(self):
+        self.start()
+        g = self.m.guide
+        g.heartbeat(99)
+        self.m.tick()
+        self.assertFalse(self.arm.moves)
+        self.pump()
+        before = len(self.arm.moves)
+        with self.assertRaises(RuntimeError):
+            self.cmd("step", owner=99, step=-.5)
+        with self.assertRaises(RuntimeError):
+            self.cmd("step", owner=self.owner, step=-10)
+        with self.assertRaises(RuntimeError):
+            self.m.command("zero_reset")
+        with self.assertRaises(RuntimeError):
+            self.cmd("touch")
+        svc = MillService.__new__(MillService)
+        svc.machine, svc.arm, svc.status = self.m, self.arm, "ready"
+        svc._jog_until = 0
+        with self.assertRaises(RuntimeError):
+            svc._jog_ready()
+        g.last_seen -= 3
+        svc.heartbeat(self.owner)  # late heartbeat cannot rearm
+        svc._watchdog()
+        self.assertIsNone(self.m.guide)
+        self.assertEqual(len(self.arm.moves), before)
+        self.cmd("plan", clearance=20)
+        self.cmd("start", owner=self.owner)
+        self.m.command("stop")
+        self.m.tick()
+        self.assertIsNone(self.m.guide)
+        self.assertEqual(len(self.arm.moves), before)
+
+    def test_revision_and_unconfirmed_step(self):
+        self.start()
+        self.pump()
+        rev = self.m.surface_rev
+        self.arm.move_to_pose = lambda dest, **kw: None
+        self.cmd("step", owner=self.owner, step=-.1)
+        with self.assertRaises(RuntimeError):
+            self.m.command("surface_step", owner=self.owner, step=-.1, rev=rev)
+        self.pump()
+        self.assertIsNone(self.m.guide)
+        self.assertFalse(self.m.survey.controls)

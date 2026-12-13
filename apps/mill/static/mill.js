@@ -5,7 +5,16 @@
   var API = "/mill/api";
   var POLL_MS = 250, HEARTBEAT_MS = 500, JOG_REPEAT_MS = 100;
   var C = { green: "#4cc192", red: "#ff4066", orange: "#e6a23c" };
-  var state = {};
+  var state = {}, lastRendered = 0, owner = window.crypto.getRandomValues(new Uint32Array(1))[0] || 1;
+  function walkVisible() {
+    return tab === "surface" && !document.hidden && Date.now()-lastRendered < 1200 &&
+      (!window.frameElement || window.frameElement.getClientRects().length > 0);
+  }
+  function stopWalk() {
+    var p = (state.machine || {}).surface;
+    if (p && p.guide && p.guide.active && walkMine)
+      fetch(API + "/cmd/stop", {method:"POST", keepalive:true})["catch"](function () {});
+  }
   var view = null, viewLoading = null, shown = "", marksKey = "", resyncAt = 0, runLine = 0;
   var ucsKey = null, logKey = "", axisEdited = false;
   var frame = 0, jmode = "hold", jspeed = 10, jstep = 1;
@@ -40,12 +49,15 @@
     return api("POST", "/cmd/" + cmd, args || {}).then(poll)["catch"](function () {});
   }
   function poll() {
-    return api("GET", "/state").then(function (s) { state = s || {}; render(state); })["catch"](function () {
+    return api("GET", "/state").then(function (s) { state = s || {}; render(state); lastRendered = Date.now(); })["catch"](function () {
       tag($("conn"), "err", "нет связи с сервером");
     });
   }
   setInterval(poll, POLL_MS);
-  setInterval(function () { fetch(API + "/heartbeat", { method: "POST" })["catch"](function () {}); }, HEARTBEAT_MS);
+  setInterval(function () {
+    api("POST", "/heartbeat", walkVisible() ? {owner:owner} : {})["catch"](function () {});
+  }, HEARTBEAT_MS);
+  window.addEventListener("pagehide", stopWalk);
 
   // кнопки с data-cmd -- просто команда
   document.addEventListener("click", function (e) {
@@ -243,13 +255,17 @@
   });
   ["pointerup", "pointercancel", "lostpointercapture"].forEach(function (t) { document.addEventListener(t, stopJog); });
   window.addEventListener("blur", stopJog);
-  document.addEventListener("visibilitychange", function () { if (document.hidden) stopJog(); });
-  window.millStopJog = stopJog;          // плитка Milling в пульте останавливает джог, когда страницу закрывают
+  document.addEventListener("visibilitychange", function () { if (document.hidden) { stopJog(); stopWalk(); } });
+  window.millStopJog = function () { stopJog(); stopWalk(); };          // плитка Milling в пульте останавливает джог, когда страницу закрывают
 
   // --- отрисовка состояния ------------------------------------------------------------------------
   function render(s) {
     var m = s.machine || {}, ready = s.status === "ready", run = m.run, chk = m.checking;
-    var busy = !!run || !!(m.surface && m.surface.scanning), free = ready && !busy;
+    var walking = !!(m.surface && m.surface.guide && m.surface.guide.active);
+    document.body.classList.toggle("walking", walking);
+    $("jog-box").hidden = $("speed-box").hidden = walking;
+    $("walk-control").hidden = !walking;
+    var busy = walking || !!run || !!(m.surface && m.surface.scanning), free = ready && !busy;
     // шапка
     var st = { ready: ["ok", "подключено"], connecting: ["warn", "подключение…"], error: ["err", "ошибка подключения"],
                disconnected: ["hd", "не подключено"] }[s.status] || ["hd", "—"];
@@ -260,6 +276,7 @@
     var rt = $("runtag");
     if (run) { rt.style.display = ""; rt.className = "rs-tag " + (run.paused ? "warn" : "ok");
       rt.textContent = run.paused ? "пауза" : (run.what === "tilt" || run.what === "align") ? "поворот фрезы" : (run.lift ? "прогон в воздухе" : "работа"); }
+    else if (walking) { rt.style.display = ""; rt.className = "rs-tag hd"; rt.textContent = "обход Z"; }
     else if (chk) { rt.style.display = ""; rt.className = "rs-tag hd"; rt.textContent = "проверка " + chk.pct + "%"; }
     else if (s.jogging) { rt.style.display = ""; rt.className = "rs-tag hd"; rt.textContent = "джог"; }
     else rt.style.display = "none";
@@ -313,7 +330,7 @@
       jmode === "step" ? "Каждое нажатие — шаг " + jstep + " мм." : "Держите кнопку — рука едет; отпустили — стоит.";
 
     // программа: сервер мог забыть (перезапуск) -- напомнить
-    if (shown && m.program !== shown && Date.now() - resyncAt > 3000) { resyncAt = Date.now(); send("program", { program: shown }); }
+    if (!walking && shown && m.program !== shown && Date.now() - resyncAt > 3000) { resyncAt = Date.now(); send("program", { program: shown }); }
 
     // проверка
     var why = !ready ? "подключите робота" : !m.ucs ? "задайте UCS" : !m.program ? "откройте программу" : busy ? "идёт программа" : "";
@@ -406,6 +423,7 @@
   } catch (e) { /* ничего */ }
   function wzMove(d) { setWz(wz + d); }
   function setTab(t) {
+    if (t !== "surface") stopWalk();
     tab = t; save("mill.tab", t);
     document.body.classList.toggle("tab-ucs", t === "ucs");
     document.body.classList.toggle("tab-surface", t === "surface");
@@ -605,6 +623,64 @@
     args.rev = state.machine.surface.rev;
     send("surface_" + cmd, args);
   }
+  var walkMine = false;
+  $("walk-control").addEventListener("keydown", function (event) {
+    if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+  });
+  $("walk-calc").onclick = function () {
+    if ($("walk-height").reportValidity()) sfSend("plan", {clearance:+$("walk-height").value});
+  };
+  $("walk-start").onclick = function () {
+    var p = state.machine.surface;
+    if (!p.guide || p.guide.active || !walkVisible()) return;
+    if (window.confirm("Запустить автоматические перемещения? Проверьте весь маршрут, в том числе вылет камеры и фрезы. " +
+        "Шпиндель выключен, в рабочей зоне нет людей и препятствий. Подтверждение касания запускает следующий переход.")) {
+      walkMine = true;
+      sfSend("start", {owner:owner});
+    }
+  };
+  document.querySelectorAll("[data-dz]").forEach(function (b) {
+    b.onclick = function () { if (walkVisible()) sfSend("step", {owner:owner, step:+b.dataset.dz}); };
+  });
+  $("walk-next").onclick = function () { if (walkVisible()) sfSend("next", {owner:owner}); };
+
+  function walkUi(p, raw, free, targetOk) {
+    var g = p.guide, active = !!(g && g.active), wait = active && g.phase === "wait";
+    var canPlan = !p.image && !p.scanning && !p.error && !p.applicable && !p.ready && (p.mode === "precise" || p.views > 0);
+    $("walk-plan").hidden = active || !canPlan;
+    $("walk-calc").disabled = !free;
+    $("walk-list").hidden = !g;
+    $("walk-preview").hidden = !g || active;
+    if (!g) return;
+    var frames = g.stops.filter(function (q) { return q[0] === "frame"; }).length;
+    var list = '<div><b>№</b><b>В UCS</b><b>X</b><b>Y</b><b>Z</b></div>';
+    list += [["start", g.start]].concat(g.stops).map(function (q,i) {
+      return '<div class="' + (active && i === g.index+1 ? "now" : "") + '"><span>'+(i || "·")+'</span><span>'+
+        ({start:"Старт",frame:"Кадр",contact:"Касание"})[q[0]]+'</span>'+
+        q[1].map(function(v){ return "<span>"+fx(v,1)+"</span>"; }).join("")+"</div>";
+    }).join("");
+    var table = $("walk-list");
+    setHtml(table, list);
+    if (active && table._at !== g.index) {
+      table._at = g.index;
+      var row = table.querySelector(".now");
+      if (row) table.scrollTop = row.offsetTop - table.firstElementChild.offsetTop - 48;
+    }
+    $("walk-summary").textContent = "Кадров до "+frames+" · касаний "+(g.stops.length-frames)+
+      ". Переход на Z от +"+g.clearance+" мм. Ожидание на +"+g.wait_z+" мм от плоскости UCS. Сверьте маршрут и свободное пространство.";
+    $("walk-start").disabled = !free || +$("walk-height").value !== g.clearance;
+    if (!active) return;
+    $("walk-stage").textContent = walkMine ? g.label : "Обход запущен на другой странице";
+    $("walk-z").textContent = "Z от UCS   "+fx(raw && raw[2],2)+" мм";
+    $("walk-hand").hidden = !walkMine || (g.phase !== "wait" && !g.stepping);
+    document.querySelectorAll("[data-dz]").forEach(function(b) {
+      var z = raw ? raw[2]+Number(b.dataset.dz) : Infinity;
+      b.disabled = !wait || z < -6 || z > g.clearance+.01;
+    });
+    $("walk-next").disabled = !wait || !targetOk;
+    $("walk-next").textContent = g.index === g.stops.length-1 ? "Касание → отойти" : "Касание → дальше";
+  }
+
   function sfChoose(mode, size) {
     var p = state.machine.surface;
     if (p.z && (p.views || p.image || p.count || p.ready) &&
@@ -702,6 +778,7 @@
     if (!p) return;
     tag($("sf-status"), p.ready ? "ok" : "warn", sfNames[p.mode] + (p.ready ? "" : " · настройка"));
     if (tab !== "surface") return;
+    var g = p.guide, active = !!(g && g.active);
     var auto = p.mode === "auto", ok = !!(m.ucs && m.program), work = ok && !!p.z;
     $("sf-file").textContent = m.program || "G-code не выбран";
     document.querySelectorAll("[data-sf]").forEach(function (b) {
@@ -710,7 +787,7 @@
       b.disabled = !free || (b.dataset.sf !== "fast" && !ok) || (active && (work || p.mode === "fast"));
     });
     $("sf-work").hidden = !work;
-    $("sf-frame-choice").hidden = !work || frame === 1;
+    $("sf-frame-choice").hidden = !!g || !work || frame === 1;
     $("sf-frame-choice").disabled = !free;
     $("sf-links").hidden = work;
     $("sf-guide").textContent = s.status !== "ready" ? "Подключите робота, задайте UCS и откройте G-code." :
@@ -718,7 +795,8 @@
       p.mode === "fast" ? (m.twist ? "Поправка по четвёртой точке " + fx(m.twist.z4, 2) + " мм. " : "Плоскость по трём точкам. ") +
         "Для неровной заготовки выберите сетку или Ferret." :
       !work ? "Карта сброшена. Нажмите на режим, чтобы начать измерения." :
-      "Выключите шпиндель. Сохраняйте угол фрезы. Кнопки замеров не двигают робота.";
+      active ? "Автоматический обход. Не закрывайте страницу. После подтверждения рука отойдёт по +Z детали." :
+      "Выключите шпиндель. Сохраняйте угол фрезы. Выберите автоматический обход или измеряйте вручную.";
     if (!work && p.notice) $("sf-guide").textContent += " " + p.notice;
     if (!work) return;
     var total = p.x.length*p.y.length, found = total-p.missing, t = p.target, raw = lv.raw;
@@ -766,17 +844,29 @@
       hint = "Z = 0 по поверхности. " + (m.zero[2] ? "Для применения потребуется сбросить Z "+fx(m.zero[2],3)+" мм. " : "") +
         "Сверьте высоты, проверьте путь и выполните прогон в воздухе.";
     }
+    walkUi(p, raw, free, targetOk);
+    if (active && g.phase === "wait") {
+      hint = "Цель   X "+fx(t[0],2)+"   Y "+fx(t[1],2)+" мм\nПодведите фрезу кнопками Z. Убедитесь в касании перед подтверждением.";
+    }
+    if (g && !active) {
+      title = "Маршрут рассчитан";
+      hint = "Проверьте направление +Z и свободный проход всей руки. Кинематика проверяется перед каждым переходом.";
+    }
+    if (active && g.phase !== "wait") {
+      title = g.label;
+      hint = "Позиция "+Math.min(g.index+1,g.stops.length)+" из "+g.stops.length+". Дождитесь остановки.";
+    }
     $("sf-title").textContent = title;
     $("sf-info").textContent = hint;
     setHtml($("sf-progress"), bar(100*found/total));
-    $("sf-warning").textContent = p.error || p.notice || (frame === 0 && !p.scanning ?
+    $("sf-warning").textContent = p.error || p.notice || (!g && frame === 0 && !p.scanning ?
       "Джойстик в осях базы. Цель и смещения указаны в осях детали." : "");
     $("sf-errors").textContent = auto && p.count ? "Сдвиг Z "+fx(p.bias,2)+" мм (до 1 мм)\nОтклонения "+(p.errors.map(function(e){return fx(e,2);}).join(" / ") || "—")+" мм (до ±0,50)" : "";
-    $("sf-scan").hidden = !auto || !p.missing || p.scanning;
+    $("sf-scan").hidden = active || !auto || !p.missing || p.scanning;
     $("sf-scan").textContent = photo ? "Переснять" : p.views ? "Добавить кадр" : "Снять кадр";
-    $("sf-touch").hidden = !t;
-    $("sf-undo").hidden = !p.count;
-    $("sf-apply").hidden = !p.applicable || p.ready;
+    $("sf-touch").hidden = active || !t;
+    $("sf-undo").hidden = active || !p.count;
+    $("sf-apply").hidden = active || !p.applicable || p.ready;
     $("sf-done").hidden = !p.ready;
     ["scan","undo","apply"].forEach(function(cmd){ $("sf-"+cmd).disabled = !free; });
     $("sf-touch").disabled = !free || !targetOk;

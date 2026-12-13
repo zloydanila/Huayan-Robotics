@@ -86,6 +86,7 @@ class Survey:
         self.raw = np.full((len(self.y), len(self.x)), np.nan)
         self.corners = corners
         self.shot = self.offset = self.grid = self.candidate = None
+        self.footprint = self.shot_origin = None
         self.views = 0
         self.controls = []
         self.error = ""
@@ -152,6 +153,8 @@ class Survey:
                 raise RuntimeError("Нужны новые узлы и перекрытие хотя бы по трём узлам")
             if np.max(np.abs(self.raw[overlap] - heights[overlap])) > MAX_ERROR:
                 raise RuntimeError("Снимки расходятся больше чем на 0,5 мм. Переснимите участок")
+        if not self.views and self.shot_origin is not None:
+            self.footprint = valid.copy(), self.shot_origin
         self.raw[valid & ~overlap] = heights[valid & ~overlap]
         self.shot, self.offset = None, offset
         self.views += 1

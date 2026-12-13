@@ -170,11 +170,22 @@
                 <div class="sf-scale"><span id="sf-low"></span><i></i><span id="sf-high"></span></div>
                 <div id="sf-readout" class="rs-muted">Высоты от плоскости UCS в мм · серый — нет данных</div>
               </div>
+              <div id="walk-list" hidden></div>
             </div>
             <div class="sf-panel">
               <strong id="sf-title"></strong>
               <div id="sf-progress"></div>
+              <div id="walk-plan" hidden>
+                <div class="rs-row"><label for="walk-height">Переход Z, мм</label>
+                  <input id="walk-height" type="number" class="rs-inp num" min="20" max="80" value="20" step="1">
+                  <button class="rs-b" id="walk-calc">Рассчитать обход</button></div>
+                <div class="rs-muted">Расчёт без движения. Перед запуском сверьте позиции в таблице.</div>
+              </div>
               <div id="sf-info"></div>
+              <div id="walk-preview" hidden>
+                <p id="walk-summary"></p>
+                <button class="rs-b warn" id="walk-start">Запустить обход →</button>
+              </div>
               <div id="sf-detail" hidden>
                 <canvas width="255" height="155" id="sf-loupe" aria-label="Уточнение метки"></canvas>
                 <div class="rs-muted">Нажмите на увеличенном фрагменте для точной наводки</div>
@@ -212,7 +223,23 @@
       <div class="rs-muted" id="axes-note">«Деталь» — от нуля программы в осях UCS.</div>
     </div></div>
 
-    <div class="rs-box"><div class="h">Джойстик</div>
+    <div class="rs-box" id="walk-control" hidden>
+      <div class="h">Обход поверхности</div>
+      <div class="in">
+        <button class="rs-b danger" data-cmd="stop">Остановить обход</button>
+        <b id="walk-stage"></b>
+        <div id="walk-z"></div>
+        <div id="walk-hand">
+          <div class="walk-steps">
+            <span>От детали</span><button class="rs-b" data-dz="2">+2</button><button class="rs-b" data-dz=".5">+0,5</button><button class="rs-b" data-dz=".1">+0,1</button>
+            <span>К детали</span><button class="rs-b" data-dz="-2">−2</button><button class="rs-b" data-dz="-.5">−0,5</button><button class="rs-b" data-dz="-.1">−0,1</button>
+          </div>
+          <div class="rs-muted">Один клик — один шаг Z в мм. Контакт определяете вы. После подтверждения рука сразу отойдёт.</div>
+          <button class="rs-b primary big" id="walk-next">Касание → дальше</button>
+        </div>
+      </div>
+    </div>
+    <div class="rs-box" id="jog-box"><div class="h">Джойстик</div>
       <div class="rs-jogfoot top">
         <span class="rs-seg" id="frame"><button data-frame="0" class="on">оси базы</button><button data-frame="1">оси детали</button></span>
         <span class="rs-seg" id="jmode"><button data-jmode="hold" class="on">держать</button><button data-jmode="step">шаг</button></span>
@@ -238,7 +265,7 @@
       <div class="rs-jogfoot"><span class="rs-muted" id="jog-note">Держите кнопку — рука едет; отпустили — стоит.</span></div>
     </div>
 
-    <div class="rs-box"><div class="h">Скорость и ускорение</div><div class="in">
+    <div class="rs-box" id="speed-box"><div class="h">Скорость и ускорение</div><div class="in">
       <div class="rs-row" style="margin-top:0"><span class="rs-muted">Скорость, на ходу</span>
         <input type="range" id="ovr" min="1" max="100" value="30" style="flex:1"><b id="ovr-v">30%</b></div>
       <div class="rs-muted">Ползунок меняет скорость контроллера (override) сразу, в том числе во время программы.</div>
