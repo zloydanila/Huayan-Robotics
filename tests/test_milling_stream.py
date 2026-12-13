@@ -135,6 +135,60 @@ class Build(unittest.TestCase):
 
 
 
+class SurfaceCorrection(unittest.TestCase):
+    def setUp(self):
+        from rawshan.processes.milling.twist import Twist
+        self.twist = Twist((300, 0, 0), (0, 200, 0), (300, 200, 4))
+        self.base = (0, 0, 0, 0, 0, 0)
+
+    def cut(self, moves, zero=(0, 0, 0), lift=0, **kw):
+        prog = G.parse("G0 Z6\n" + moves)
+        self.assertTrue(prog.ok, prog.errors)
+        cmds, _ = S.build(prog, self.base, zero, RPY, (0, 0, 0), (300, 200, 4),
+                          lift, zcorr=self.twist, **kw)
+        return [c for c in cmds if c["line"] and not c.get("rapid")]
+
+    def assert_depth(self, cuts, expected=-1):
+        self.assertGreater(len(cuts), 2)
+        for a, b in zip(cuts, cuts[1:]):
+            for x, y, z in np.linspace(a["to"][:3], b["to"][:3], 21):
+                self.assertAlmostEqual(z - self.twist(x, y), expected, delta=0.041)
+
+    def test_long_diagonals_both_signs(self):
+        for start, end in (("X0 Y0", "X300 Y200"), ("X0 Y200", "X300 Y0")):
+            with self.subTest(start=start):
+                self.assert_depth(self.cut(f"G0 {start}\nG1 Z-1 F600\nG1 {end}"))
+
+    def test_cam_microsegments_merge_in_corrected_space(self):
+        moves = "G1 Z-1 F600\n" + "\n".join(f"X{3*i} Y{2*i}" for i in range(1, 101))
+        cuts = self.cut(moves, merge_tol=0.2)
+        self.assert_depth(cuts)
+        self.assertLess(len(cuts), 101)
+
+    def test_off_grid_and_shifted_zero(self):
+        self.assert_depth(self.cut("G1 Z-1 F600\nG1 X600 Y400", zero=(-150, -100, 0), lift=10), 9)
+
+    def test_warped_arc_uses_chords_and_flat_arc_stays_native(self):
+        moves = "G0 X200 Y100\nG1 Z-1 F600\nG3 X100 Y100 I-50 J0"
+        cuts = self.cut(moves)
+        self.assertTrue(all(c["kind"] == "L" for c in cuts))
+        self.assert_depth(cuts)
+        self.twist = None
+        self.assertEqual(self.cut(moves)[-1]["kind"], "C")
+
+    def test_ik_includes_compensated_diagonal(self):
+        from rawshan.processes.milling.check import program_route
+        prog = G.parse("G0 Z6\nG1 Z-1 F600\nG1 X300 Y200")
+        route, marks, _ = program_route(prog, self.base, zcorr=self.twist, max_points=2)
+        self.assertTrue(any(np.allclose(p[:3], [150, 100, 0]) for p, _, _ in route))
+        self.assertIn((3, (150, 100, -1)), marks)
+
+    def test_axis_parallel_move_is_not_fragmented(self):
+        cuts = self.cut("G0 Y100\nG1 Z-1 F600\nG1 X300")
+        self.assertEqual(len(cuts), 2)
+        self.assertEqual(cuts[-1]["to"][:3], (300, 100, 1))
+
+
 class Merge(unittest.TestCase):
     """Почти прямые G1 -> одна MoveL (CAM-рельеф: тысячи отрезков по долям миллиметра)."""
 

@@ -14,6 +14,7 @@
 """
 import math
 
+CHORD_ERROR_MM = 0.02   # geometry only, before controller smoothing and mechanical errors
 MIN_UV = 0.25          # точка 4 должна стоять подальше от сторон 0→2 и 0→3 (u4 * v4 не меньше этого)
 
 
@@ -48,6 +49,40 @@ class Twist:
         u = min(max(u, 0.0), self._umax)
         v = min(max(v, 0.0), self._vmax)
         return self._k * u * v
+
+    def refine(self, points, zero):
+        """Return program points before correction, splitting where the corrected chord bends.
+
+        In one clamped region Z(t) is quadratic. Its maximum deviation from a chord is
+        |k * du * dv| / 4 and falls by n² for n equal chords. Split at clamp boundaries
+        first, including on paths entering and leaving the patch between two outside points.
+        """
+        if not self.z4 or len(points) < 2:
+            return points
+        out = [points[0]]
+        for a, b in zip(points, points[1:]):
+            u, v = self._uv(a[0] + zero[0], a[1] + zero[1])
+            du, dv = self._uv(b[0] - a[0], b[1] - a[1])
+            breaks = {0.0, 1.0}
+            for start, delta, limit in ((u, du, self._umax), (v, dv, self._vmax)):
+                if delta:
+                    for edge in (0.0, limit):
+                        t = (edge - start) / delta
+                        if 1e-10 < t < 1 - 1e-10:
+                            breaks.add(t)
+            cuts = sorted(breaks)
+            for left, right in zip(cuts, cuts[1:]):
+                mid = (left + right) / 2
+                n = 1
+                if 0 < u + du * mid < self._umax and 0 < v + dv * mid < self._vmax:
+                    error = abs(self._k * du * dv) * (right - left) ** 2 / 4
+                    n = max(1, math.ceil(math.sqrt(error / CHORD_ERROR_MM)))
+                    if n > 10000:
+                        raise RuntimeError("Слишком большая поправка Z. Проверьте точки UCS")
+                for i in range(1, n + 1):
+                    t = left + (right - left) * i / n
+                    out.append(b if i == n and right == 1 else tuple(x + (y - x) * t for x, y in zip(a, b)))
+        return out
 
     @property
     def max_dz(self):

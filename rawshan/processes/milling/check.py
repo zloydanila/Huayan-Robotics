@@ -72,6 +72,13 @@ def rotate_steps(rpy_from, rpy_to, step_deg=1.0):
     return out
 
 
+def surface_points(move, zero, zcorr):
+    """Same sampling for IK and execution. Keep the original program coordinates for preview marks."""
+    if hasattr(zcorr, "refine"):
+        return zcorr.refine(move.pts, zero)
+    return move.pts
+
+
 def program_route(prog, ucs, zero=(0.0, 0.0, 0.0), rpy=None, rapid_mm_s=RAPID_MM_S, max_points=MAX_CHECK_POINTS,
                   min_gap_mm=None, across_moves=True, zcorr=None):
     """-> (route [(pose6, speed_mm_s, label)], marks [(line, (x, y, z) in program mm)] per route item, step_mm).
@@ -90,14 +97,16 @@ def program_route(prog, ucs, zero=(0.0, 0.0, 0.0), rpy=None, rapid_mm_s=RAPID_MM
     pts = []                                            # (point, speed, line) of every move, in order
     for m in prog.moves:
         speed = rapid_mm_s if m.kind == "rapid" else m.feed / 60.0
-        n = len(m.pts) - 1
-        for i, p in enumerate(m.pts[1:], 1):
-            pts.append((p, speed, m.line, i == 1 or i == n))
+        path = surface_points(m, zero, zcorr)
+        n = len(path) - 1
+        refined = n > len(m.pts) - 1
+        for i, p in enumerate(path[1:], 1):
+            pts.append((p, speed, m.line, i == 1 or i == n, refined))
     last, last_speed = None, None
-    for i, (p, speed, line, bound) in enumerate(pts):
+    for i, (p, speed, line, bound, refined) in enumerate(pts):
         end = i == len(pts) - 1
         nxt_speed = pts[i + 1][1] if not end else None
-        keep = (end or last is None or speed != last_speed or nxt_speed != speed
+        keep = (refined or end or last is None or speed != last_speed or nxt_speed != speed
                 or (bound and not across_moves) or math.dist(p, last) >= min_gap)
         if not keep:
             continue

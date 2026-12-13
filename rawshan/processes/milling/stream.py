@@ -20,7 +20,8 @@ import numpy as np
 
 from rawshan.processes.milling import gcode as G
 from rawshan.processes.milling import ucs as U
-from rawshan.processes.milling.check import RUN_RAPID_MM_S, approach, flange_pose
+from rawshan.processes.milling.check import RUN_RAPID_MM_S, approach, flange_pose, surface_points
+from rawshan.processes.milling.twist import CHORD_ERROR_MM
 
 ACC_MM_S2 = 1000.0          # на 100 мм/с² рука дёргается на коротких отрезках (проба 2026-12-03)
 BLEND_MM = 0.3              # скругление стыков; не больше 0,4 длины соседних команд
@@ -82,24 +83,28 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
     if lift_mm and moves and min(p[2] for m in moves for p in m.pts) + z0[2] <= 0:
         raise RuntimeError("Прогон в воздухе задевает поверхность. Проверьте ноль и величину смещения")
 
-    def to_base(q):                                          # точка в UCS -> база, с поправкой поверхности
-        q = np.asarray(q, float)
-        if zcorr is not None:
-            q = q + [0.0, 0.0, zcorr(q[0], q[1])]
-        return U.from_ucs(ucs, q)
+    def corrected(p):
+        if zcorr is None:
+            return tuple(p)
+        return (p[0], p[1], p[2] + zcorr(z0[0] + p[0], z0[1] + p[1]))
 
-    def pose(p_prog):                                        # точка программы -> поза фланца в базе
-        base = to_base(z0 + np.asarray(p_prog, float))
+    def pose(p):  # already compensated, in program coordinates
+        base = U.from_ucs(ucs, z0 + p)
         return tuple(round(v, 4) for v in flange_pose((*base, *rpy), tcp))
 
+    curved = zcorr is not None and getattr(zcorr, "z4", None) != 0
+    if curved:
+        merge_tol = min(merge_tol, CHORD_ERROR_MM)
     cmds = []
     for m in moves:
         speed = rapid if m.kind == "rapid" else min(m.feed / 60.0, max_feed)
-        pts = [tuple(p) for p in m.pts]
+        pts = [corrected(p) for p in surface_points(m, z0, zcorr)]
         if len(pts) < 2 or all(math.dist(pts[0], p) < 1e-6 for p in pts[1:]):
             continue
-        helix = m.arc and _helical(pts)
-        if m.arc and not helix and len(pts) >= 3:
+        # A warped circle is generally not a circle. Follow the parser's chord-toleranced
+        # polyline, without helix decimation. Untwisted parts retain native controller arcs.
+        helix = m.arc and not curved and _helical(pts)
+        if m.arc and not curved and not helix and len(pts) >= 3:
             for via, end, i0, i1 in _arc_pieces(pts):
                 seg = pts[i0:i1 + 1]
                 cmds.append(dict(kind="C", via=pose(via), to=pose(end), speed=speed, line=m.line,
@@ -108,6 +113,8 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
         last = pts[0]
         for i, p in enumerate(pts[1:], 1):                   # G0 / G1 (2 точки) и винтовые дуги (по точкам)
             end = i == len(pts) - 1
+            if math.dist(p, last) < 1e-6:
+                continue
             if not end and helix and math.dist(p, last) < HELIX_GAP_MM:
                 continue
             cmds.append(dict(kind="L", to=pose(p), speed=speed, line=m.line, length=math.dist(last, p), prog=p, rapid=m.kind == "rapid",
