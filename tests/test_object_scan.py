@@ -2,6 +2,7 @@
 table + part (coverage, and clearance from the REAL part on every move), the search for a part that is not
 in the first frame, and the station running it on fake hardware (~2 min)."""
 import functools
+import json
 import os
 import tempfile
 import time
@@ -30,6 +31,49 @@ class Geometry(unittest.TestCase):
         intr = dict(width=4, height=2, fx=2.0, fy=2.0, cx=2.0, cy=1.0)
         d = np.zeros((2, 4)); d[1, 2] = 300.0
         self.assertTrue(np.allclose(G.depth_to_points(d, intr), [[0.0, 0.0, 300.0]]))
+
+
+    def test_depth_rays_match_the_actual_sampled_pixels(self):
+        intr = dict(width=7, height=5, fx=6.0, fy=6.0, cx=3.1, cy=2.2)
+        d = np.arange(35).reshape(5, 7) + 200.25
+        for nu, nv in ((7, 5), (3, 2)):
+            u, v = G.sample_pixels(intr, nu, nv)
+            rays = G.pixel_rays(intr, nu, nv)
+            p = rays * (d[v, u].ravel() / rays[:, 2])[:, None]
+            full = G.depth_to_points(d, intr).reshape(5, 7, 3)
+            np.testing.assert_allclose(p, full[v, u].reshape(-1, 3))
+        np.testing.assert_allclose(G.depth_to_points(d, intr, 2), full[::2, ::2].reshape(-1, 3))
+
+
+class Registration(unittest.TestCase):
+    def setUp(self):
+        from rawshan.scan.object.model import ObjectModel
+        x, y = np.mgrid[500:660:2, -80:80:2]
+        self.plane = np.c_[x.ravel(), y.ravel(), np.full(x.size, 100.)]
+        self.model = ObjectModel({})
+        self.model.part_pts = lambda: self.plane
+
+    def test_correct_real_normal_offset(self):
+        src = self.plane + [0., 0., 2.]
+        T, info = self.model._icp(src)
+        self.assertTrue(info["used"], info)
+        np.testing.assert_allclose(G.transform(T, src)[:, 2], 100., atol=0.01)
+
+    def test_reject_slide_and_rotation_about_base(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        import open3d as o3d
+        for reason in ("weak_gain", "limits"):
+            T = np.eye(4)
+            if reason == "weak_gain":
+                T[0, 3] = 6.
+            else:
+                T[:3, :3] = o3d.geometry.get_rotation_matrix_from_xyz((0, 0, np.deg2rad(1.0)))
+            fake = SimpleNamespace(transformation=T, fitness=0.98)
+            with patch.object(o3d.pipelines.registration, "registration_icp", return_value=fake):
+                correction, info = self.model._icp(self.plane)
+            self.assertEqual(info["reason"], reason)
+            np.testing.assert_array_equal(correction, np.eye(4))
 
 
 class Voxels(unittest.TestCase):
@@ -178,6 +222,11 @@ class Exploration(unittest.TestCase):
         for f in ("model.ply", "preview.png", "result.json", "grid.npz", os.path.join("shot_01", "meta.json")):
             self.assertTrue(os.path.isfile(os.path.join(self.folder, f)), f)
         self.assertEqual(self.job.result["shots"], self.job.shots)
+        with open(os.path.join(self.folder, "placements.json")) as f:
+            placements = json.load(f)
+        self.assertEqual(len(placements), self.job.shots)
+        self.assertEqual(sum(self.job.result["icp_reasons"].values()), self.job.shots)
+        np.testing.assert_allclose(placements["shot_01"]["T_base_depth"], self.job.model.placements[0])
 
 
 class LowWalls(unittest.TestCase):
@@ -192,10 +241,22 @@ class LowWalls(unittest.TestCase):
         io = SimIO(world)
         start = io.pose()
         job = _run(ObjectScanJob(io, world.table, io.T_flange_depth, tempfile.mkdtemp(prefix="rawshan_obj_")))
-        truth, ok = _coverage(world, job.model.pts)
+        import open3d as o3d
+        cloud = o3d.io.read_point_cloud(os.path.join(job.folder, "model.ply"))
+        truth, ok = _coverage(world, np.asarray(cloud.points) * 1000)
+        self.assertGreater(ok[truth[:, 0] < 320.01].mean(), 0.75, "x- wall without crown")
         for name, sel in (("x-", truth[:, 0] < 325), ("x+", truth[:, 0] > 775),
                           ("y-", truth[:, 1] < -155), ("y+", truth[:, 1] > 155)):
             self.assertGreater(ok[sel].mean(), 0.75, name)       # was 5-75 % (x- 5 %)
+        self.assertIn("mesh", job.result, job.result.get("mesh_error"))
+        mesh = o3d.io.read_triangle_mesh(os.path.join(job.folder, "mesh.ply"))
+        mesh.scale(1000., [0., 0., 0.])
+        scene = o3d.t.geometry.RaycastingScene()
+        scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
+        wall = truth[truth[:, 0] < 320.01]
+        distance = scene.compute_distance(o3d.core.Tensor(wall.astype(np.float32))).numpy()
+        self.assertGreater((distance < 5.).mean(), 0.75, "x- wall in the painting mesh")
+        self.assertGreater(job.result["cloud_within_5mm_pct"], 95.)
         d, z = _clearance(world, io, start)
         self.assertGreater(d, 50.0)
         self.assertGreater(z, 95.0)

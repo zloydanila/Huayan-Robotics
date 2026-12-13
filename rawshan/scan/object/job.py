@@ -60,6 +60,7 @@ class ObjectScanJob:
         self.until = 0.0
         self.done, self.result, self.reason = False, None, ""
         self.frontier_n = None
+        self.interrupted = False
         self.camera_path = []             # camera positions of every shot (tests: never in a forbidden place)
         self.replans = 0
         self._exec = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="object-scan")
@@ -91,6 +92,7 @@ class ObjectScanJob:
         if self.done:
             return
         self.done = True
+        self.interrupted = True
         self.reason = f"остановлен: {reason}"
         self._exec.submit(self._save)
         self._exec.shutdown(wait=False)
@@ -241,6 +243,7 @@ class ObjectScanJob:
 
     def _finish(self, why: str, error: bool = False, need_stand: bool = False):
         self.reason = why
+        self.interrupted = error
         self.need_stand = need_stand
         self.io.msg(("Скан детали не удался: " if error else "Скан детали закончен: ") + why, "error" if error else "info")
         self.fut = self._exec.submit(self._save)
@@ -249,12 +252,15 @@ class ObjectScanJob:
     def _save(self):
         lo_hi = self.model.part_box()
         size = None if lo_hi is None else [round(float(v)) for v in (lo_hi[1] - lo_hi[0])]
+        from collections import Counter
+        reasons = Counter(i["reason"] for i in self.model.icp)
         self.result = dict(name=self.folder.replace("\\", "/").rsplit("/", 1)[-1], shots=self.shots,
                            seconds=round(time.monotonic() - self.t0), points=int(self.model.part_sel().sum()),
                            size_mm=size, height_mm=round(self.model.top_height(part_only=True), 1),
                            frontier=self.frontier_n, other_voxels=self.model.others,
                            timing={k: round(v, 1) for k, v in self.timing.items()}, ik_refused=dict(self.ik_refused),
                            why=self.reason, need_stand=bool(getattr(self, "need_stand", False)),
-                           icp_used=sum(1 for i in self.model.icp if i["used"]), frames=self.model.frames)
+                           interrupted=self.interrupted, icp_reasons=dict(reasons),
+                           icp_used=reasons["accepted"], frames=self.model.frames)
         store.save_result(self.folder, self.model, self.result)
         return self.result
