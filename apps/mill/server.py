@@ -1,5 +1,5 @@
 
-"""Сервер фрезеровщика: родной пульт контроллера с плиткой «Milling» + API. Только рука, без камеры и станции.
+"""Сервер фрезеровщика: родной пульт контроллера с плиткой «Milling» + API. Камера по запросу, без станции.
 Запуск из корня репо:  .\\.venv\\Scripts\\python.exe apps\\mill\\server.py
   http://localhost:8100/ui/    -> пульт контроллера (Готовность, Управление, Программа, Движение) + плитка Milling
   http://localhost:8100/mill/  -> только страница фрезеровщика
@@ -109,6 +109,15 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
     async def state(request: Request):
         return JSONResponse(request.app.state.svc.snapshot(), headers=NO_STORE)
  
+    @app.get("/mill/api/surface/{rev}.jpg")
+    async def surface_image(rev: int, request: Request):
+        machine = request.app.state.svc.machine
+        survey = machine.survey
+        shot = survey.shot if survey else None
+        if shot is None or machine.surface_rev != rev:
+            return Response(status_code=404)
+        return Response(shot.jpeg, media_type="image/jpeg", headers=NO_STORE)
+
     @app.post("/mill/api/heartbeat")
     async def heartbeat(request: Request):
         request.app.state.svc.heartbeat()

@@ -1,7 +1,7 @@
 """Фрезерный «станок» без станции: UCS детали «по фрезе», ноль программы, программа, «Проверить» и запуск
 очередью MoveL / MoveC (stream.py). UCS: кончик фрезы в ноль детали, вдоль +X, вдоль +Y; Z -- против оси фрезы;
-фреза всю программу под тем же углом, что в нуле, поэтому длина фрезы не нужна. Нужны только рука (ElfinArm или tests/fakes.FakeArm) и функция сообщений
--- ни камеры, ни скана, ни станции. Им пользуется отдельное приложение фрезеровщика (apps/mill).
+фреза всю программу под тем же углом, что в нуле, поэтому длина фрезы не нужна. Нужны только рука (ElfinArm или tests/fakes.FakeArm) и функция сообщений.
+Камера нужна только для автоматической карты Z. Им пользуется отдельное приложение фрезеровщика (apps/mill).
 
 Это перенос MillingProcess (process.py) с теми же формулами и проверками, только:
   * self.st.arm -> self.arm, self.st._msg -> self.msg, задание запуска -> self.job (было st._scan);
@@ -16,6 +16,8 @@
     m.tick()                              # в цикле сервиса
     m.snapshot()                          # состояние для страницы
 """
+from concurrent.futures import Future
+import threading
 import json
 import math
 import os
@@ -29,6 +31,7 @@ from rawshan.processes.milling import programs as P
 from rawshan.processes.milling import servo as SV
 from rawshan.processes.milling import stream as S
 from rawshan.processes.milling import twist as T
+from rawshan.processes.milling.surface import Survey
 from rawshan.processes.milling import ucs as U
 
 CHECK_CALLS_PER_TICK = 400          # расчётов кинематики за такт -- не больше, и не дольше CHECK_TICK_BUDGET_S
@@ -46,6 +49,12 @@ _UCS_NAME = re.compile(r"^[\w\- .Ѐ-ӿ]{1,40}$")
 
 # команды страницы и их аргументы (сервер пропускает только эти)
 COMMANDS = {
+    "surface_mode": {"mode", "size", "rev"},
+    "surface_scan": {"rev"},
+    "surface_anchor": {"n", "u", "v", "rev"},
+    "surface_touch": {"rev"},
+    "surface_undo": {"rev"},
+    "surface_apply": {"rev", "reset_z"},
     "ucs_point": {"n"},             # 1, 2, 3, 4: кончик фрезы здесь -- точка n (0, +X, +Y, дальний угол)
     "ucs_point_clear": {"n"},       # забыть точку n (4 -- без поправки по дальнему углу)
     "ucs_save": {"ucs"},
@@ -142,6 +151,10 @@ class Machine:
         self.arm = arm                    # None -- не подключено
         self.msg = msg
         self.store_file = store_file
+        self.survey = self.scanning = None
+        self.surface_method = "fast"
+        self.surface_rev = time.time_ns() // 1000
+        self.surface_notice = ""
         self.pose = None                  # последняя поза фланца (база), обновляет tick()
         self.points = [None, None, None, None]  # кончик фрезы, база, мм: ноль, +X, +Y, дальний угол
         self.point_poses = [None, None, None, None]   # поза фланца в момент снятия точки
@@ -183,6 +196,7 @@ class Machine:
             self.lin_vmax = None
 
     def on_disconnect(self):
+        self._drop_map()
         self.job = None
         self._changed()
         self.arm = None
@@ -237,6 +251,7 @@ class Machine:
         self.resume_at = None
 
     def _invalidate_ucs(self):
+        self._drop_map()
         self.ucs = self.fixed_rpy = self.twist = None
         self.ucs_name = ""
         self.zero = [0.0] * 3
@@ -260,6 +275,24 @@ class Machine:
         if name not in COMMANDS:
             raise RuntimeError(f"неизвестная команда {name}")
         kw = {k: v for k, v in kw.items() if k in COMMANDS[name]}
+        if self.job is not None and name in ("ucs_tool", "ucs_load", "ucs_point_clear", "tool_axis",
+                                             "tool_axis_down", "zero_reset", "program"):
+            raise RuntimeError("Нельзя менять параметры детали во время движения")
+        if self.scanning and name != "stop":
+            raise RuntimeError("Идёт съёмка. Дождитесь кадра или нажмите Стоп")
+        if name.startswith("surface_"):
+            self._need_arm()
+            if self._check_job or self.stop_requested():
+                raise RuntimeError("Дождитесь конца проверки или остановки")
+            if kw.pop("rev", None) != self.surface_rev:
+                raise RuntimeError("Карта уже изменилась. Проверьте текущий шаг")
+            if name != "surface_mode" and self.survey is None:
+                raise RuntimeError("Сначала выберите режим карты")
+            getattr(self, name)(**kw)
+            self.surface_rev += 1
+            self.surface_notice = ""
+            self._changed()
+            return
         return getattr(self, {"program": "open_program", "speed": "set_speed", "mode": "set_mode",
                               "check": "start_check", "limits": "set_limits",
                               "tool_axis": "set_tool_axis"}.get(name, name))(**kw)
@@ -388,6 +421,7 @@ class Machine:
         wy = float(w @ y)
         edge = math.degrees(math.atan2(abs(float(w @ x)), wy))          # отклонение края 0→3 от оси Y
         u = [*[float(a) for a in p1], *U.rpy(np.column_stack([x, y, z]))]
+        self._drop_map()
         self.ucs, self.ucs_name, self.zero = [round(a, 4) for a in u], "", [0.0, 0.0, 0.0]
         self.fixed_rpy = [round(float(a), 4) for a in q1[3:6]]
         self.twist = None
@@ -497,8 +531,96 @@ class Machine:
         self.point_poses[n - 1] = None
         self.msg(f"UCS: точка {n} забыта" + (" -- UCS без поправки по дальнему углу (пересчитайте)" if n == 4 else ""))
 
-    def _zcorr(self):
-        return self.twist
+    def _drop_map(self):
+        if self.scanning:
+            self.scanning[1].set()
+            self.scanning = None
+        self.survey = None
+        self.surface_rev += 1
+        self.surface_notice = ""
+
+    def surface_mode(self, mode="", size=3):
+        survey = None
+        if mode != "fast":
+            if self.ucs is None or not self.program:
+                raise RuntimeError("Нужны UCS и открытая программа")
+            prog, digest = self._parse()
+            corners = [U.to_ucs(self.ucs, p) if p else None for p in self.points]
+            survey = Survey(mode, size, prog, digest, self.zero, corners)
+        self.survey, self.surface_method = survey, mode
+
+    def surface_touch(self):
+        self.survey.touch(U.to_ucs(self.ucs, self._tip(self._working_pose())))
+
+    def surface_undo(self):
+        self.survey.undo()
+
+    def surface_apply(self, reset_z=0):
+        if self.survey.candidate is None:
+            raise RuntimeError(self.survey.error or "Сначала закончите измерения")
+        self._working_pose()
+        if self.zero[2] != 0 and reset_z != 1:
+            raise RuntimeError("Подтвердите ноль Z по карте. Ноль XY останется прежним")
+        self.zero = [*self.zero[:2], 0.]
+        self.survey.grid = self.survey.candidate
+        self.msg("Карта Z применена. Проверьте путь и выполните прогон в воздухе")
+
+    def surface_anchor(self, n=0, u=-1, v=-1):
+        if self.survey.shot is None:
+            raise RuntimeError("Сначала снимите кадр Ferret")
+        self.survey.add_view(self.survey.shot, (n, u, v))
+
+    def surface_scan(self):
+        from rawshan.processes.milling import surface_camera
+        survey = self.survey
+        if survey.mode != "auto" or not survey.missing:
+            raise RuntimeError("Для новой съёмки начните автоматический режим заново")
+        pose, ucs = tuple(self._working_pose()), list(self.ucs)
+        cancel, result = threading.Event(), Future()
+
+        def worker():
+            try:
+                result.set_result(surface_camera.capture(ucs, pose, cancel))
+            except Exception as exc:
+                result.set_exception(exc)
+
+        threading.Thread(target=worker, daemon=True, name="mill-ferret").start()
+        self.scanning = pose, cancel, result
+        survey.shot = None
+
+    def _scan_tick(self):
+        pose, cancel, result = self.scanning
+        try:
+            C.require_orientation(self.pose, pose[3:6])
+            if (self.stop_requested() or not self.arm.is_motion_done() or
+                    math.dist(pose[:3], self.pose[:3]) > .1):
+                raise RuntimeError("Рука сместилась во время съёмки")
+            if not result.done():
+                return
+            self._working_pose()
+            try:
+                shot = result.result()
+            except Exception as exc:
+                raise RuntimeError(f"Ferret недоступна или кадр отклонён. {exc}") from exc
+            if self.survey.views:
+                self.survey.add_view(shot)
+            else:
+                self.survey.shot = shot
+        except RuntimeError as exc:
+            cancel.set()
+            self.surface_notice = str(exc)
+            self.msg(self.surface_notice, "warn")
+        self.scanning = None
+        self.surface_rev += 1
+
+    def _zcorr(self, digest=None):
+        if self.surface_method == "fast":
+            return self.twist
+        if not self.survey or not self.survey.grid:
+            raise RuntimeError("На вкладке «Поверхность» завершите и примените карту Z")
+        if digest is not None and digest != self.survey.digest:
+            raise RuntimeError("Программа изменилась. Соберите карту Z заново")
+        return self.survey.grid
 
     def ucs_save(self, ucs=""):
         name = str(ucs).strip()
@@ -508,6 +630,7 @@ class Machine:
             raise RuntimeError("UCS не задан")
         self._store["ucs"][name] = dict(pose=self.ucs, points=list(self.points), zero=self.zero, fixed_rpy=self.fixed_rpy,
                                         point_poses=list(self.point_poses), tool_axis=list(self.tool_axis),
+                                        surface_method=self.surface_method,
                                         twist=None if self.twist is None else self.twist.to_dict(),
                                         created=time.strftime("%Y-%m-%d %H:%M"))
         self._save_store()
@@ -538,6 +661,8 @@ class Machine:
         self.fixed_rpy = list(d["fixed_rpy"])
         self.point_poses = list(d.get("point_poses", [None] * 4))
         self.twist = twist
+        if d.get("surface_method") in ("precise", "auto"):
+            self.surface_method = d["surface_method"]
         self._changed()
         self.msg(f"UCS «{name}» загружен (от {d.get('created', '?')}). Проверьте: поводите руку -- "
                  "координаты в UCS должны совпасть с деталью")
@@ -556,13 +681,16 @@ class Machine:
             raise RuntimeError("сначала UCS")
         self._need_arm()
         u = U.to_ucs(self.ucs, self._tip(self._working_pose()))
-        if self.twist is not None:                    # Z ноля -- от поверхности с поправкой
-            u[2] -= self.twist.dz(u[0], u[1])
+        corr = self.twist if self.surface_method == "fast" else getattr(self.survey, "grid", None)
+        if corr is not None:
+            u[2] -= corr.dz(u[0], u[1])
+        self._drop_map()
         self.zero = [round(v, 3) for v in u]
         self._changed()
         self.msg("Ноль программы: X {:.1f}, Y {:.1f}, Z {:.1f} мм в UCS".format(*self.zero))
 
     def zero_reset(self):
+        self._drop_map()
         self.zero = [0.0, 0.0, 0.0]
         self._changed()
         self.msg("Ноль программы — начало UCS (точка 1)")
@@ -575,6 +703,7 @@ class Machine:
             except P.ProgramError as e:
                 raise RuntimeError(str(e))
         if name != self.program:
+            self._drop_map()
             self.program = name
             self._changed()
 
@@ -606,7 +735,7 @@ class Machine:
         pose = self._working_pose()
         rpy = self._tool_rpy(pose)
         rapid = self.limits_run["rapid"]
-        route, marks, step = C.checked_route(prog, self.ucs, self.zero, rpy, self._tip(pose), rapid, self._zcorr())
+        route, marks, step = C.checked_route(prog, self.ucs, self.zero, rpy, self._tip(pose), rapid, self._zcorr(digest))
         tcp = self._tcp()
         start = (*self._tip(pose), *pose[3:6])
         job = route_check(route, lambda p, seed: arm.inverse_kin(p, seed, tcp), start, arm.read_joint_pose(),
@@ -712,7 +841,7 @@ class Machine:
         lim = self._store["limits"]
         cmds, pauses = S.build(prog, self.ucs, self.zero, rpy, self.tcp_offset, self._tip(pose), lift,
                                max_feed=lim["feed"], rapid=lim["rapid"], blend=lim.get("blend", S.BLEND_MM),
-                               merge_tol=lim.get("merge", S.MERGE_TOL_MM), zcorr=self._zcorr(),
+                               merge_tol=lim.get("merge", S.MERGE_TOL_MM), zcorr=self._zcorr(digest),
                                from_line=from_line, spindle_on=spindle_on)
         if not cmds:
             raise RuntimeError("в программе нет перемещений")
@@ -780,6 +909,11 @@ class Machine:
 
     def stop(self, reason=""):
         """СТОП: рука встаёт, очередь контроллера очищается (GrpStop), программа снимается."""
+        if self.scanning:
+            self.scanning[1].set()
+            self.scanning = None
+            self.surface_rev += 1
+            self.surface_notice = "Съёмка отменена"
         self.check_cancel(quiet=True)
         try:
             if self.arm is not None:
@@ -973,6 +1107,8 @@ class Machine:
         if self.arm is None:
             return
         self.pose = self._read_pose()
+        if self.scanning:
+            self._scan_tick()
         if self.job is not None:
             j, now = self.job, time.monotonic()
             if not (j.get("paused") or j.get("held")):   # время в движении -- без пауз (для остатка)
@@ -999,12 +1135,18 @@ class Machine:
             live["down_deg"] = round(math.degrees(math.acos(max(-1.0, min(1.0, -dz)))), 2)   # фреза от вертикали
             if self.ucs is not None:
                 u = U.to_ucs(self.ucs, tip)
-                if self.twist is not None:            # «Деталь» -- от поверхности с поправкой по дальнему углу
-                    u = [u[0], u[1], u[2] - self.twist.dz(u[0], u[1])]
+                live["raw"] = [round(v, 3) for v in u]
+                corr = self.twist if self.surface_method == "fast" else getattr(self.survey, "grid", None)
+                live["outside"] = bool(self.survey and corr and not corr.inside(*u[:2]))
+                if corr and not live["outside"]:
+                    u = [u[0], u[1], u[2] - corr.dz(u[0], u[1])]
                 live.update(ucs=[round(v, 2) for v in u], prog=[round(a - b, 2) for a, b in zip(u, self.zero)])
                 if self.fixed_rpy is not None:
                     from rawshan.scan.scan_region import rotation_diff_deg
                     live["turn"] = round(rotation_diff_deg((0, 0, 0, *self.pose[3:6]), (0, 0, 0, *self.fixed_rpy)), 1)
+        surface = self.survey.snapshot() if self.survey else dict(
+            mode=self.surface_method, ready=self.surface_method == "fast", missing=None)
+        surface.update(rev=self.surface_rev, scanning=bool(self.scanning), notice=self.surface_notice)
         j = self._check_job
         r = self.job
         run = None if r is None else dict(
@@ -1026,6 +1168,6 @@ class Machine:
                     twist=None if self.twist is None else dict(z4=round(self.twist.z4, 3),
                                                                deg=round(self.twist.angle_deg, 3)),
                     saved=[dict(name=k, created=v.get("created", "")) for k, v in sorted(self._store["ucs"].items())],
-                    program=self.program, live=live, check=self.check,
+                    program=self.program, live=live, check=self.check, surface=surface,
                     checking=None if j is None else dict(program=j["program"], done=j["done"], total=j["total"],
                                                          pct=round(100 * j["done"] / j["total"]) if j["total"] else 0))

@@ -98,7 +98,7 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
     cmds = []
     for m in moves:
         speed = rapid if m.kind == "rapid" else min(m.feed / 60.0, max_feed)
-        pts = [corrected(p) for p in surface_points(m, z0, zcorr)]
+        pts = [corrected(p) for p in surface_points(m, z0, zcorr, initial=not from_line and m is moves[0])]
         if len(pts) < 2 or all(math.dist(pts[0], p) < 1e-6 for p in pts[1:]):
             continue
         # A warped circle is generally not a circle. Follow the parser's chord-toleranced

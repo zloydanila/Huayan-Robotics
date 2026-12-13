@@ -1,4 +1,4 @@
-"""Сервис фрезеровщика: только рука (без камеры), свой поток. Страница шлёт команды и heartbeat,
+"""Сервис фрезеровщика: свой поток управления рукой, Ferret по запросу. Страница шлёт команды и heartbeat,
 поток подключается к контроллеру, крутит machine.tick() и отдаёт снимок состояния."""
 import collections
 import logging
@@ -139,7 +139,7 @@ class MillService:
                     if self.status != "ready" and name not in ("program", "zero_reset", "limits", "tool_axis", "ucs_point_clear",
                                                                "ucs_save", "ucs_load", "ucs_delete", "speed"):
                         raise RuntimeError("сначала подключитесь к роботу")
-                    if name in ("run", "check", "ucs_point", "zero_here"):
+                    if name in ("run", "check", "ucs_point", "zero_here", "surface_scan", "surface_touch"):
                         self._jog_halt()
                     self.machine.command(name, **kw)
                 else:
@@ -149,6 +149,8 @@ class MillService:
                 self._halt()
                 self._disconnect()
             except (RuntimeError, ValueError, TypeError, OverflowError) as e:
+                if name.startswith("surface_"):
+                    self.machine.surface_notice = str(e)
                 self.msg(f"«{name}» не выполнена: {e}", "warn")
             except Exception:
                 log.exception("Command failed: %s", name)
@@ -173,6 +175,8 @@ class MillService:
     def _jog_ready(self):
         if self.status != "ready" or self.arm is None:
             raise RuntimeError("сначала подключитесь к роботу")
+        if self.machine.scanning:
+            raise RuntimeError("Во время съёмки джог недоступен")
         if self.machine.job is not None or self.machine._check_job is not None or self._stopping.is_set():
             raise RuntimeError("Идёт программа, проверка или остановка. Джог недоступен")
 

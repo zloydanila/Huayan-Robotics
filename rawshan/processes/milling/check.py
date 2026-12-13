@@ -72,8 +72,12 @@ def rotate_steps(rpy_from, rpy_to, step_deg=1.0):
     return out
 
 
-def surface_points(move, zero, zcorr):
+def surface_points(move, zero, zcorr, initial=False):
     """Same sampling for IK and execution. Keep the original program coordinates for preview marks."""
+    # approach() has already traversed above the end of the first G0.
+    # Refining its implicit diagonal from Z0 would send the arm back down it.
+    if initial and move.kind == "rapid" and move.pts[-1][2] > 0:
+        return [move.pts[0], move.pts[-1]]
     if hasattr(zcorr, "refine"):
         return zcorr.refine(move.pts, zero)
     return move.pts
@@ -97,7 +101,7 @@ def program_route(prog, ucs, zero=(0.0, 0.0, 0.0), rpy=None, rapid_mm_s=RAPID_MM
     pts = []                                            # (point, speed, line) of every move, in order
     for m in prog.moves:
         speed = rapid_mm_s if m.kind == "rapid" else m.feed / 60.0
-        path = surface_points(m, zero, zcorr)
+        path = surface_points(m, zero, zcorr, initial=m is prog.moves[0])
         n = len(path) - 1
         refined = n > len(m.pts) - 1
         for i, p in enumerate(path[1:], 1):
@@ -150,7 +154,11 @@ def approach(prog, ucs, zero, current_tip, zcorr=None, from_line=0):
     start = np.add(zero, first.pts[0], dtype=float)
     peak = getattr(zcorr, "max_dz", 0.0)
     if zcorr is not None:
-        peak = max(peak, zcorr(*cur[:2]), zcorr(*start[:2]))
+        # A camera pose may be outside the survey. Use the global peak for
+        # retract and traversal. Every program point still has to be covered.
+        if not hasattr(zcorr, "inside") or zcorr.inside(*cur[:2]):
+            peak = max(peak, zcorr(*cur[:2]))
+        peak = max(peak, zcorr(*start[:2]))
         start[2] += zcorr(*start[:2])
     top = max(p[2] for m in prog.moves for p in m.pts) + zero[2]
     safe = max(cur[2], max(0.0, top) + peak + SAFE_ABOVE_MM)
