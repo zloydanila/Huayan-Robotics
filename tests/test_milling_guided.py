@@ -80,6 +80,35 @@ class GuidedTest(unittest.TestCase):
         self.assertIsNone(self.m.survey.grid)
         self.assertIsNone(self.m.check)
 
+    def test_local_registration_uses_three_marks_and_locked_translation(self):
+        from types import SimpleNamespace
+        from apps.mill.server import command_args
+        self.arm.p[:3] = 460, -5, 107
+        first = surface_camera.Shot(np.full((220, 320), 250.),
+                                    SimpleNamespace(cx=25, cy=180, fx=500., fy=500.), np.eye(4), b"preview")
+        self.cmd("mode", mode="auto")
+        with patch.object(surface_camera, "capture", return_value=first) as capture:
+            self.cmd("scan", **command_args("surface_scan", {"marks": True}))
+            self.assertTrue(self.t.ticks(lambda: self.m.scanning is None, 2))
+            self.assertTrue(capture.call_args.kwargs["raw"])
+        with self.assertRaises(RuntimeError):
+            self.cmd("anchor", n=1, u=25, v=180)
+        for wrong in ([[25,180],[25,20],[225,180]], [[25,180],[225,180],[25,36]]):
+            with self.assertRaises(RuntimeError):
+                self.cmd("anchor", pixels=wrong)
+            self.assertIsNone(self.m.survey.registration)
+        pixels = [[25,180],[225,180],[25,20]]
+        self.cmd("anchor", **command_args("surface_anchor", {"pixels":pixels}))
+        s = self.m.survey
+        self.assertAlmostEqual(s.registration[2], 0.)
+        self.assertEqual(s.missing, 0)
+        np.testing.assert_allclose(s.raw, 0., atol=1e-6)
+        self.assertIsNone(s.candidate)
+        self.assertIsNone(s.grid)
+        second = surface_camera.registered(first, s.registration, [8, 9, 41])
+        np.testing.assert_allclose(second.point(25, 180), [3, 2, 1], atol=1e-6)
+        self.assertEqual(self.arm.moves, [])
+
     def test_first_frame_and_automatic_overlap(self):
         self.arm.p[:3] = 460, -5, 107
         first = depth.shot()

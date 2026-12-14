@@ -437,13 +437,18 @@
   });
   $("wz-back").addEventListener("click", function () { wzMove(-1); });
   $("wz-part-frame").addEventListener("click", function () {
-    send("part_frame");
+    var surface = $("wz-surface").value;
+    if (!surface) return;
+    send("part_frame", {surface:surface});
     frame = 1; save("mill.frame", frame);                 // дальше водим в осях детали
   });
   $("wz-goto").addEventListener("click", function () {
     var t = ((state.machine || {}).ucs_targets || {}), p = (t.pts || {})[wz];
+    var axes = state.machine.part_axes;
+    if (!state.machine.ucs_retract || !axes || axes.kind !== $("wz-surface").value) return;
+    var delta = axes.rot.map(function(row){return fx(10 * row[2], 2);}).join(" / ");
     if (!p || !window.confirm("Подвезти фрезу к точке " + wz + " (угол программы X " + p[0] + ", Y " + p[1] + " мм от точки 1)?\n" +
-        "Рука отойдёт от детали на 10 мм, переедет и остановится в 5 мм над поверхностью. Путь должен быть свободен.")) return;
+        "Отход по +Z детали минимум 10 мм. Первые 10 мм по X / Y / Z базы: " + delta + " мм.\nПосле проверки позиции — перенос и остановка в 5 мм от расчётной плоскости точки 1. Проверьте направление и свободный путь.")) return;
     send("ucs_goto", { n: wz });
     frame = 1; save("mill.frame", frame);                 // касание -- Z− в осях детали
     jmode = "step"; save("mill.jmode", jmode);
@@ -499,7 +504,7 @@
 
   var WZ_TEXT = {
     1: ["Ноль — начало детали", "<p><b>Поставьте фрезу перпендикулярно детали</b> (к стене или вниз к столу) и больше её " +
-      "не поворачивайте. Если ось фрезы уже взята по прошлой UCS — нажмите «Фреза перпендикулярно детали»: джойстик перейдёт " +
+      "не поворачивайте. Если ось фрезы уже взята по прошлой UCS, выберите «Стена» или «Стол» и нажмите «Фреза перпендикулярно детали»: джойстик перейдёт " +
       "на оси детали (<b>Z−</b> к детали, <b>Z+</b> от неё, у стены <b>X</b> — вправо, <b>Y</b> — вверх; ноль тогда — " +
       "левый нижний угол). Первый раз водите в осях базы.</p>" +
       "<p>Для Ferret заранее нанесите видимую метку на месте касания, чуть отступив от кромки.</p>" +
@@ -550,16 +555,18 @@
     $("wz-back").disabled = wz <= 1;
     $("wz-align").classList.toggle("on", wz >= 1 && wz <= 4);
     $("wz-pf-row").style.display = wz >= 1 && wz <= 4 ? "" : "none";
-    $("wz-part-frame").disabled = !free;
-    setHtml($("wz-pf-info"), m.part_axes ? (m.part_axes.kind === "wall" ? "оси по фрезе: стена — X вправо вдоль, Y вверх" :
+    var selected = $("wz-surface").value;
+    $("wz-part-frame").disabled = !free || !selected || !m.ucs_retract;
+    $("wz-surface").disabled = !free;
+    setHtml($("wz-pf-info"), !m.ucs_retract ? "Старая версия сервера. Нужен перезапуск после отключения робота." : m.part_axes ? (m.part_axes.kind === "wall" ? "оси по фрезе: стена — X вправо вдоль, Y вверх" :
       "оси по фрезе: стол — X, Y как у базы") + (frame === 1 ? "" : " · переключите джойстик на «оси детали»") :
       "нажмите, когда фреза перпендикулярна детали");
     var tg = m.ucs_targets || {}, tp = (tg.pts || {})[wz];
     $("wz-goto-row").style.display = wz >= 2 && wz <= 4 && (tg.ok || m.program) ? "" : "none";
     $("wz-goto").textContent = "Подвезти к точке " + wz;
-    $("wz-goto").disabled = !free || !tg.ok || !pts[0] || !m.part_axes || !!(m.run);
+    $("wz-goto").disabled = !free || !m.ucs_retract || !tg.ok || !pts[0] || !m.part_axes || selected !== m.part_axes.kind || !!(m.run);
     setHtml($("wz-goto-info"), !tg.ok ? esc(tg.reason || "") :
-      !pts[0] ? "сначала точка 1 (ноль программы)" : !m.part_axes ? "нажмите «Фреза перпендикулярно детали»" :
+      !pts[0] ? "сначала точка 1 (ноль программы)" : !m.part_axes || selected !== m.part_axes.kind ? "выберите поверхность и подтвердите оси" :
       "угол программы X " + tp[0] + ", Y " + tp[1] + " мм (программа " + tg.size[0] + " × " + tg.size[1] + " мм с запасом)");
     $("wz-take").style.display = wz >= 1 && wz <= 4 ? "" : "none";
     $("wz-take").textContent = "Запомнить точку " + wz;
@@ -607,7 +614,7 @@
     }
   }
   var sfNames = { fast: "Быстрый", precise: "Точный", auto: "Автоматический" };
-  var sfPixel = null, sfImageRev = null;
+  var sfPixel = null, sfImageRev = null, sfMarks = [];
   function sfSend(cmd, args) {
     args = args || {};
     args.rev = state.machine.surface.rev;
@@ -692,9 +699,17 @@
   ["scan", "touch", "undo"].forEach(function (cmd) {
     $("sf-" + cmd).onclick = function () { sfSend(cmd); };
   });
+  $("sf-three").onclick = function () { sfSend("scan", {marks:true}); };
+  function sfClearPixel() {
+    sfPixel = null; $("sf-photo").querySelector("i").hidden = true; render(state);
+  }
+  $("sf-back").onclick = function () { sfMarks.pop(); sfClearPixel(); };
   $("sf-anchor").onclick = function () {
-    if (sfPixel && sfImageRev === state.machine.surface.rev)
-      sfSend("anchor", {n: +$("sf-corner").value, u: sfPixel[0], v: sfPixel[1]});
+    if (!sfPixel || sfImageRev !== state.machine.surface.rev) return;
+    if (state.machine.surface.mark_mode) {
+      if (sfMarks.length < 2) { sfMarks.push(sfPixel); sfClearPixel(); }
+      else sfSend("anchor", {pixels:sfMarks.concat([sfPixel])});
+    } else sfSend("anchor", {n: +$("sf-corner").value, u: sfPixel[0], v: sfPixel[1]});
   };
   function sfMark(u, v) {
     var img = $("sf-frame"), w = img.naturalWidth, h = img.naturalHeight;
@@ -802,13 +817,16 @@
     $("sf-image").hidden = !photo; $("sf-map").hidden = photo;
     if (photo) {
       if (sfImageRev !== p.rev) {
-        sfPixel = null; sfImageRev = p.rev;
+        sfMarks = []; sfPixel = null; sfImageRev = p.rev;
         $("sf-photo").querySelector("i").hidden = true;
         $("sf-frame").src = API + "/surface/" + p.rev + ".jpg";
         $("sf-corner").innerHTML = m.ucs_points.map(function (q,i) {
           return q ? '<option value="'+(i+1)+'">Точка UCS '+(i+1)+'</option>' : "";
         }).join("");
       }
+      $("sf-corner").hidden = !!p.mark_mode;
+      $("sf-back").hidden = !p.mark_mode || !sfMarks.length;
+      $("sf-anchor").textContent = p.mark_mode && sfMarks.length < 2 ? "Запомнить метку " + (sfMarks.length+1) : "Привязать кадр";
       $("sf-anchor").disabled = !free || !sfPixel;
     } else sfMap(p, lv);
     $("sf-detail").hidden = !photo || !sfPixel;
@@ -819,7 +837,7 @@
     } else if (auto && p.missing) {
       title = p.views ? "Осталось узлов — " + p.missing : "Первый кадр Ferret";
       hint = p.views ? "Сместите камеру к серой зоне. Оставьте в кадре минимум три уже измеренных узла." :
-        "В кадре нужна контрастная метка на месте одного из касаний UCS, немного в стороне от кромки. Освободите камеру в других приложениях.";
+        "В кадре нужна контрастная метка на месте одного из касаний UCS, немного в стороне от кромки. Для «По 3 меткам» все три метки UCS должны быть видны одновременно.";
     } else if (p.error) {
       title = "Карта отклонена"; hint = "Отмените последнее касание или начните заново.";
     } else if (t && raw) {
@@ -846,6 +864,11 @@
       title = g.label;
       hint = "Позиция "+Math.min(g.index+1,g.stops.length)+" из "+g.stops.length+". Дождитесь остановки.";
     }
+    if (photo && p.mark_mode) {
+      title = "Метка UCS " + (sfMarks.length+1) + " из 3";
+      hint = "На одном снимке укажите центры касаний 1, 2, 3 по порядку. Уточните центр в увеличении. Если метки не видны, переснимите кадр.";
+    }
+    if (auto && p.fit_mm != null) hint += "\nПо 3 меткам · невязка " + fx(p.fit_mm, 2) + " мм";
     $("sf-title").textContent = title;
     $("sf-info").textContent = hint;
     setHtml($("sf-progress"), bar(100*found/total));
@@ -853,6 +876,8 @@
       "Джойстик в осях базы. Цель и смещения указаны в осях детали." : "");
     $("sf-errors").textContent = auto && p.count ? "Сдвиг Z "+fx(p.bias,2)+" мм (до 1 мм)\nОтклонения "+(p.errors.map(function(e){return fx(e,2);}).join(" / ") || "—")+" мм (до ±0,50)" : "";
     $("sf-scan").hidden = active || !auto || !p.missing || p.scanning;
+    $("sf-three").hidden = $("sf-scan").hidden || !!p.views || p.mark_mode === undefined;
+    $("sf-three").disabled = !free;
     $("sf-scan").textContent = photo ? "Переснять" : p.views ? "Добавить кадр" : "Снять кадр";
     $("sf-touch").hidden = active || !t;
     $("sf-undo").hidden = active || !p.count;

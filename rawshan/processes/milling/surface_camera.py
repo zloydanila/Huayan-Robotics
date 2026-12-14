@@ -65,9 +65,52 @@ def transform_for(ucs, pose, calibration):
     result = t @ he @ cd
     if (result.shape != (4, 4) or not np.isfinite(result).all() or
             not np.allclose(result[:3, :3].T @ result[:3, :3], np.eye(3), atol=1e-4) or
-            np.linalg.det(result[:3, :3]) < .999 or result[2, 2] > -math.cos(math.radians(35))):
-        raise RuntimeError("Проверьте калибровку и направление камеры относительно детали")
+            np.linalg.det(result[:3, :3]) < .999):
+        raise RuntimeError("Некорректная матрица калибровки Ferret")
+    check_view(result[:3, :3])
     return result
+
+
+def check_view(rotation):
+    angle = math.degrees(math.acos(float(np.clip(-rotation[2, 2], -1, 1))))
+    if not math.isfinite(angle) or angle > 35:
+        raise RuntimeError(f"По привязке Ferret угол к нормали {angle:.1f}° (предел 35°). "
+                           "Проверьте направление камеры и UCS или выберите «По 3 меткам»")
+
+
+def local_transform(shot, pixels, corners, origin):
+    """Rigid depth -> part registration for one survey with locked flange angles."""
+    if len(pixels) != 3 or not all(corners[:3]):
+        raise RuntimeError("Нужны три метки UCS в одном кадре")
+    src = np.array([shot.point(u, v) for u, v in pixels], float)
+    dst = np.array(corners[:3], float)
+    if not np.isfinite([src, dst]).all():
+        raise RuntimeError("Некорректные координаты меток")
+    for a, b in ((0, 1), (0, 2), (1, 2)):
+        gap = abs(math.dist(src[a], src[b]) - math.dist(dst[a], dst[b]))
+        if gap > 1.0:
+            raise RuntimeError(f"Расстояние между метками {a+1} и {b+1} расходится с UCS на {gap:.2f} мм "
+                               "(предел 1 мм). Проверьте порядок и центры меток")
+    u, spread, vt = np.linalg.svd((src-src.mean(0)).T @ (dst-dst.mean(0)))
+    if spread[1] < 225:
+        raise RuntimeError("Метки слишком близко или на одной прямой. Разнесите их по углам")
+    rot = vt.T @ np.diag([1., 1., np.linalg.det(vt.T @ u.T)]) @ u.T
+    check_view(rot)
+    shift = dst.mean(0) - rot @ src.mean(0)
+    error = np.max(np.linalg.norm(src @ rot.T + shift - dst, axis=1))
+    if error > .5:
+        raise RuntimeError(f"Невязка меток {error:.2f} мм превышает 0,5 мм")
+    # At unchanged orientation the translation of the lens equals that of the flange.
+    return rot, shift - np.asarray(origin), float(error)
+
+
+def registered(shot, registration, origin):
+    rot, offset, _ = registration
+    check_view(rot)
+    transform = np.eye(4)
+    transform[:3, :3] = rot
+    transform[:3, 3] = offset + np.asarray(origin)
+    return Shot(shot.depth, shot.intr, transform, shot.jpeg)
 
 
 def average(cam, cancel, frames=24, warmup=3.0):
@@ -101,11 +144,11 @@ def average(cam, cancel, frames=24, warmup=3.0):
     return np.where(good, mean, 0).astype(np.float32), ir/n
 
 
-def capture(ucs, pose, cancel):
+def capture(ucs, pose, cancel, *, raw=False):
     import cv2
     from rawshan.calib.to_base import calibration
     from rawshan.hw.camera.depth_pattern import apply_pattern
-    transform = transform_for(ucs, pose, calibration())
+    transform = np.eye(4) if raw else transform_for(ucs, pose, calibration())
     try:
         from pyorbbecsdk import OBDepthPrecisionLevel
         from rawshan.hw.camera.ferret_camera import FerretCamera

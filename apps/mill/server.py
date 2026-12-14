@@ -51,7 +51,16 @@ def command_args(name, body):
     for k, v in body.items():
         if k not in ALL_COMMANDS.get(name, set()):
             continue
-        if k == "dir":
+        if name == "surface_anchor" and k == "pixels":
+            if (isinstance(v, list) and len(v) == 3 and
+                    all(isinstance(q, list) and len(q) == 2 and
+                        all(type(a) is int and 0 <= a < 16384 for a in q) for q in v)):
+                args[k] = v
+        elif k == "marks" and type(v) is bool:
+            args[k] = v
+        elif k == "surface" and v in ("wall", "table"):
+            args[k] = v
+        elif k == "dir":
             if isinstance(v, str) and v in JOG_DIRS:
                 args[k] = v
         elif k in NAME_ARGS:

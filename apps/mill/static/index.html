@@ -99,7 +99,11 @@
           <div class="wz-title" id="wz-title"></div>
           <div id="wz-text"></div>
           <div id="wz-align" class="wz-part">
-            <div class="rs-row" id="wz-pf-row"><button class="rs-b primary" id="wz-part-frame"
+            <div class="rs-row" id="wz-pf-row">
+              <select id="wz-surface" class="rs-inp" aria-label="Расположение заготовки">
+                <option value="">Выберите поверхность</option><option value="wall">Стена</option><option value="table">Стол</option>
+              </select>
+              <button class="rs-b primary" id="wz-part-frame"
               title="фреза сейчас перпендикулярно детали: джойстик «оси детали» -- X и Y вдоль детали, Z от неё">Фреза перпендикулярно детали</button>
               <span class="rs-muted" id="wz-pf-info"></span></div>
           </div>
@@ -155,6 +159,7 @@
                 <div id="sf-photo"><img id="sf-frame" alt="ИК-кадр Ferret"><i hidden></i></div>
                 <div class="rs-row">
                   <select class="rs-inp" id="sf-corner" aria-label="Метка UCS"></select>
+                  <button class="rs-b small" id="sf-back" hidden>Назад</button>
                   <button class="rs-b primary" id="sf-anchor">Привязать кадр</button>
                 </div>
               </div>
@@ -184,6 +189,7 @@
                 <div class="rs-muted">Нажмите на увеличенном фрагменте для точной наводки</div>
               </div>
               <div class="rs-row">
+                <button class="rs-b" id="sf-three" hidden>По 3 меткам</button>
                 <button class="rs-b primary" id="sf-scan">Снять кадр</button>
                 <button class="rs-b primary" id="sf-touch">Записать касание</button>
                 <button class="rs-b" id="sf-undo">Отменить последнее</button>

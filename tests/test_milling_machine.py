@@ -635,7 +635,7 @@ class MachineTest(unittest.TestCase):
         self.m.tick()
         with self.assertRaises(RuntimeError):
             self.m.jog_axes()                                     # ни UCS, ни осей по фрезе
-        self.m.command("part_frame")
+        self.m.command("part_frame", surface="wall")
         r = self.m.jog_axes(self.m.pose)
         np.testing.assert_allclose(r[:, 2], [-1, 0, 0], atol=1e-6)    # Z -- от стены
         np.testing.assert_allclose(r[:, 0], [0, -1, 0], atol=1e-6)    # X -- вправо, если смотреть со стороны робота
@@ -653,7 +653,7 @@ class MachineTest(unittest.TestCase):
         self.arm.p[:3] = (500, 0, 100)
         self.arm.p[3:] = (180.0, 0, 0)                            # фреза вниз
         self.m.tick()
-        self.m.command("part_frame")
+        self.m.command("part_frame", surface="table")
         r = self.m.jog_axes(self.m.pose)
         np.testing.assert_allclose(r, np.eye(3), atol=1e-6)
         self.assertEqual(self.m.part_axes["kind"], "table")
@@ -690,8 +690,34 @@ class MachineTest(unittest.TestCase):
         self.arm.p[:3] = (900, 0, 900)                            # стена X = 900 перед роботом
         self.arm.p[3:] = (0.0, 90.0, 0.0)                         # фреза в стену (+X базы)
         self.m.tick()
-        self.m.command("part_frame")
+        self.m.command("part_frame", surface="wall")
         self.m.command("ucs_point", n=1)
+
+    def test_wall_bracket_rejects_old_table_axis_then_retracts(self):
+        self.m.command("program", program="sq.nc")
+        self.arm.p[:] = (671.443, 271.03, 895.046, 92.055, -.438, 178.28)
+        self.m.tick()
+        self.m.set_tool_axis(87.94, -.44)
+        with self.assertRaisesRegex(RuntimeError, "Подвоз запрещён"):
+            self.m.command("part_frame", surface="wall")
+        self.assertIsNone(self.m.part_axes)
+        self.assertFalse(self.arm.queued)
+        self.m.set_tool_axis(-66.46, -87.89)
+        self.m.command("part_frame", surface="wall")
+        self.m.command("ucs_point", n=1)
+        self.m.command("ucs_goto", n=2)
+        start = np.array(self.arm.p[:3])
+        first = self.m.job["cmds"][0]
+        np.testing.assert_allclose(np.subtract(first["to"][:3], start), [-9.996, .141, -.256], atol=.002)
+        self.m.tick()
+        self.assertEqual(self.m.job["sent"], 1)
+
+    def test_goto_retracts_from_current_position_above_point_one(self):
+        self.m.command("program", program="sq.nc")
+        self._wall_point1()
+        self.arm.p[0] -= 12
+        self.m.command("ucs_goto", n=2)
+        self.assertEqual(self.m.job["cmds"][0]["to"][:3], (878, 0, 900))
 
     def test_ucs_targets_from_the_program(self):
         self.m.command("program", program="sq.nc")               # резание X 0..50, Y 0..30
@@ -730,6 +756,12 @@ class MachineTest(unittest.TestCase):
         self.m.tick()
         self.assertEqual(self.m.job["sent"], 1)
         self.assertTrue(self.m.job["await_pose"])
+        self.arm.stop()
+        self.m.job["t_last"] -= 1
+        self.m.tick()
+        self.assertIsNone(self.m.job)
+        self.assertEqual(len(self.arm.queued), 1)
+        self.assertIn("не подтверждён", self.last())
 
     def test_ucs_goto_needs_the_part_axes(self):
         self.m.command("program", program="sq.nc")

@@ -87,6 +87,8 @@ class Survey:
         self.corners = corners
         self.shot = self.offset = self.grid = self.candidate = None
         self.footprint = self.shot_origin = None
+        self.registration = None
+        self.mark_mode = False
         self.views = 0
         self.controls = []
         self.error = ""
@@ -134,8 +136,8 @@ class Survey:
             self.raw[self.y.index(y), self.x.index(x)] = np.nan
         self.evaluate()
 
-    def add_view(self, shot, anchor=None):
-        offset = self.offset
+    def add_view(self, shot, anchor=None, *, registered=False):
+        offset = np.zeros(3) if registered else self.offset
         if offset is None:
             if not anchor:
                 raise RuntimeError("Укажите метку на первом снимке")
@@ -189,7 +191,8 @@ class Survey:
         self.preview = [[round(v, 3) if math.isfinite(v) else None for v in row] for row in z.tolist()]
 
     def snapshot(self):
-        return dict(mode=self.mode, size=self.size, x=self.x, y=self.y, z=self.preview, target=self.target(),
+        return dict(mark_mode=self.mark_mode, fit_mm=None if self.registration is None else round(self.registration[2], 3),
+                    mode=self.mode, size=self.size, x=self.x, y=self.y, z=self.preview, target=self.target(),
                     tolerance=self.tolerance, missing=self.missing, views=self.views, image=self.shot is not None,
                     count=len(self.controls), bias=self.bias, errors=self.errors, error=self.error,
                     applicable=self.candidate is not None, ready=self.grid is not None)

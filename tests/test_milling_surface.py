@@ -49,6 +49,10 @@ class GeometryTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             camera.transform_for([0]*6, [0]*6, (np.eye(4), np.eye(4)))
 
+    def test_old_hand_eye_reports_side_view_before_opening_usb(self):
+        with self.assertRaisesRegex(RuntimeError, r"90.0°"):
+            camera.transform_for([0]*6, [0,0,0,90,0,0], (np.eye(4), np.eye(4)))
+
     def test_average_stability(self):
         class Fake:
             n = 0

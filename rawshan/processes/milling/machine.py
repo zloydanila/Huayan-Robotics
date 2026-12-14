@@ -59,8 +59,8 @@ COMMANDS = {
     "surface_step": {"rev", "owner", "step"},
     "surface_next": {"rev", "owner"},
     "surface_mode": {"mode", "size", "rev"},
-    "surface_scan": {"rev"},
-    "surface_anchor": {"n", "u", "v", "rev"},
+    "surface_scan": {"rev", "marks"},
+    "surface_anchor": {"n", "u", "v", "rev", "pixels"},
     "surface_touch": {"rev"},
     "surface_undo": {"rev"},
     "surface_apply": {"rev", "reset_z"},
@@ -88,7 +88,7 @@ COMMANDS = {
     "tool_axis": {"ax", "ay"},      # ось фрезы к фланцу: поворот вокруг X, потом Y фланца, градусы (0, 0 = соосно)
     "tool_axis_down": set(),        # фреза сейчас смотрит строго вниз -- посчитать ось фрезы к фланцу
     "tool_axis_from_points": set(),  # фреза стояла перпендикулярно детали: ось фрезы -- по нормали трёх касаний, потом UCS
-    "part_frame": set(),
+    "part_frame": {"surface"},
     "ucs_goto": {"n"},              # подвезти фрезу к углу программы для точки n (2, 3, 4): отход, переезд, над деталью
     "align_down": set(),            # довернуть фрезу строго вертикально вниз
     "ucs_tool": set(),              # UCS «по фрезе»: начало -- точка 1, Z против оси фрезы, X -- к точке 2, +Y -- в сторону точки 3;
@@ -430,21 +430,38 @@ class Machine:
         ax = math.degrees(math.atan2(-float(d[1]), float(d[2])))
         old = self.tool_axis
         self._store["tool_axis"] = [round(ax, 2), round(ay, 2)]
-        self._save_store()
         self.part_axes = None
         self._invalidate_ucs()
+        try:
+            self.ucs_tool()
+        except Exception:
+            self._store["tool_axis"] = list(old)
+            raise
+        self._save_store()
         self.msg(f"Ось фрезы взята по касаниям ({'стена' if wall else 'стол'}): к фланцу X {ax:.1f}°, Y {ay:.1f}° "
                  f"(было {old[0]:g}°, {old[1]:g}°). Фреза считается перпендикулярной детали")
-        self.ucs_tool()
 
-    def part_frame(self):
+    def part_frame(self, surface=""):
         """Фреза сейчас перпендикулярно детали: предварительные оси детали для джойстика, пока нет UCS.
         Z -- от детали к фрезе. Стена (фреза ближе к горизонтали): X -- горизонтально вдоль стены, вправо, если
         смотреть со стороны робота, Y -- вверх по стене. Стол: X, Y -- оси базы в плоскости детали.
         UCS по касаниям считается как раньше; эти оси только чтобы водить фрезу вдоль детали."""
         self._need_arm()
+        self.part_axes = None
+        self._confirm = None
+        C.require_frame(self.arm)
+        if not self.arm.is_motion_done():
+            raise RuntimeError("Дождитесь остановки руки")
         pose = self._read_pose()
         z = -self._cutter_dir(pose[3:6])
+        if surface not in ("wall", "table"):
+            raise RuntimeError("Подтвердите положение заготовки: стена или стол")
+        if not np.isfinite(z).all() or (surface == "wall" and abs(z[2]) > math.sin(math.radians(10))) or (
+                surface == "table" and z[2] < math.cos(math.radians(10))):
+            raise RuntimeError("Ось фрезы не соответствует выбору «" + ("Стена" if surface == "wall" else "Стол") +
+                               "». Подвоз запрещён. Задайте три касания вручную и пересчитайте UCS")
+        if self.ucs is not None and float(z @ U.rot(*self.ucs[3:6])[:, 2]) < math.cos(math.radians(2)):
+            raise RuntimeError("Ось расходится с текущей UCS. Проверьте угол и касания")
         up = np.array([0.0, 0.0, 1.0])
         if abs(float(z @ up)) < math.cos(math.radians(45.0)):
             kind = "wall"
@@ -682,12 +699,20 @@ class Machine:
         pose = self._read_pose()
         rpy = [float(a) for a in self.point_poses[0][3:6]]
         C.require_orientation(pose, rpy)
+        C.require_orientation(pose, self.part_axes["rpy"])
         R = np.asarray(self.part_axes["rot"], float)
         z = R[:, 2]
         p1 = np.asarray(self.points[0], float)
         tip = np.asarray(self._tip(pose), float)
         h_now = float((tip - p1) @ z)
-        h = max(UCS_TRAVEL_MM, h_now)
+        if not np.isfinite(h_now) or float(z @ -self._cutter_dir(rpy)) < math.cos(math.radians(.1)):
+            raise RuntimeError("Направление отхода изменилось. Пересчитайте оси детали")
+        if self.part_axes["kind"] == "wall" and float(z[:2] @ -p1[:2]) <= 0:
+            raise RuntimeError("Ось +Z стены направлена от робота. Проверьте ориентацию фрезы")
+        if self.ucs is not None and float(z @ U.rot(*self.ucs[3:6])[:, 2]) < math.cos(math.radians(2)):
+            raise RuntimeError("Направление отхода не совпадает с нормалью UCS")
+        # A previous contact may be above the plane of point 1. Retract from the actual pose.
+        h = max(UCS_TRAVEL_MM, h_now + UCS_TRAVEL_MM)
         tx, ty = t["pts"][n]
         target = p1 + R @ np.array([tx, ty, 0.0])
         way = [tip + z * (h - h_now), target + z * h, target + z * UCS_APPROACH_MM]
@@ -715,6 +740,9 @@ class Machine:
             return
         arm.stop()
         arm.wait_until_ready()
+        if self.stop_requested():
+            return
+        S.verify_target(arm, dict(to=pose, approach="исходная поза UCS"))
         self._set_override(self._speed_pct)
         seed = list(arm.read_joint_pose()) if hasattr(arm, "read_joint_pose") else [0.0] * 6
         self.job = dict(acc=200.0, cmds=cmds, pauses={}, asked=set(), sent=0, cur=0, start_pose=tuple(pose), seed=seed,
@@ -722,7 +750,7 @@ class Machine:
                         prompt="", program=f"подвоз к точке {n}", lift=0.0, what="goto",
                         done=f"Фреза над точкой {n} (в {UCS_APPROACH_MM:g} мм от плоскости точки 1). Подведите Z− шагами "
                              f"«оси детали» до касания и нажмите «Запомнить точку {n}»")
-        self.msg(f"Подвожу фрезу к точке {n}: отход на {h:.0f} мм от детали, переезд в угол "
+        self.msg(f"Подвожу фрезу к точке {n}: отход на {h-h_now:.1f} мм по +Z, переезд в угол "
                  f"X {tx:g} Y {ty:g} мм программы, остановка в {UCS_APPROACH_MM:g} мм над плоскостью точки 1")
 
     def ucs_point_clear(self, n=4):
@@ -785,22 +813,43 @@ class Machine:
         self.survey.grid = self.survey.candidate
         self.msg("Карта Z применена. Проверьте путь и выполните прогон в воздухе")
 
-    def surface_anchor(self, n=0, u=-1, v=-1):
+    def surface_anchor(self, n=0, u=-1, v=-1, pixels=None):
         if self.survey.shot is None:
             raise RuntimeError("Сначала снимите кадр Ferret")
-        self.survey.add_view(self.survey.shot, (n, u, v))
+        s = self.survey
+        if s.mark_mode:
+            from rawshan.processes.milling import surface_camera as cam
+            if (not isinstance(pixels, list) or len(pixels) != 3 or
+                    not all(isinstance(q, list) and len(q) == 2 and all(type(v) is int for v in q) for q in pixels)):
+                raise RuntimeError("Укажите по порядку метки 1, 2, 3 на одном снимке")
+            fit = cam.local_transform(s.shot, pixels, s.corners, s.shot_origin)
+            s.add_view(cam.registered(s.shot, fit, s.shot_origin), registered=True)
+            s.registration = fit
+            self.msg(f"Ferret привязана по трём меткам для этой карты. Невязка {fit[2]:.2f} мм")
+        else:
+            s.add_view(s.shot, (n, u, v))
 
-    def surface_scan(self):
+    def surface_scan(self, marks=False):
         from rawshan.processes.milling import surface_camera
         survey = self.survey
         if survey.mode != "auto" or not survey.missing:
             raise RuntimeError("Для новой съёмки начните автоматический режим заново")
         pose, ucs = tuple(self._working_pose()), list(self.ucs)
+        if survey.views and marks:
+            raise RuntimeError("Для смены привязки начните карту заново")
+        survey.mark_mode = survey.registration is not None or marks is True
+        local = survey.mark_mode
         cancel, result = threading.Event(), Future()
 
         def worker():
             try:
-                result.set_result(surface_camera.capture(ucs, pose, cancel))
+                if local:
+                    shot = surface_camera.capture(ucs, pose, cancel, raw=True)
+                    if survey.registration is not None:
+                        shot = surface_camera.registered(shot, survey.registration, U.to_ucs(ucs, pose[:3]))
+                else:
+                    shot = surface_camera.capture(ucs, pose, cancel)
+                result.set_result(shot)
             except Exception as exc:
                 result.set_exception(exc)
 
@@ -875,6 +924,7 @@ class Machine:
             raise RuntimeError(str(e)) from e
         if len(d.get("points", [])) > 3 and d["points"][3] and twist is None:
             raise RuntimeError("Для точки 4 нет поправки. Снимите точки заново")
+        self.part_axes = None
         self.ucs, self.ucs_name = list(d["pose"]), str(name)
         pts = [list(p) if p else None for p in d.get("points", [])]
         self.points = (pts + [None] * 4)[:4]
@@ -1407,7 +1457,7 @@ class Machine:
             **(self._servo_remaining(r) if r.get("servo") else _remaining(r, self._speed_pct)))
         pa = self.part_axes
         return dict(connected=self.arm is not None, run=run,
-                    part_axes=None if pa is None else dict(kind=pa["kind"], rot=np.round(pa["rot"], 4).tolist()),
+                    ucs_retract=True, part_axes=None if pa is None else dict(kind=pa["kind"], rot=np.round(pa["rot"], 4).tolist()),
                     ucs_targets=self._targets_snapshot(), resume_at=self.resume_at, speed_pct=self._speed_pct,
                     mode=self._store.get("mode", "queue"), limits=self.limits_run,
                     limits_range=self.limits_range, lin_vmax=self.lin_vmax,
