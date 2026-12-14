@@ -96,6 +96,30 @@ void FerretDevice::init() {
         registerComponent(OB_DEV_COMPONENT_DEPTH_WORK_MODE_MANAGER, depthWorkModeManager);
     });
 
+#ifdef RAWSHAN_FERRET_STEREO_PROBE
+    // Isolated diagnostic build only. No mode switch, no synthetic depth profile.
+    // Ferret firmware 1.2.7 reports 0x0a for In_scene Calibration (bit 1 selects right IR).
+    auto modes = getComponentT<IDepthWorkModeManager>(OB_DEV_COMPONENT_DEPTH_WORK_MODE_MANAGER);
+    const auto &mode = modes->getCurrentDepthWorkMode().mode;
+    if(mode.optionCode == 0x0a && std::string(mode.name, sizeof(mode.name)).find("In_scene Calibration") == 0) {
+        auto registerIR = [this](OBSensorType oldType, OBSensorType type, DeviceComponentId component) {
+            auto info = getSensorPortInfo(oldType);
+            deregisterSensor(oldType);
+            registerComponent(component, [this, info, type]() {
+                auto sensor = std::make_shared<VideoSensor>(this, type, getSourcePort(info));
+                sensor->enableTimestampAnomalyDetection(false);
+                sensor->setFrameTimestampCalculator(videoFrameTimestampCalculatorCreator_());
+                sensor->setGlobalTimestampCalculator(std::make_shared<GlobalTimestampCalculator>(this, deviceTimeFreq_, frameTimeFreq_));
+                initSensorStreamProfile(sensor);
+                return sensor;
+            }, true);
+            registerSensorPortInfo(type, info);
+        };
+        registerIR(OB_SENSOR_IR, OB_SENSOR_IR_LEFT, OB_DEV_COMPONENT_LEFT_IR_SENSOR);
+        registerIR(OB_SENSOR_DEPTH, OB_SENSOR_IR_RIGHT, OB_DEV_COMPONENT_RIGHT_IR_SENSOR);
+    }
+#endif
+
     static const std::vector<OBMultiDeviceSyncMode> supportedSyncModes = {
         OB_MULTI_DEVICE_SYNC_MODE_FREE_RUN, OB_MULTI_DEVICE_SYNC_MODE_STANDALONE,
         OB_MULTI_DEVICE_SYNC_MODE_PRIMARY, OB_MULTI_DEVICE_SYNC_MODE_SECONDARY_SYNCED
