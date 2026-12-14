@@ -635,7 +635,7 @@ class MachineTest(unittest.TestCase):
         self.m.tick()
         with self.assertRaises(RuntimeError):
             self.m.jog_axes()                                     # ни UCS, ни осей по фрезе
-        self.m.command("part_frame", surface="wall")
+        self.m.command("part_frame")
         r = self.m.jog_axes(self.m.pose)
         np.testing.assert_allclose(r[:, 2], [-1, 0, 0], atol=1e-6)    # Z -- от стены
         np.testing.assert_allclose(r[:, 0], [0, -1, 0], atol=1e-6)    # X -- вправо, если смотреть со стороны робота
@@ -653,7 +653,7 @@ class MachineTest(unittest.TestCase):
         self.arm.p[:3] = (500, 0, 100)
         self.arm.p[3:] = (180.0, 0, 0)                            # фреза вниз
         self.m.tick()
-        self.m.command("part_frame", surface="table")
+        self.m.command("part_frame")
         r = self.m.jog_axes(self.m.pose)
         np.testing.assert_allclose(r, np.eye(3), atol=1e-6)
         self.assertEqual(self.m.part_axes["kind"], "table")
@@ -687,23 +687,28 @@ class MachineTest(unittest.TestCase):
 
     def _wall_point1(self):
         self.m.command("tool_axis", ax=0, ay=0)                   # фреза = ось фланца
+        self.m._store["tool_axis_src"] = "touches"                # как будто взята по касаниям
         self.arm.p[:3] = (900, 0, 900)                            # стена X = 900 перед роботом
         self.arm.p[3:] = (0.0, 90.0, 0.0)                         # фреза в стену (+X базы)
         self.m.tick()
-        self.m.command("part_frame", surface="wall")
+        self.m.command("part_frame")
         self.m.command("ucs_point", n=1)
 
     def test_wall_bracket_rejects_old_table_axis_then_retracts(self):
         self.m.command("program", program="sq.nc")
         self.arm.p[:] = (671.443, 271.03, 895.046, 92.055, -.438, 178.28)
         self.m.tick()
-        self.m.set_tool_axis(87.94, -.44)
-        with self.assertRaisesRegex(RuntimeError, "Подвоз запрещён"):
-            self.m.command("part_frame", surface="wall")
-        self.assertIsNone(self.m.part_axes)
+        self.m.set_tool_axis(87.94, -.44)                         # старая ось «над столом» -- у стены неверна
+        self.m.command("part_frame")
+        self.assertEqual(self.m.part_axes["kind"], "table")       # по неверной оси стена выглядит столом ...
+        self.m.command("ucs_point", n=1)
+        with self.assertRaisesRegex(RuntimeError, "не взята по касаниям"):
+            self.m.command("ucs_goto", n=2)                       # ... поэтому подвоз по ней запрещён
+        self.assertIsNone(self.m.job)
         self.assertFalse(self.arm.queued)
         self.m.set_tool_axis(-66.46, -87.89)
-        self.m.command("part_frame", surface="wall")
+        self.m._store["tool_axis_src"] = "touches"                # ось по касаниям на этой стене
+        self.m.command("part_frame")
         self.m.command("ucs_point", n=1)
         self.m.command("ucs_goto", n=2)
         start = np.array(self.arm.p[:3])

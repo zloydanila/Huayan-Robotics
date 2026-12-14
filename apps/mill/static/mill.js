@@ -437,15 +437,13 @@
   });
   $("wz-back").addEventListener("click", function () { wzMove(-1); });
   $("wz-part-frame").addEventListener("click", function () {
-    var surface = $("wz-surface").value;
-    if (!surface) return;
-    send("part_frame", {surface:surface});
+    send("part_frame");
     frame = 1; save("mill.frame", frame);                 // дальше водим в осях детали
   });
   $("wz-goto").addEventListener("click", function () {
     var t = ((state.machine || {}).ucs_targets || {}), p = (t.pts || {})[wz];
     var axes = state.machine.part_axes;
-    if (!state.machine.ucs_retract || !axes || axes.kind !== $("wz-surface").value) return;
+    if (!state.machine.ucs_retract || !axes || !state.machine.tool_axis_verified) return;
     var delta = axes.rot.map(function(row){return fx(10 * row[2], 2);}).join(" / ");
     if (!p || !window.confirm("Подвезти фрезу к точке " + wz + " (угол программы X " + p[0] + ", Y " + p[1] + " мм от точки 1)?\n" +
         "Отход по +Z детали минимум 10 мм. Первые 10 мм по X / Y / Z базы: " + delta + " мм.\nПосле проверки позиции — перенос и остановка в 5 мм от расчётной плоскости точки 1. Проверьте направление и свободный путь.")) return;
@@ -504,7 +502,7 @@
 
   var WZ_TEXT = {
     1: ["Ноль — начало детали", "<p><b>Поставьте фрезу перпендикулярно детали</b> (к стене или вниз к столу) и больше её " +
-      "не поворачивайте. Если ось фрезы уже взята по прошлой UCS, выберите «Стена» или «Стол» и нажмите «Фреза перпендикулярно детали»: джойстик перейдёт " +
+      "не поворачивайте. Если ось фрезы уже взята по прошлой UCS, нажмите «Фреза перпендикулярно детали»: джойстик перейдёт " +
       "на оси детали (<b>Z−</b> к детали, <b>Z+</b> от неё, у стены <b>X</b> — вправо, <b>Y</b> — вверх; ноль тогда — " +
       "левый нижний угол). Первый раз водите в осях базы.</p>" +
       "<p>Для Ferret заранее нанесите видимую метку на месте касания, чуть отступив от кромки.</p>" +
@@ -555,18 +553,17 @@
     $("wz-back").disabled = wz <= 1;
     $("wz-align").classList.toggle("on", wz >= 1 && wz <= 4);
     $("wz-pf-row").style.display = wz >= 1 && wz <= 4 ? "" : "none";
-    var selected = $("wz-surface").value;
-    $("wz-part-frame").disabled = !free || !selected || !m.ucs_retract;
-    $("wz-surface").disabled = !free;
+    $("wz-part-frame").disabled = !free || !m.ucs_retract;
     setHtml($("wz-pf-info"), !m.ucs_retract ? "Старая версия сервера. Нужен перезапуск после отключения робота." : m.part_axes ? (m.part_axes.kind === "wall" ? "оси по фрезе: стена — X вправо вдоль, Y вверх" :
       "оси по фрезе: стол — X, Y как у базы") + (frame === 1 ? "" : " · переключите джойстик на «оси детали»") :
       "нажмите, когда фреза перпендикулярна детали");
     var tg = m.ucs_targets || {}, tp = (tg.pts || {})[wz];
     $("wz-goto-row").style.display = wz >= 2 && wz <= 4 && (tg.ok || m.program) ? "" : "none";
     $("wz-goto").textContent = "Подвезти к точке " + wz;
-    $("wz-goto").disabled = !free || !m.ucs_retract || !tg.ok || !pts[0] || !m.part_axes || selected !== m.part_axes.kind || !!(m.run);
+    $("wz-goto").disabled = !free || !m.ucs_retract || !tg.ok || !pts[0] || !m.part_axes || !m.tool_axis_verified || !!(m.run);
     setHtml($("wz-goto-info"), !tg.ok ? esc(tg.reason || "") :
-      !pts[0] ? "сначала точка 1 (ноль программы)" : !m.part_axes || selected !== m.part_axes.kind ? "выберите поверхность и подтвердите оси" :
+      !pts[0] ? "сначала точка 1 (ноль программы)" : !m.part_axes ? "нажмите «Фреза перпендикулярно детали»" :
+      !m.tool_axis_verified ? "ось фрезы не взята по касаниям: первый раз снимите точки вручную и «Посчитать UCS»" :
       "угол программы X " + tp[0] + ", Y " + tp[1] + " мм (программа " + tg.size[0] + " × " + tg.size[1] + " мм с запасом)");
     $("wz-take").style.display = wz >= 1 && wz <= 4 ? "" : "none";
     $("wz-take").textContent = "Запомнить точку " + wz;
