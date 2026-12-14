@@ -112,13 +112,20 @@ def diagnose(left, right):
         print(f"Медиана сдвига Y справа относительно левого кадра {np.median(offsets):+.2f} px.")
 
 
-def report(pairs, geom):
+def report(pairs, geom, *, raw_ferret=False):
     if len(pairs) < 5:
         raise RuntimeError("Мало пар с совпадающими и возрастающими метками времени")
+    if raw_ferret:
+        print("Ferret Y8: коррекция зеркальности обоих ИК-кадров по X.")
     results = []
     rejected = None
     for n, pair in enumerate(pairs, 1):
         images = [np.frombuffer(data, np.uint8).reshape(800, 1280) for data in pair]
+        if raw_ferret:
+            # Raw Y8 skips the SDK frame processors. G2PropertyAccessors describes both
+            # IR sensors as hardware-mirrored. G2AlgParamManager reports non-mirrored
+            # intrinsics. Normalize pixels once; do not swap sensors or take abs(disparity).
+            images = [cv2.flip(im, 1) for im in images]
         try:
             results.append(evaluate(*images, geom))
         except ValueError as exc:
@@ -131,5 +138,10 @@ def report(pairs, geom):
     z, err, count, dy = np.array(results).T
     print(f"Пар принято {len(z)}/{len(pairs)}, минимум точек на плоскости {int(min(count))}/99.")
     print(f"ИК по вертикали, медиана {np.median(dy):.2f} px. Отклонение от плоскости P95 до {max(err):.3f} мм.")
-    print(f"Оценка Z в центре левого кадра {np.median(z):.2f} мм. Размах между парами {np.ptp(z):.3f} мм.")
+    print("Z принятых пар, мм: " + ", ".join(f"{value:.2f}" for value in z))
+    print(f"Размах между парами {np.ptp(z):.3f} мм.")
+    # Repeatability screen for this stationary diagnostic, not a milling tolerance.
+    if np.ptp(z) > 1.0:
+        raise RuntimeError("Размах Z больше 1 мм. Проверьте неподвижность камеры и листа. Итоговый Z не выдан.")
+    print(f"Оценка Z в центре левого кадра {np.median(z):.2f} мм.")
     print("Только диагностика. Точность в миллиметрах без сравнения с эталоном неизвестна.")
