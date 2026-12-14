@@ -342,6 +342,24 @@
   window.millStopJog = function () { stopJog(); stopWalk(); };          // плитка Milling в пульте останавливает джог, когда страницу закрывают
 
   // --- отрисовка состояния ------------------------------------------------------------------------
+  function wristReport(j) {
+    if (!j || !j.current) return '<div class="rs-muted">Недостаточно данных для подбора J6.</div>';
+    var q = j.current, best = j.best;
+    function degrees(x) { return fx(x, 2) + "°"; }
+    var text = '<div class="wrist-report"><b>J6 · при проверке ' + degrees(q.start) + '</b>' +
+      '<div>Диапазон пути ' + degrees(q.low) + ' … ' + degrees(q.high) +
+      (q.wrap ? ' · скачок угла' : ' · запас ' + degrees(q.margin)) + '</div>';
+    if (best) {
+      text += '<div class="wrist-alt"><b>Расчётный вариант · J6 ' + degrees(best.start) +
+        '</b><div>Запас по пути ' + degrees(best.margin) + ' · красных 0 · жёлтых ' + best.warnings + '</div></div>' +
+        '<div>Только прогноз для другого исходного оборота. Рука осталась на месте. ' +
+        'Не поворачивайте у детали. Зазоры оснастки и кабели не проверены. После смены положения снова нажмите «Проверить».</div>';
+    } else if (j.status === "no_fit") {
+      text += '<div>Другой оборот с запасом от 10° без красных точек не найден. Проверьте установку детали и позу руки.</div>';
+    }
+    return text + '</div>';
+  }
+
   function render(s) {
     var m = s.machine || {}, ready = s.status === "ready", run = m.run, chk = m.checking;
     var walking = !!(m.surface && m.surface.guide && m.surface.guide.active);
@@ -434,13 +452,13 @@
     $("b-ccancel").style.display = chk ? "" : "none";
     var stale = m.check && (!same || m.check.digest !== preview.digest);
     var c = stale ? null : m.check, h = stale ? "Файл и проверка различаются. Откройте актуальную программу и проверьте заново." : "";
-    if (chk) h = '<div class="rs-muted">Проверяю «' + esc(chk.program) + "»… " + chk.pct + "%</div>" + bar(chk.pct);
+    if (chk) h = '<div class="rs-muted">' + (chk.phase === "j6" ? "Проверяю другой оборот J6 для «" : "Проверяю «") + esc(chk.program) + "»… " + chk.pct + "%</div>" + bar(chk.pct);
     else if (c && c.program === m.program) {
       var col = c.worst === "ok" ? C.green : c.worst === "warn" ? C.orange : C.red;
       h = '<div style="color:' + col + '">' + (c.worst === "ok" ? "Проверка: вся траектория в порядке ✓" :
         "Проверка: красных " + c.counts.bad + ", жёлтых " + c.counts.warn + (c.worst === "bad" ? " — «Старт» нельзя, прогон в воздухе — с подтверждением" : "")) +
         '</div><div class="rs-muted">' + c.calls + " расчётов кинематики за " + c.seconds + " с. На просмотре: красные точки — нельзя, " +
-        "жёлтые — близко к пределу.</div>" + (c.issues || []).map(function (it) {
+        "жёлтые — близко к пределу.</div>" + wristReport(c.j6) + (c.issues || []).map(function (it) {
           return '<div style="color:' + (it[0] === "bad" ? C.red : C.orange) + '">' + esc(it[1]) + "</div>";
         }).join("");
     }

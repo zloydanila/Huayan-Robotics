@@ -1034,7 +1034,7 @@ class Machine:
             C.require_cut_area(prog, self.zero, self.twist)
 
     def start_check(self):
-        from rawshan.motion.arm_route import route_check
+        from rawshan.processes.milling import wrist
         if self.ucs is None:
             raise RuntimeError("сначала задайте UCS детали")
         if not self.program:
@@ -1052,9 +1052,12 @@ class Machine:
         route, marks, step = C.checked_route(prog, self.ucs, self.zero, rpy, self._tip(pose), rapid, correction)
         tcp = self._tcp()
         start = (*self._tip(pose), *pose[3:6])
-        job = route_check(route, lambda p, seed: arm.inverse_kin(p, seed, tcp), start, arm.read_joint_pose(),
-                          self.limits, self.vmax, self.space, start_speed=rapid, step_mm=step)
-        self._check_job = dict(job=job, digest=digest, marks=marks, done=0, total=0, t0=time.monotonic(), program=self.program,
+        joints = tuple(arm.read_joint_pose())
+        progress = dict(phase="route")
+        job = wrist.check(route, lambda p, seed: arm.inverse_kin(p, seed, tcp), start, joints,
+                          self.limits, self.vmax, self.space, rapid, step, progress)
+        self._check_job = dict(job=job, progress=progress, digest=digest, marks=marks, done=0, total=0,
+                               t0=time.monotonic(), program=self.program,
                                points=len(route), min_z=prog.bounds()[0][2] + self.zero[2])
         self.check = None
         self.msg(f"Проверяю «{self.program}»: {len(route)} точек, шаг {step:.0f} мм, через кинематику "
@@ -1090,12 +1093,17 @@ class Machine:
             if st != "ok" and len(marks) < MAX_MARKS:
                 marks.append([*p, st, line])
         unchecked = len(j["marks"]) - len(sts)
-        self.check = dict(program=j["program"], digest=j["digest"], min_z=j["min_z"], worst=rep["worst"], counts=counts, issues=rep["issues"][:12],
+        self.check = dict(program=j["program"], digest=j["digest"], j6=rep.get("j6"), min_z=j["min_z"],
+                          worst=rep["worst"], counts=counts, issues=rep["issues"][:12],
                           n_issues=len(rep["issues"]), marks=marks, calls=rep.get("calls", 0),
                           seconds=round(time.monotonic() - j["t0"], 1), unchecked=max(0, unchecked))
         text = {"ok": "все точки в порядке", "warn": f"жёлтых {counts['warn']} (близко к пределу)",
                 "bad": f"красных {counts['bad']}, жёлтых {counts['warn']} -- запускать нельзя"}[rep["worst"]]
         self.msg(f"Проверка «{j['program']}»: {text}", "info" if rep["worst"] == "ok" else "warn")
+        wrist = rep.get("j6") or {}
+        if wrist.get("best"):
+            self.msg(f"J6: найден другой оборот с запасом {wrist['best']['margin']:.1f}° по пути. "
+                     "Только расчёт. Положение руки и допуск не изменены", "warn")
         for st, t in rep["issues"][:5]:
             self.msg(("Красное: " if st == "bad" else "Жёлтое: ") + t, "warn")
 
@@ -1157,6 +1165,10 @@ class Machine:
             spindle_on = before[-1].value if before and before[-1].start else None   # on (rpm may be 0 = unknown)
         arm = self.arm
         pose = self._working_pose()
+        checked_j6 = ((c.get("j6") or {}).get("current") or {}).get("start")
+        if checked_j6 is not None and not abs(arm.read_joint_pose()[5] - checked_j6) < 180:
+            self._changed()
+            raise RuntimeError("Изменился оборот J6. Проверьте программу заново")
         rpy = self._tool_rpy(pose)
         lim = self._store["limits"]
         cmds, pauses = S.build(prog, self.ucs, self.zero, rpy, self.tcp_offset, self._tip(pose), lift,
@@ -1635,5 +1647,6 @@ class Machine:
                                                                deg=round(self.twist.angle_deg, 3)),
                     saved=[dict(name=k, created=v.get("created", "")) for k, v in sorted(self._store["ucs"].items())],
                     program=self.program, live=live, check=self.check, surface=surface,
-                    checking=None if j is None else dict(program=j["program"], done=j["done"], total=j["total"],
+                    checking=None if j is None else dict(program=j["program"], phase=j["progress"]["phase"],
+                                                         done=j["done"], total=j["total"],
                                                          pct=round(100 * j["done"] / j["total"]) if j["total"] else 0))

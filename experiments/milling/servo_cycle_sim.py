@@ -95,7 +95,7 @@ class ReplayArm(sim.SimArm):
         super().servo_begin(dt_s, lookahead_s)
 
 
-def replay(file, state, seed_j6=0, lift=0, log=print):
+def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False):
     clock = Clock()
     with tempfile.TemporaryDirectory() as tmp, patch.object(paths, "MILLING_DIR", tmp), \
             patch.object(M, "time", clock), patch.object(sim, "time", clock):
@@ -120,20 +120,37 @@ def replay(file, state, seed_j6=0, lift=0, log=print):
         m.command("mode", mode="servo")
         m.command("limits", **state["limits"])
         m.command("speed", pct=state["speed_pct"])
-        for n, xyz in enumerate(points, 1):
-            arm.p[:] = (*xyz, *rpy)
-            arm.q = list(arm.inverse_kin(arm.p, arm.q))
-            tick()
-            m.command("ucs_point", n=n)
-        m.command("tool_axis_from_points")
-        m.command("zero_reset")
-        m.command("check")
-        while m._check_job:
-            tick()
-        if not m.check or m.check["unchecked"]:
-            raise RuntimeError("Неполная проверка")
-        result = dict(digest=m.check["digest"], counts=m.check["counts"], worst=m.check["worst"],
-                      seed_j6=seed_j6, lift=lift, zero=m.zero)
+
+        def teach_and_check():
+            for n, xyz in enumerate(points, 1):
+                arm.p[:] = (*xyz, *rpy)
+                arm.q = list(arm.inverse_kin(arm.p, arm.q))
+                tick()
+                m.command("ucs_point", n=n)
+            m.command("tool_axis_from_points")
+            m.command("zero_reset")
+            m.command("check")
+            while m._check_job:
+                tick()
+            if not m.check or m.check["unchecked"]:
+                raise RuntimeError("Неполная проверка")
+            return dict(j6=m.check["j6"], digest=m.check["digest"], counts=m.check["counts"], worst=m.check["worst"],
+                        seed_j6=seed_j6, lift=lift, zero=m.zero)
+
+        result = teach_and_check()
+        if auto_j6 and result["j6"].get("best"):
+            # Replay a different initial configuration before teaching. Never rotate in contact.
+            original = result
+            shift = original["j6"]["best"]["shift"]
+            arm.p[:] = (*points[0], *rpy)
+            arm.use_kinematics(kin, (0, 0, 120, 0, 60, seed_j6 + shift))
+            log(f"СИМ: новый исходный оборот J6 ({shift:+d}°), повтор всех касаний и проверки")
+            result = teach_and_check()
+            result["original"] = original
+            result["seed_j6"] = seed_j6 + shift
+            current = result["j6"].get("current")
+            if not current or abs(current["start"] - original["j6"]["best"]["start"]) > .1:
+                raise RuntimeError("При повторе касаний модель не вышла на выбранный оборот J6")
         if result["worst"] == "bad":
             try:
                 m.command("run", lift=lift)
@@ -175,7 +192,8 @@ if __name__ == "__main__":
     parser.add_argument("program", type=Path)
     parser.add_argument("--state", required=True, type=Path, help="JSON machine snapshot with four contacts")
     parser.add_argument("--seed-j6", type=float, default=0.0, help="simulated IK seed only")
+    parser.add_argument("--auto-j6", action="store_true", help="repeat setup on the selected simulated winding")
     parser.add_argument("--lift", type=float, default=0.0)
     args = parser.parse_args()
     snapshot = json.loads(args.state.read_text(encoding="utf-8-sig"))
-    print(json.dumps(replay(args.program, snapshot, args.seed_j6, args.lift), ensure_ascii=False))
+    print(json.dumps(replay(args.program, snapshot, args.seed_j6, args.lift, auto_j6=args.auto_j6), ensure_ascii=False))

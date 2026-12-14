@@ -208,3 +208,5 @@ body.tab-surface #col-surface { display: flex; grid-column: span 2; }
 #walk-control { border-color:var(--blue-h); }
 @media (min-width:801px) { body.walking #col-right { position:sticky; top:68px; } }
 @media (max-width:800px) { body.walking #col-right { order:-1; } }
+.wrist-report { margin: 8px 0; padding: 8px 10px; border-left: 3px solid #5ca3fe; background: #243247; line-height: 1.45; font-variant-numeric: tabular-nums; }
+.wrist-alt { color: #afdaff; margin: 6px 0; }
