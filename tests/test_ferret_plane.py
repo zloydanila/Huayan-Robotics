@@ -1,4 +1,6 @@
 """Known shifts and rejection cases for the offline plane diagnostic."""
+from contextlib import redirect_stdout
+import io
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,3 +47,12 @@ class PlaneProbeTest(unittest.TestCase):
                       np.roll(self.left, (5, -280), axis=(0, 1)), np.zeros_like(self.left)):
             with self.assertRaises(ValueError):
                 plane.evaluate(self.left, right, self.geom)
+
+    def test_wide_vertical_search_is_diagnostic_only(self):
+        for right, message in ((np.roll(self.left, (24, -285), axis=(0, 1)), "+24.00 px"),
+                               (np.zeros_like(self.left), "контрастных участков 0%")):
+            output = io.StringIO()
+            with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "не выдана"):
+                plane.report([(self.left, right)] * 5, self.geom)
+            self.assertIn(message, output.getvalue())
+            self.assertNotIn("Оценка Z в центре", output.getvalue())
