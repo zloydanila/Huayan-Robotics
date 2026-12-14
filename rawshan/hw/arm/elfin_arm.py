@@ -1,6 +1,6 @@
 """Thin, safety-conscious wrapper around vendor/elfin-sdk/CPS.py's CPSClient
 for the Elfin robot arm. First piece of rawshan/hw/arm/ (see project
-CLAUDE.md roadmap step 2) -- deliberately small: connect/bring-up, read TCP
+docs/architecture.md) -- deliberately small: connect/bring-up, read TCP
 pose, a bounded relative step along one TCP axis, and a stop. Scripts needing
 raw HRIF_* calls not wrapped here should still go through CPSClient directly
 (see vendor/elfin-sdk/CPS_API_REFERENCE.md) rather than extending this file

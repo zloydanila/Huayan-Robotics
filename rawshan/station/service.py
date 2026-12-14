@@ -170,7 +170,7 @@ OBJECT_SCAN_COMMANDS = {"object_table", "object_scan"}
 
 class RawshanService:
     def __init__(self, host: str = ELFIN_HOST, port: int = ELFIN_PORT, sim: Optional[str] = None,
-                 sim_any_dirs: bool = False):
+                 sim_any_dirs: bool = False, only_process: Optional[str] = None):
         """sim: a scene of the SIMULATION (rawshan/station/sim: wall | box | hood | step | panel) -- "connect" brings up
         the simulated arm and camera instead of the robot. Only with RAWSHAN_SIM set (rawshan.core.paths then
         keeps everything in data/sim/), unless sim_any_dirs (tests: they point the files to a temp folder)."""
@@ -243,8 +243,9 @@ class RawshanService:
         # the processes (one object each, kept while the station runs) and the one picked on the website
         self._object_result = None             # the last scan of an object (rawshan/scan/object/job.py result)
         self._demo = Demo(self._msg)               # «Демо»: две точки, ход по суставам туда-обратно
-        self._processes = {cls.name: cls(self) for cls in _processes.PROCESSES}
-        self.process = self._processes[_processes.DEFAULT]
+        self._processes = {cls.name: cls(self) for cls in _processes.PROCESSES
+                           if only_process is None or cls.name == only_process}
+        self.process = self._processes[only_process or _processes.DEFAULT]
         self._update_snapshot(None, None, "")
 
     # --- public API (any thread) ------------------------------------------------

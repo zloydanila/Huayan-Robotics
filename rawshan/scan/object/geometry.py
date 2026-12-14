@@ -57,11 +57,16 @@ def look_at(cam_pos, target, x_hint=None) -> np.ndarray:
     return T
 
 
+def sample_pixels(intr: dict, nu: int, nv: int):
+    """Integer pixel centres sampled from each bin, shared by ray casting and depth lookup."""
+    u = ((np.arange(nu) + 0.5) * intr["width"] / nu).astype(int)
+    v = ((np.arange(nv) + 0.5) * intr["height"] / nv).astype(int)
+    return np.meshgrid(u, v)
+
+
 def pixel_rays(intr: dict, nu: int, nv: int) -> np.ndarray:
     """Unit ray directions (camera frame) of an nu x nv grid of pixels over the whole image: (nu*nv, 3)."""
-    u = (np.arange(nu) + 0.5) * intr["width"] / nu
-    v = (np.arange(nv) + 0.5) * intr["height"] / nv
-    uu, vv = np.meshgrid(u, v)
+    uu, vv = sample_pixels(intr, nu, nv)
     d = np.stack([(uu - intr["cx"]) / intr["fx"], (vv - intr["cy"]) / intr["fy"], np.ones_like(uu)], axis=-1)
     d = d.reshape(-1, 3)
     return d / np.linalg.norm(d, axis=1, keepdims=True)
@@ -71,7 +76,7 @@ def depth_to_points(depth_mm: np.ndarray, intr: dict, step: int = 1) -> np.ndarr
     """Depth image (mm along the optical axis, 0 = none) -> points in the camera frame (mm), (N, 3)."""
     d = np.asarray(depth_mm, dtype=np.float64)[::step, ::step]
     vv, uu = np.mgrid[0:d.shape[0], 0:d.shape[1]]
-    uu, vv = uu * step + 0.5 * (step - 1), vv * step + 0.5 * (step - 1)
+    uu, vv = uu * step, vv * step
     ok = d > 0
     z = d[ok]
     return np.stack([(uu[ok] - intr["cx"]) / intr["fx"] * z, (vv[ok] - intr["cy"]) / intr["fy"] * z, z], axis=1)

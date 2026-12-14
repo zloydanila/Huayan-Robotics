@@ -1,9 +1,9 @@
 # experiments/ferret — испытательные проги
 
-Все скрипты здесь используют `ferret_camera.py` (модуль, `../ferret_camera.py`) как
-движок захвата, но сами по себе — самостоятельные запускаемые проги, не часть
-публичного API модуля. Общий `.venv` репозитория — `../../../.venv/` (4 уровня вверх
-от скрипта в подпапке).
+Драйвер находится в `rawshan/hw/camera/ferret_camera.py`.
+[Камера](../../rawshan/hw/camera/README.md) · [Результаты измерений](precision/PRECISION_FINDINGS.md) ·
+[Применение в карте Z](../../docs/milling_surface.md). Скрипты запускаются из своих подкаталогов.
+Общее окружение Windows находится в корне репозитория.
 
 ## precision/ — тестирование точности и повторяемости
 
@@ -22,7 +22,7 @@
 Запуск:
 ```powershell
 cd experiments/ferret/precision
-../../../../.venv/Scripts/python.exe precision_test.py --roi 0.3
+../../../.venv/Scripts/python.exe precision_test.py --roi 0.3
 ```
 
 ## single_shot/ — одиночный снимок и его просмотр
@@ -47,9 +47,9 @@ cd experiments/ferret/precision
 Запуск:
 ```powershell
 cd experiments/ferret/single_shot
-../../../../.venv/Scripts/python.exe capture_ui.py
-../../../../.venv/Scripts/python.exe single_shot_max_quality.py --save scan.ply
-../../../../.venv/Scripts/python.exe plane_deviation.py scan.ply
+../../../.venv/Scripts/python.exe capture_ui.py
+../../../.venv/Scripts/python.exe single_shot_max_quality.py --save scan.ply
+../../../.venv/Scripts/python.exe plane_deviation.py scan.ply
 ```
 
 ## live_scanner/ — многокадровый ICP/TSDF сканер (НЕ RTAB-Map)
@@ -63,15 +63,13 @@ cd experiments/ferret/single_shot
 - **`scanner_app.py`** — минимальное приложение поверх `scan_engine.py`: старт/пауза/
   завершение скана с клавиатуры (`s`/`f`/`q`), живой просмотр, сохранение mesh+cloud.
 
-**Статус: испытательный стенд, не стабильный API.** Когда доработка завершится —
-по плану (см. `../../CLAUDE.md`, раздел Roadmap) этот движок станет отдельным
-подключаемым модулем (`rawshan/hw/camera/scan_engine.py` рядом с `ferret_camera.py`,
-или в `rawshan/scan/`), а не будет жить в `experiments/`.
+Это самостоятельный испытательный стенд. Станция использует
+[скан стены](../../rawshan/scan/README.md) и [скан детали](../../docs/object_scan.md).
 
 Запуск:
 ```powershell
 cd experiments/ferret/live_scanner
-../../../../.venv/Scripts/python.exe scanner_app.py
+../../../.venv/Scripts/python.exe scanner_app.py
 ```
 
 ## Примечание про импорты

@@ -352,7 +352,7 @@ def plan_spray(points_mm, s: SpraySettings = None, table=None, grid=None, fit=No
             continue
         p.stripes = len(strokes)
         wps.extend(_link(strokes, len(patches) - 1, s))
-    plan = SprayPlan(s, _order_patches(wps, P, s, table, tree3), patches, P, N, int(down.sum()), paintable=~down, warnings=warn)
+    plan = SprayPlan(s, _order_patches(wps, P, s, table, tree3, fit), patches, P, N, int(down.sum()), paintable=~down, warnings=warn)
     for _ in range(s.balance_iters):
         balance_speeds(plan, tree3)
     return plan
@@ -693,7 +693,7 @@ def _reverse(stroke):
     return r
 
 
-def _order_patches(wps, P, s, table, tree3):
+def _order_patches(wps, P, s, table, tree3, fit=None):
     """Patches one after the other, the next = nearest start to where the last one ended (biggest first);
     between two patches a straight move if it keeps min_clear_mm from the part, else up over the part
     (the highest point + standoff), over, down (stripe -2: transit)."""
@@ -713,15 +713,21 @@ def _order_patches(wps, P, s, table, tree3):
     top = float(max(_height(table, x) for x in P[np.argsort(P @ _up(table))[-1:]]))
     for g in order[1:]:
         a, b = out[-1], groups[g][0]
-        if _segment_clear(a.pos, b.pos, tree3, s.min_clear_mm):
+        if (_segment_clear(a.pos, b.pos, tree3, s.min_clear_mm)
+                and (fit is None or fit.transit_clear(a.T(), b.T(), s.min_clear_mm))):
             out.extend(groups[g])
             continue
         h = top + s.standoff_mm
         up = _up(table)
         ua = a.pos + up * max(0.0, h - _height(table, a.pos))
         ub = b.pos + up * max(0.0, h - _height(table, b.pos))
-        out += [Waypoint(ua, a.axis, a.fan, False, s.speed_mm_s, a.patch, -2),
-                Waypoint(ub, b.axis, b.fan, False, s.speed_mm_s, b.patch, -2)]
+        via = [Waypoint(ua, a.axis, a.fan, False, s.speed_mm_s, a.patch, -2),
+               Waypoint(ub, b.axis, b.fan, False, s.speed_mm_s, b.patch, -2)]
+        if fit is not None:
+            route = [a, *via, b]
+            if not all(fit.transit_clear(x.T(), y.T(), s.min_clear_mm) for x, y in zip(route, route[1:])):
+                raise ValueError(f"нет свободного перехода между участками {a.patch + 1} и {b.patch + 1}")
+        out.extend(via)
         out.extend(groups[g])
     return out
 

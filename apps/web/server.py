@@ -187,19 +187,21 @@ async def start_forwarders(host: str, ports) -> list:
 
 # --- HTTP app -----------------------------------------------------------------
 
-def create_app(controller: str, with_robot: bool = True, sim: str = "") -> FastAPI:
+def create_app(controller: str, with_robot: bool = True, sim: str = "", only_process=None) -> FastAPI:
     """sim: a scene of the station SIMULATION (rawshan/station/sim) -- no controller, no robot, no camera:
     /ui/ is our own page with the panel, the pendant's passthrough is off."""
+    if only_process not in (None, "paint", "plaster"):
+        raise ValueError("Неизвестный профиль станции")
     upstream = f"http://{controller}"
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.client = httpx.AsyncClient(base_url=upstream, timeout=20.0, follow_redirects=False)
-        app.state.forwarders = [] if sim else await start_forwarders(controller, FORWARD_PORTS)
+        app.state.forwarders = [] if sim or only_process else await start_forwarders(controller, FORWARD_PORTS)
         app.state.service = None
         if with_robot:
             from rawshan.station.service import RawshanService  # heavy imports (camera SDK, Open3D) only when needed
-            app.state.service = RawshanService(host=controller, sim=sim or None)
+            app.state.service = RawshanService(host=controller, sim=sim or None, only_process=only_process)
             app.state.service.start()
         yield
         if app.state.service is not None:
@@ -259,9 +261,18 @@ def create_app(controller: str, with_robot: bool = True, sim: str = "") -> FastA
 
     # the processes' own pages of the API (results of plastering: fill plan, walls, trajectory, report ...)
     from apps.web.routes import plaster as _plaster_routes
-    _plaster_routes.register(app, _json)
+    if only_process != "paint":
+        _plaster_routes.register(app, _json)
     from apps.web.routes import milling as _milling_routes
-    _milling_routes.register(app, _json)
+    if only_process is None:
+        _milling_routes.register(app, _json)
+    if sim:
+        from apps.web.routes import paint_sim, plaster_sim
+        for page in ("paint", "plaster"):
+            folder = os.path.join(os.path.dirname(STATIC_DIR), page)
+            app.mount(f"/rawshan/{page}", _RevalidatedStatic(directory=folder, html=True), name=f"{page}-preview")
+        paint_sim.register(app)
+        plaster_sim.register(app)
 
     @app.get("/rawshan/api/objects")
     async def api_objects():
@@ -328,6 +339,9 @@ def create_app(controller: str, with_robot: bool = True, sim: str = "") -> FastA
     @app.post("/rawshan/api/cmd/{name}")
     async def api_cmd(name: str, request: Request):
         svc = _service(request)
+        owner = _processes.owner(name)
+        if only_process and (name == "select_process" or (owner and owner.name != only_process)):
+            return JSONResponse({"ok": False, "error": "Другой процесс"}, status_code=404)
         if name not in ALLOWED_COMMANDS:
             return JSONResponse({"ok": False, "error": f"unknown command {name}"}, status_code=404)
         if svc is None:
@@ -364,6 +378,8 @@ def create_app(controller: str, with_robot: bool = True, sim: str = "") -> FastA
                                  headers={"Cache-Control": "no-store"})
 
     async def proxy(request: Request, upstream_path: str) -> Response:
+        if sim or only_process:  # Never forward missing simulation assets or unknown API paths to the controller.
+            return Response(status_code=404)
         client: httpx.AsyncClient = request.app.state.client
         headers = {k: v for k, v in request.headers.items() if k.lower() not in _SKIP_HEADERS}
         try:
@@ -382,6 +398,13 @@ def create_app(controller: str, with_robot: bool = True, sim: str = "") -> FastA
     @app.get("/ui/")
     @app.get("/ui/index.html")
     async def ui_index(request: Request):
+        if only_process:
+            title = {"paint": "Покраска деталей", "plaster": "Штукатурка"}[only_process]
+            mode = "Симуляция" if sim else "Оборудование"
+            html = (f'<!doctype html><html lang="ru"><meta charset="utf-8"><title>{title} · {mode}</title>'
+                    '<style>body{margin:0;background:#202632}#rs-close,[data-tab="demo"]{display:none!important}</style>'
+                    f'<body data-station="{mode}">{inject_tag()}</body></html>')
+            return HTMLResponse(html, headers={"Cache-Control": "no-store"})
         if sim:
             return HTMLResponse(sim_page(sim), headers={"Cache-Control": "no-store"})
         try:
@@ -420,7 +443,8 @@ SIM_PAGE = """<!DOCTYPE html>
   <div class="tile"><span>Готовность</span></div>
   <div class="tile"><span>HRApp</span></div>
   <div class="tile"><span>Движение</span></div>
-  <div class="tile"><span>Симуляция</span></div>
+  <a class="tile" href="/rawshan/paint/?scene=__SCENE__" style="color:#67e0ce">Покраска 3D</a>
+  <a class="tile" href="/rawshan/plaster/" style="color:#67e0ce">Штукатурка</a>
 </div><div class="sim-badge">СИМУЛЯЦИЯ: сцена «__SCENE__», робота и камеры нет</div></div>
 __PANEL__
 </body></html>

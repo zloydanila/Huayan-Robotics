@@ -1,3 +1,5 @@
+> В Rawshan методика использована для [статических замеров Ferret](../../experiments/ferret/precision/PRECISION_FINDINGS.md). Ниже сохранена документация исследовательского проекта SL Sensor.
+
 <img src="https://user-images.githubusercontent.com/19413243/140749627-b45cf6cd-61ed-4880-b4b3-86a8684c82fe.png" alt="drawing" width="250"/>
 
 #

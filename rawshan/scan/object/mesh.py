@@ -4,7 +4,7 @@ Every frame of the scan (shot_NN/depth_mm.npy) goes into a cube around the part,
 ICP-refined: model.placements), cleaned like the cloud (cloud.py: range, density); the TSDF averages the
 frames, so what one frame made up weighs little. The surface (marching cubes) is then cut to the part --
 vertices in THE part's voxels (model.py, two voxels of slack) and above the table band -- small loose pieces
-dropped, and thinned to MAX_TRIANGLES for the browser.
+kept only with local support from the scan, and thinned to MAX_TRIANGLES for the browser.
 
 Same idea as ROS-Industrial's industrial_reconstruction (Open3D TSDF from an RGB-D camera on a robot with
 known poses), without ROS. Next for painting: tool paths over this mesh (e.g. ROS-Industrial noether).
@@ -30,7 +30,7 @@ MAX_RES = 320               # cells per side of the TSDF cube (320^3 x 8 bytes ~
                             # coarser cells; a whole car needs a sparse volume (vdbfusion / nvblox)
 MARGIN_MM = 40.0
 MAX_TRIANGLES = 150000
-MIN_PIECE = 0.02            # loose pieces smaller than this share of the biggest one are dropped
+MIN_PIECE = 0.02            # smaller islands need support from the measured part
 SLACK_VOXELS = 2            # the cut: THE part's voxels grown by this many
 
 
@@ -60,7 +60,14 @@ def build(folder: str, model):
         color_type=o3d.pipelines.integration.TSDFVolumeColorType.NoColor, origin=(lo / 1000.0).reshape(3, 1))
     shots = sorted(glob.glob(os.path.join(folder, "shot_*")))
     placements = list(getattr(model, "placements", []))
-    for k, sd in enumerate(shots):
+    for sd in shots:
+        # A missing raw folder must not shift all subsequent poses by one frame.
+        suffix = os.path.basename(sd)[5:]
+        if not suffix.isdigit() or int(suffix) < 1:
+            continue
+        k = int(suffix) - 1
+        if placements and k >= len(placements):
+            continue  # interrupted before the frame was integrated
         try:
             with open(os.path.join(sd, "meta.json"), encoding="utf-8") as f:
                 meta = json.load(f)
@@ -73,7 +80,7 @@ def build(folder: str, model):
         d = _clean_depth(depth, model.min_range, model.max_range)
         h, w = d.shape
         rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
-            o3d.geometry.Image(np.zeros((h, w, 3), np.uint8)), o3d.geometry.Image(d.astype(np.uint16)),
+            o3d.geometry.Image(np.zeros((h, w, 3), np.uint8)), o3d.geometry.Image(np.ascontiguousarray(d, dtype=np.float32)),
             depth_scale=1000.0, depth_trunc=model.max_range / 1000.0 + 0.01, convert_rgb_to_intensity=False)
         cam = o3d.camera.PinholeCameraIntrinsic(w, h, intr["fx"], intr["fy"], intr["cx"], intr["cy"])
         vol.integrate(rgbd, cam, np.linalg.inv(T))
@@ -96,7 +103,20 @@ def build(folder: str, model):
         return None
     labels, sizes, _ = mesh.cluster_connected_triangles()
     labels, sizes = np.asarray(labels), np.asarray(sizes)
-    mesh.remove_triangles_by_mask(sizes[labels] < MIN_PIECE * sizes.max())
+    # At grazing incidence a real wall can consist of many disconnected TSDF islands.
+    # Require the island to lie in THE part itself (no slack), within one grid cell
+    # of a repeated observation. Ignore tiny specks even there.
+    from rawshan.scan.object.model import CONFIRM_FRAMES
+    small = sizes < MIN_PIECE * sizes.max()
+    if small.any():
+        near = model.main_mask & dilate26(model.main_mask & (model.grid.hit >= CONFIRM_FRAMES))
+        faces = np.asarray(mesh.triangles)[small[labels]]
+        centres = np.asarray(mesh.vertices)[faces].mean(axis=1) * 1000.0
+        ijk, inside = model.grid.index(centres)
+        supported = near[tuple(ijk[inside].T)]
+        votes = np.bincount(labels[small[labels]][inside][supported], minlength=len(sizes))
+        discard = small & ((sizes < 4) | (votes * 2 < sizes))
+        mesh.remove_triangles_by_mask(discard[labels])
     mesh.remove_unreferenced_vertices()
     if len(mesh.triangles) > MAX_TRIANGLES:
         mesh = mesh.simplify_quadric_decimation(MAX_TRIANGLES)
@@ -119,6 +139,22 @@ def save(folder: str, mesh) -> dict:
                 triangles=int(len(t)))
 
 
-def build_and_save(folder: str, model) -> dict:
+def agreement(mesh, cloud) -> dict:
+    """One-way fidelity to observed data. Both inputs in metres. Cannot detect unseen surfaces."""
+    import open3d as o3d
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
+    points = o3d.core.Tensor(np.asarray(cloud.points, dtype=np.float32))
+    mm = scene.compute_distance(points).numpy() * 1000.0
+    return dict(cloud_within_5mm_pct=round(float((mm < 5).mean() * 100), 2),
+                cloud_mesh_p95_mm=round(float(np.percentile(mm, 95)), 2))
+
+
+def build_and_save(folder: str, model, cloud=None) -> dict:
     mesh = build(folder, model)
-    return {} if mesh is None else save(folder, mesh)
+    if mesh is None:
+        return {}
+    result = save(folder, mesh)
+    if cloud is not None and len(cloud.points):
+        result.update(agreement(mesh, cloud))
+    return result

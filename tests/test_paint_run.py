@@ -72,6 +72,28 @@ class Build(unittest.TestCase):
                 self.assertAlmostEqual(c["speed"], w.speed, delta=1.0)         # flat: no wrist turn
 
 
+class ConcurrentCheck(unittest.TestCase):
+    def test_completed_ik_survives_slow_body_check(self):
+        from unittest.mock import Mock, patch
+
+        def ik():
+            yield 1, 1
+            return dict(worst="warn", statuses=[("warn", "joint")], issues=[("warn", "joint")])
+
+        with patch.object(PP.PaintProcess, "_load_store", return_value={}):
+            process = PP.PaintProcess(Mock())
+        process._job = dict(job=ik(), ik=None, key=(), away=0., t0=time.monotonic())
+        thread = Mock()
+        thread.is_alive.side_effect = [True, False]
+        process._collide = dict(thread=thread, error=None,
+                                result=dict(ok=True, min_part_mm=100., min_table_mm=100.))
+        process._check_tick()
+        self.assertIsNone(process.check)
+        process._check_tick()
+        self.assertEqual(process.check["worst"], "warn")
+        self.assertEqual(process.check["ik"]["counts"]["warn"], 1)
+
+
 class PaintOnStation(unittest.TestCase):
     def setUp(self):
         import open3d as o3d
@@ -135,6 +157,29 @@ class PaintOnStation(unittest.TestCase):
 
     def wait_end(self, t=90):
         self.assertTrue(fakes.wait_for(lambda: self.svc.snapshot().get("scan") is None, t, self.svc), self.msgs())
+
+    def test_settings_and_gun_changes_invalidate_checked_plan(self):
+        self.plan_and_check()
+        self.cmd("paint_settings", speed=300)
+        self.assertIsNone(self.paint()["plan"])
+        self.assertIsNone(self.paint()["check"])
+        self.plan_and_check()
+        self.cmd("paint_gun", z=230)
+        self.assertIsNone(self.paint()["plan"])
+        self.assertIsNone(self.paint()["check"])
+
+    def test_failed_replan_cannot_run_previous_scan(self):
+        self.plan_and_check()
+        self.cmd("paint_plan", scan="missing")
+        self.assertIsNone(self.paint()["plan"])
+        self.assertIsNone(self.paint()["check"])
+
+    def test_invalid_multifield_edit_is_atomic(self):
+        before = self.paint()
+        self.cmd("paint_settings", fan=120, speed=-1)
+        self.cmd("paint_gun", z=233, close_lead=-1)
+        self.assertEqual(self.paint()["gun_tcp"], before["gun_tcp"])
+        self.assertEqual(self.paint()["settings"], before["settings"])
 
     def test_run_needs_plan_and_check(self):
         self.cmd("paint_run", air=1)

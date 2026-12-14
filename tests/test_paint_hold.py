@@ -51,6 +51,25 @@ class Margins(unittest.TestCase):
         self.assertLess(m[1], 0)                 # horizontal at 6 cm: the flange and the camera are in the table
 
 
+    def test_camera_sweeps_into_part_between_clear_poses(self):
+        import open3d as o3d
+        camera = dict(name="камера", a=[0., 130., 0.], b=[0., 130., 0.], r=20.)
+        fit = CL.Fit([camera], np.eye(4), TABLE)
+        P = np.array([[550., -130., 100.]])
+        fit.set_part(P)
+        tree = o3d.geometry.KDTreeFlann(o3d.geometry.PointCloud(o3d.utility.Vector3dVector(P)))
+        ends = [SP.Waypoint(np.array([x, 0., 100.]), np.array([0., 0., -1.]), np.array([1., 0., 0.]),
+                            False, 250., k, -1) for k, x in enumerate((300., 800.))]
+        a, b = ends
+        self.assertTrue(np.all(fit.margins([a.T(), b.T()]) > 0))
+        self.assertTrue(SP._segment_clear(a.pos, b.pos, tree, 90.))
+        self.assertFalse(fit.transit_clear(a.T(), b.T(), 90.))
+        route = SP._order_patches(ends, P, SP.SpraySettings(), TABLE, tree, fit)
+        self.assertEqual([w.stripe for w in route], [-1, -2, -2, -1])
+        self.assertTrue(all(not w.spray for w in route))
+        self.assertTrue(all(fit.transit_clear(x.T(), y.T(), 90.) for x, y in zip(route, route[1:])))
+
+
 class BoxSides(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

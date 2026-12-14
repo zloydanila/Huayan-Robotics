@@ -1,9 +1,13 @@
 # Ferret precision/accuracy investigation
 
+Сводки по дистанциям — [180 мм](batch_summary_180mm.md), [200 мм](batch_summary_200mm.md),
+[260 мм](batch_summary.md), [300 мм](batch_summary_300mm.md).
+Это статические измерения камеры. Итоговая ошибка [карты Z](../../../docs/milling_surface.md)
+зависит также от привязки камеры к фланцу, позы руки и повторяемости касаний.
+
 Исследование точности Ferret (Orbbec Gemini 215 / CR-Scan Ferret) на статичной плоской
 поверхности, по методологии precision/accuracy тестов из статьи **SL Sensor**
-(Lam et al., *Automation in Construction* 142, 2022) — см. `../../docs/` обсуждение
-и `Arcticle.pdf` в `sl_sensor-master` (не входит в этот репозиторий).
+(Lam et al., *Automation in Construction* 142, 2022) — см. [статью](../../../research/sl_sensor/Arcticle.pdf).
 
 Инструменты: `capture_ui.py` (live preview + снимок), `single_shot_max_quality.py`
 (CLI одиночный снимок, max-quality пайплайн), `precision_test.py` (повторные статичные
@@ -127,7 +131,7 @@ RANSAC plane-fit threshold 5мм.
   сделать отдельно через `--no-ir-guide --no-ir-confidence` в `precision_test.py`,
   если захочется точно разделить вклад каждого фактора.
 - **Для задачи "засечь отклонение робота от плоскости стены"** (основная цель проекта,
-  см. `CLAUDE.md`) — текущая точность (ESD ~0.1-0.16мм на корректно подготовленном
+  см. [архитектуру](../../../docs/architecture.md)) — текущая точность (ESD ~0.1-0.16мм на корректно подготовленном
   кадре) более чем достаточна; изначальные опасения о необходимости городить отдельный
   active structured-light сканер (DLP + отдельные камеры, см. обсуждение sl_sensor)
   для этой конкретной задачи, по-видимому, были излишне пессимистичны — Ferret

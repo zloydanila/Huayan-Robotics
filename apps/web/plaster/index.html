@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Штукатурка · Rawshan</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="../paint/studio.css?v=2">
+  <link rel="stylesheet" href="wall.css?v=5">
+  <script defer src="/rawshan/static/vendor/three/three.min.js"></script>
+  <script defer src="/rawshan/static/vendor/three/OrbitControls.js"></script>
+  <script defer src="../paint/viewer.js"></script>
+  <script defer src="scene.js?v=3"></script>
+  <script defer src="wall.js?v=5"></script>
+</head>
+<body>
+<header>
+  <div class="brand"><strong>Rawshan</strong><span>Штукатурка</span></div>
+  <a class="peer" href="whole.html">Вся стена ↗</a>
+  <a class="peer" href="../paint/">Покраска 3D ↗</a>
+  <span class="badge"><i></i> Симулятор E10-L</span>
+</header>
+<main>
+<section class="workspace" aria-label="Симуляция проходов">
+  <div class="row spread bar">
+    <div class="group"><button id="robot" aria-pressed="true">Робот 3D</button><button id="flat">Карта</button></div>
+    <div class="group" id="modes">
+      <button data-mode="auto" aria-pressed="true">По этапу</button><button data-mode="relief">Рельеф</button><button data-mode="target">План</button>
+      <button data-mode="laid">Нанесено</button><button data-mode="check">Замер</button><button data-mode="left">Остаток</button>
+    </div>
+
+  </div>
+  <div class="map" id="map">
+    <div id="scene"></div>
+    <button id="home">Сбросить ракурс</button>
+    <canvas hidden id="wall" width="1000" height="840" aria-label="Карта стены с траекторией нанесения"></canvas>
+    <span id="probe" hidden></span><div id="loading" role="status">Собираю сканы и рассчитываю движение…</div>
+  </div>
+  <div class="row spread key"><span id="min"></span><div class="ramp" id="gradient"></div><span id="max"></span></div>
+  <div class="transport">
+    <div id="steps">
+      <button data-step="0">1 · Скан</button><button data-step="1">2 · Нанесение</button>
+      <button data-step="2">3 · Проверка</button><button data-step="3">4 · Коррекция</button>
+    </div>
+    <div class="row spread"><b id="stage">Расчёт</b><span id="volume"></span></div>
+    <input id="timeline" type="range" min="0" max="1" step=".001" value="0" aria-label="Время нанесения">
+    <div class="row controls">
+      <button id="reset" title="В начало" aria-label="В начало">↤</button>
+      <button id="play" class="primary">▶ Пуск</button>
+      <button id="pass" title="Показать результат очередного прохода">До конца прохода</button>
+      <button id="end">Итог</button>
+      <select id="rate" aria-label="Скорость просмотра"><option value="1">1×</option><option value="4">4×</option><option value="12" selected>12×</option><option value="30">30×</option></select>
+      <span class="time" id="clock"></span>
+    </div>
+  </div>
+</section>
+<aside>
+  <section id="material">
+    <h2>Свежий раствор</h2>
+    <div class="settings">
+      <label>Смесь <select name="mix" id="mix" form="params"><option value="ideal">Без физики</option><option value="stiff">Густая</option><option value="normal" selected>Обычная</option><option value="soft">Текучая</option></select></label>
+      <label>После прохода <select name="rest" id="rest" form="params"><option value="15">15 с</option><option value="45" selected>45 с</option><option value="90">90 с</option></select></label>
+      <label>Провести правилом <input type="checkbox" checked id="rule"></label>
+    </div>
+    <div id="physics">
+      <div class="stops"><button id="wet">Свежий</button><button id="sag">Сползание</button><button id="blade">Правило</button></div>
+      <div id="balance" class="micro"></div>
+    </div>
+  </section>
+  <section class="summary">
+    <h2>Результат коррекции</h2>
+    <div class="metrics">
+      <div><small>До · ±0,5 мм</small><strong id="before">—</strong></div>
+      <div><small>После</small><strong id="percent">—</strong></div>
+      <div><small>Прирост</small><strong id="extra">—</strong></div>
+    </div>
+    <div id="thin"></div><div id="thick"></div>
+    <div id="compare"><button id="prior">До коррекции</button><button id="final">После</button></div>
+  </section>
+  <section>
+    <h2>Параметры слоя</h2>
+    <form id="params">
+      <label>Шум камеры, σ <select name="noise"><option value="0">Без шума</option><option value="0.4" selected>0,4 мм</option><option value="1">1 мм</option></select></label>
+      <label>Минимум, мм <select name="layer"><option>2</option><option selected>5</option><option>10</option></select></label>
+      <label>Полоса, мм <select name="width"><option>40</option><option selected>60</option><option>100</option></select></label>
+      <label>Скорость, мм/с <select name="speed"><option>60</option><option selected>100</option><option>140</option></select></label>
+      <label>За проход, мм <select name="limit"><option>5</option><option selected>10</option><option>20</option></select></label>
+      <label>Подача <select name="constant"><option value="false">По плану</option><option value="true">Постоянная</option></select></label>
+      <label>Добавить проём <input name="opening" type="checkbox" value="true"></label>
+    </form>
+    <button id="optimize" class="primary">Подобрать ширину и скорость</button>
+    <details id="variants" hidden><summary>Сравнить 9 вариантов</summary>
+      <p class="micro">Прогноз по первому скану. Из вариантов в пределах 0,35 п. п. от лучшего по площади в допуске выбираем самый быстрый с учётом выдержки. Нажмите строку для просмотра.</p>
+      <div id="ranking"></div>
+    </details>
+    <div id="paramsNote" class="micro"></div>
+  </section>
+  <section>
+    <h2>Измерения и расход</h2>
+    <p id="errors"></p>
+    <p id="result"></p>
+    <details class="info"><summary>Как устроена модель</summary>
+      <p>Участок 1000 × 840 мм. Камера снимает 16 перекрывающихся кадров с известными позами. При включённом шуме есть смещение каждого кадра и пропуски глубины. Серые зоны и кромка проёма 8 мм исключены. «Замер» показывает недобор по второму скану, «Остаток» — по геометрии симулятора в выбранный момент.</p>
+      <p>Симуляция насоса ограничивает подачу до 48 мл/с с откликом 55 мс. При постоянной подаче скорость меняется до 180 мм/с. На коррекции применяется полоса 40 мм с шагом 14 мм, предварительное заполнение сопла и базовая скорость 60 мм/с. Для каждой добавки проверяются повторный замер и прогноз по первому скану. Избыток снять нельзя.</p>
+      <p>Виртуальная база поднята на 160 мм. Проверяются позиции и скорости суставов. Для каждого слоя моделируются валики, растекание, сползание и сбор излишков правилом. Правило показано отдельной операцией. Нет расчёта столкновений, разгона и кинематики правила. Параметры камеры и подачи условные. Команд оборудованию нет.</p>
+    </details>
+  </section>
+</aside>
+</main>
+</body></html>
