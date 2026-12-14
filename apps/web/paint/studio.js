@@ -99,6 +99,11 @@ function locate(rows,t){
     const width=Number($("width").value);
     const band=plan.bands?.find(b=>b.width===width);
     $("percent").textContent=fmt(band?band.inside:plan.coverage,2)+"%";
+    const score=v=>v.bands.find(b=>b.width===width)?.inside??v.coverage;
+    const {level,best}=data.variants;
+    const delta=level?score(level)-score(best):0;
+    $("gain").hidden=!level||![level,best].includes(plan);
+    $("gain").textContent=level?"До и после выравнивания · "+fmt(score(best),2)+" → "+fmt(score(level),2)+"% ("+(delta>0?"+":"")+fmt(delta,2)+" п. п.)":"";
     $("distribution").hidden=!band;
     if(band){
       $("thin").textContent="Тоньше · "+fmt(band.thin,2)+"%";
@@ -108,6 +113,7 @@ function locate(rows,t){
   $("width").onchange=coverage;
   function show(key){
     play(false);
+    const keepMap=viewer.layer&&plan&&[data.variants.best,data.variants.level].includes(plan)&&["best","level"].includes(key);
     plan=data.variants[key];
     press("plan",key);
     $("issues").open=false;
@@ -115,6 +121,8 @@ function locate(rows,t){
     $("trials").textContent=data.trials+" положений";
     for(const el of document.querySelectorAll("[data-plan]")){
       const v=data.variants[el.dataset.plan], s=el.querySelector("span");
+      el.hidden=!v;
+      if(!v)continue;
       s.className=v.blocked?"bad":"";
       s.textContent=v.blocked?(v.ik.counts.bad?"Ошибки · "+v.ik.counts.bad:"Зазор"):"Без ошибок";
     }
@@ -130,6 +138,17 @@ function locate(rows,t){
     const line=message=>{let p=document.createElement("p");p.textContent=message;$("checks").append(p);};
     line("Минимальные зазоры до детали — корпус "+fmt(geo.body_mm)+" мм, сопло "+fmt(geo.tip_mm)+" мм. До стола "+fmt(geo.table_mm)+" мм.");
     line("Проверено "+((c.ok||0)+(c.warn||0)+(c.bad||0))+" команд. Шаг до 5 мм и 1°.");
+    if(plan.links){
+      line("Минимальные зазоры звеньев · "+plan.links.samples+" поз. Порог "+plan.links.gaps.table.limit+" мм.");
+      for(const [k,label] of [["base","основание"],["part","деталь"],["table","стол"]]){
+        const gap=plan.links.gaps[k], b=document.createElement("button");
+        b.className=gap.ok?"clear":"bad";
+        b.disabled=plan.blocked;
+        b.textContent=gap.link+" → "+label+" · "+fmt(gap.mm)+" мм"+(plan.blocked?"":" ↗");
+        if(!plan.blocked)b.onclick=()=>{setView(false);seek(plan.frames[gap.frame][0]);$("viewport").scrollIntoView({block:"nearest"});};
+        $("checks").append(b);
+      }
+    }else if(c.bad)line("Полная проверка звеньев недоступна из-за ошибок кинематики.");
     if (!plan.blocked && c.warn)line("Нажмите на предупреждение, чтобы перейти к отрезку.");
     for(const [,reason] of plan.body.issues)line(reason);
     for(const [level,reason] of plan.ik.issues){
@@ -148,7 +167,7 @@ function locate(rows,t){
     // Open on a wet pass so the preview shows the spray and a partially painted surface.
     const wet=plan.moves?.filter(m=>m[1]>=0);
     at=wet?.length ? wet[Math.floor(wet.length*.32)][0] : 0;
-    setView(plan.blocked);
+    setView(plan.blocked||!!keepMap);
     scale();
 
     $("loading").hidden=true;
@@ -177,8 +196,9 @@ function locate(rows,t){
     data=d;scene=d.name;
     press("scene",scene);
     for(const [k,v] of Object.entries(d.settings))$("form").elements[k].value=v;
-    show("best");
-    note("Автоподбор завершён. Можно сравнить три траектории.");
+    const {level,best}=data.variants;
+    show(level&&!level.blocked&&(best.blocked||level.bands[1].inside>=best.bands[1].inside)?"level":"best");
+    note("Автоподбор завершён. Выравнивание меняет скорость распыления на том же пути.");
   }
   function busy(value){
     pending=value;

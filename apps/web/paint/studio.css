@@ -92,3 +92,13 @@ body.wide{overflow:hidden}
   .hud{top:60px;font-size:12px}
   .tools{top:10px}
 }
+.peer{font-size:13px;font-weight:600;text-decoration:none;color:var(--accent);white-space:nowrap}
+.peer:hover{text-decoration:underline}
+#gain{margin-top:8px;line-height:1.55;color:#b1dacf}
+#checks .clear{color:var(--accent)}
+@media(max-width:1100px){header{gap:10px;flex-wrap:wrap;height:auto;padding:10px}.brand span{display:none}}
+@media(min-width:671px) and (max-width:780px){
+  #scenes button{font-size:12px;padding:7px}
+  .badge{font-size:11px}
+  .brand{font-size:14px;gap:4px}
+}

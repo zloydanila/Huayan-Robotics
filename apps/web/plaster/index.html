@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Штукатурка · Rawshan</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="../paint/studio.css?v=2">
+  <link rel="stylesheet" href="wall.css?v=2">
+  <script defer src="wall.js?v=2"></script>
+</head>
+<body>
+<header>
+  <div class="brand"><strong>Rawshan</strong><span>Штукатурка</span></div>
+  <a class="peer" href="../paint/">Покраска 3D ↗</a>
+  <span class="badge"><i></i> Симулятор стены</span>
+</header>
+<main>
+<section class="workspace" aria-label="Симуляция проходов">
+  <div class="row spread bar">
+    <div class="group" id="modes">
+      <button data-mode="relief">Рельеф</button><button data-mode="target">План</button>
+      <button data-mode="laid" aria-pressed="true">Нанесено</button><button data-mode="left">Остаток</button>
+    </div>
+    <span class="micro">1000 × 840 мм</span>
+  </div>
+  <div class="map" id="map">
+    <canvas id="wall" width="1000" height="840" aria-label="Карта стены с траекторией нанесения"></canvas>
+    <span id="probe" hidden></span><div id="loading" role="status">Строю карту стены…</div>
+  </div>
+  <div class="row spread key"><span id="min"></span><div class="ramp" id="gradient"></div><span id="max"></span></div>
+  <div class="transport">
+    <div class="row spread"><b id="stage">Расчёт</b><span id="volume"></span></div>
+    <input id="timeline" type="range" min="0" max="1" step=".001" value="0" aria-label="Время нанесения">
+    <div class="row controls">
+      <button id="reset" title="В начало" aria-label="В начало">↤</button>
+      <button id="play" class="primary">▶ Пуск</button>
+      <button id="pass" title="Показать результат очередного прохода">До конца прохода</button>
+      <button id="end">Итог</button>
+      <select id="rate" aria-label="Скорость просмотра"><option value="1">1×</option><option value="4">4×</option><option value="12" selected>12×</option><option value="30">30×</option></select>
+      <span class="time" id="clock"></span>
+    </div>
+  </div>
+</section>
+<aside>
+  <section>
+    <h2>Параметры слоя</h2>
+    <form id="params">
+      <label>Минимум, мм <select name="layer"><option>2</option><option selected>5</option><option>10</option></select></label>
+      <label>Полоса, мм <select name="width"><option>40</option><option selected>60</option><option>100</option></select></label>
+      <label>За проход, мм <select name="limit"><option>5</option><option selected>10</option><option>20</option></select></label>
+      <label>Подача <select name="constant"><option value="false">По плану</option><option value="true">Постоянная</option></select></label>
+      <label>Добавить проём <input name="opening" type="checkbox" value="true"></label>
+    </form>
+    <div id="paramsNote" class="micro"></div>
+  </section>
+  <section>
+    <h2>Итог всех проходов</h2>
+    <div class="metrics">
+      <div><small>План, л</small><strong id="plan">—</strong></div>
+      <div><small>Нанесено, л</small><strong id="actual">—</strong></div>
+      <div><small>В ±0,5 мм</small><strong id="percent">—</strong></div>
+    </div>
+    <div class="row spread"><span id="thin"></span><span id="thick"></span></div>
+    <p id="result"></p>
+    <details class="info"><summary>Как устроена модель</summary>
+      <p>Виртуальная стена с бугром, впадиной, волной и наклоном. Карта строится по геометрии сцены без шума камеры. Целевая плоскость вертикальна.</p>
+      <p>Каждая полоса получает свою долю ширины с учётом перекрытия 30%. При постоянной подаче скорость ограничена тройной базовой. Тонкие участки могут получить избыток смеси.</p>
+      <p>Серые зоны исключены. Объём учитывает только материал на стене. Показано время движения без выдержки между слоями. Нет модели растекания, прижима, потерь смеси и кинематики руки.</p>
+    </details>
+  </section>
+</aside>
+</main>
+</body></html>

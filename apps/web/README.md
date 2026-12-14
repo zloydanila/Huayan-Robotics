@@ -40,7 +40,12 @@ cd C:\Users\Admin\Desktop\rawshan\rawshan
 
 ### API предпросмотра
 
-В `routes/paint_sim.py` зарегистрированы `/rawshan/paint/` и три маршрута под `/rawshan/api/paint-sim/`.
+В режиме `--sim` сервер монтирует `/rawshan/paint/` и `/rawshan/plaster/` с перепроверкой кеша.
+`routes/plaster_sim.py` обслуживает `GET /rawshan/api/plaster-sim`. Параметры `layer`,
+`width`, `limit` задаются в мм, `opening` и `constant` переключают проём и подачу.
+`plaster/wall.js` воспроизводит отрезки и восстанавливает карты из сотых долей мм.
+
+В `routes/paint_sim.py` зарегистрированы три маршрута под `/rawshan/api/paint-sim/`.
 `GET demo/{scene}` отдаёт подготовленный результат для `hood`, `box` или `low`.
 `POST jobs` принимает имя сцены и целые параметры `standoff`, `fan`, `overlap`, `speed`, `flow`.
 `GET jobs/{id}` возвращает этап или результат. Одновременно идёт один расчёт, в памяти
