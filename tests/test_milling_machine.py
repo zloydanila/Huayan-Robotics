@@ -454,16 +454,129 @@ class MachineTest(unittest.TestCase):
         self.m.command("ucs_load", ucs="перекос")
         self.assertIsNotNone(self.m.twist)                                               # сохранённый -- с ней
 
-    def test_fourth_point_near_an_edge_is_ignored(self):
+    def test_fourth_point_near_an_edge_blocks_the_ucs(self):
         rpy = (180.0, 0.0, 0.0)
         p1 = np.array([500.0, 100.0, 50.0])
         self.tool_ucs(rpy, p1, p1 + [300.0, 0, 0], p1 + [0, 50.0, 0])
         self.arm.p[:3] = p1 + [300.0, 5.0, -1.0]                                        # у края 0→2
         self.m.tick()
         self.m.command("ucs_point", n=4)
-        self.m.command("ucs_tool")
+        with self.assertRaisesRegex(RuntimeError, "Точка 4"):
+            self.m.command("ucs_tool")
         self.assertIsNone(self.m.twist)
-        self.assertIn("Точка 4 не учтена", " ".join(t for _l, t in self.log[-4:]))
+        self.assertIsNone(self.m.ucs)
+
+    def wall(self, dx=12):
+        # Cutter points along +X base. +Z of this wall is -X base, +Y is vertical.
+        for n, point in enumerate(((500, 0, 100), (500, -100, 100), (500, 0, 180),
+                                   (500 - dx, -100, 180)), 1):
+            self.arm.p[:] = (*point, 0, 90, 0)
+            self.m.ucs_point(n)
+        self.m.ucs_tool()
+        self.m.open_program("sq.nc")
+        self.m.start_check()
+        self.assertTrue(self.ticks(lambda: self.m.check is not None, 3), self.last())
+
+    def test_wall_return_from_fourth_point(self):
+        for dx in (12, -12, 0):
+            with self.subTest(dx=dx):
+                self.wall(dx)
+                self.m.run()
+                cmds = self.m.job["cmds"]
+                a, b = cmds[:2]
+                self.assertEqual([a["approach"], b["approach"]], ["отход", "переход"])
+                self.assertEqual(a["radius"], 0)
+                self.assertEqual(b["radius"], 0)
+                x = 500 - max(0, dx) - 10
+                np.testing.assert_allclose(a["to"][:3], (x, -100, 180))
+                np.testing.assert_allclose(b["to"][:3], (x, 0, 100))
+                self.assertEqual(cmds[2]["to"][0], 495)
+                self.m.tick()
+                self.assertEqual(len(self.arm.queued), 1)
+                self.m.stop()
+                self.arm.queued.clear()
+
+    def test_wall_does_not_cross_after_a_failed_retract(self):
+        self.wall()
+        self.m.run()
+        self.m.tick()
+        self.arm.stop()  # controller reports idle without reaching its target
+        self.m.job["t_last"] -= 1
+        self.m.tick()
+        self.assertIsNone(self.m.job)
+        self.assertEqual(len(self.arm.queued), 1)
+        self.assertIn("не подтверждён", self.last())
+
+    def test_wall_check_includes_retraction(self):
+        normal_ik = self.arm.inverse_kin
+        self.arm.inverse_kin = lambda p, *a: None if p[0] < 480 and p[1] < -99 else normal_ik(p, *a)
+        self.wall()
+        self.assertEqual(self.m.check["worst"], "bad")
+        self.assertIn("отход", self.m.check["issues"][0][1])
+        with self.assertRaises(RuntimeError):
+            self.m.run()
+        self.assertFalse(self.arm.queued)
+
+    def test_wall_servo_splits_approach(self):
+        self.wall()
+        self.m.set_mode("servo")
+        self.m.run(lift=10)
+        chunks = self.m.job["servo"]["chunks"]
+        np.testing.assert_allclose(chunks[0]["poses"][:, 1:3], np.tile([-100, 180], (len(chunks[0]["poses"]), 1)))
+        np.testing.assert_allclose(chunks[1]["poses"][:, 0], 468)
+        np.testing.assert_allclose(chunks[1]["poses"][-1, :3], (468, 0, 100))
+        self.m.stop()
+
+    def test_wall_resume_returns_to_line_at_clearance(self):
+        self.wall()
+        self.m.run(from_line=5)
+        a, b, down = self.m.job["cmds"][:3]
+        self.assertEqual([c["approach"] for c in (a, b, down)], ["отход", "переход", "подвод"])
+        self.assertEqual(a["to"][0], b["to"][0])
+        self.assertGreater(down["to"][0], b["to"][0])
+        self.m.stop()
+
+    def test_wall_cannot_keep_a_previous_ucs_after_retouch(self):
+        self.wall()
+        self.m.ucs_save("wall")
+        self.arm.p[0] += 3
+        self.m.ucs_point(4)
+        self.assertIsNone(self.m.ucs)
+        self.assertIsNone(self.m.check)
+        with self.assertRaises(RuntimeError):
+            self.m.run()
+        self.m.ucs_load("wall")
+        self.assertEqual(self.m.points[3][0], 488)
+        self.m.ucs_point(1)
+        self.assertEqual(self.m.points[1:], [None] * 3)
+
+    def test_wall_wrong_axis_and_rotation_are_blocked(self):
+        self.wall()
+        self.arm.p[3] = 5
+        with self.assertRaisesRegex(RuntimeError, "Поворот"):
+            self.m.run()
+        self.m.ucs_point(4)
+        with self.assertRaisesRegex(RuntimeError, "Поворот"):
+            self.m.ucs_tool()
+        self.wall()
+        self.m.set_tool_axis(0, 90)
+        with self.assertRaisesRegex(RuntimeError, "нормаль"):
+            self.m.ucs_tool()
+        self.assertIsNone(self.m.ucs)
+
+    def test_file_replaced_after_check(self):
+        self.wall()
+        P.save("sq.nc", "G0 Z20\nG1 X100 F300")
+        with self.assertRaisesRegex(RuntimeError, "изменён"):
+            self.m.run()
+        self.assertIsNone(self.m.check)
+
+    def test_frame_change_after_check_is_blocked(self):
+        self.wall()
+        self.arm.read_cur_ucs = lambda: (10, 0, 0, 90, 0, 0)
+        with self.assertRaisesRegex(RuntimeError, "ненулевой UCS"):
+            self.m.run()
+        self.assertFalse(self.arm.queued)
 
     def test_unknown_command(self):
         with self.assertRaises(RuntimeError):

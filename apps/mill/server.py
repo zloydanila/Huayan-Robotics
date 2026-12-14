@@ -1,5 +1,5 @@
 
-"""Сервер фрезеровщика: родной пульт контроллера с плиткой «Milling» + API. Только рука, без камеры и станции.
+"""Сервер фрезеровщика: родной пульт контроллера с плиткой «Milling» + API. Камера по запросу, без станции.
 Запуск из корня репо:  .\\.venv\\Scripts\\python.exe apps\\mill\\server.py
   http://localhost:8100/ui/    -> пульт контроллера (Готовность, Управление, Программа, Движение) + плитка Milling
   http://localhost:8100/mill/  -> только страница фрезеровщика
@@ -7,6 +7,7 @@
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import sys
  
@@ -51,12 +52,12 @@ def command_args(name, body):
         if k not in ALL_COMMANDS.get(name, set()):
             continue
         if k == "dir":
-            if v in JOG_DIRS:
+            if isinstance(v, str) and v in JOG_DIRS:
                 args[k] = v
         elif k in NAME_ARGS:
             if isinstance(v, str) and len(v) <= 120 and not any(c in v for c in "/\\\0"):
                 args[k] = v.strip()
-        elif isinstance(v, (int, float)) and not isinstance(v, bool):
+        elif isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
             args[k] = v
     return args
  
@@ -77,10 +78,14 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
     async def lifespan(app: FastAPI):
         app.state.client = httpx.AsyncClient(base_url=upstream, timeout=20.0, follow_redirects=False)
         app.state.forwarders = await start_forwarders(controller, FORWARD_PORTS) if pendant else []
-        yield
-        for srv in app.state.forwarders:
-            srv.close()
-        await app.state.client.aclose()
+        try:
+            yield
+        finally:
+            if service is None:
+                await asyncio.to_thread(app.state.svc.shutdown)
+            for srv in app.state.forwarders:
+                srv.close()
+            await app.state.client.aclose()
 
     app = FastAPI(title="Rawshan -- фрезеровщик", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.svc = service or MillService(host=controller)
@@ -104,9 +109,22 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
     async def state(request: Request):
         return JSONResponse(request.app.state.svc.snapshot(), headers=NO_STORE)
  
+    @app.get("/mill/api/surface/{rev}.jpg")
+    async def surface_image(rev: int, request: Request):
+        machine = request.app.state.svc.machine
+        survey = machine.survey
+        shot = survey.shot if survey else None
+        if shot is None or machine.surface_rev != rev:
+            return Response(status_code=404)
+        return Response(shot.jpeg, media_type="image/jpeg", headers=NO_STORE)
+
     @app.post("/mill/api/heartbeat")
     async def heartbeat(request: Request):
-        request.app.state.svc.heartbeat()
+        owner = (await _json(request)).get("owner")
+        if type(owner) is int and owner > 0:
+            request.app.state.svc.heartbeat(owner)
+        else:
+            request.app.state.svc.heartbeat()
         return {"ok": True}
  
     @app.post("/mill/api/cmd/{name}")
@@ -115,8 +133,16 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
             return JSONResponse({"ok": False, "error": f"unknown command {name}"}, status_code=404)
         body = await _json(request)
         svc = request.app.state.svc
+        args = command_args(name, body)
+        if name in ("surface_plan", "surface_start", "surface_step", "surface_next") and (
+                set(body) != ALL_COMMANDS[name] or set(args) != ALL_COMMANDS[name]):
+            return _err("Неполная команда обхода поверхности")
+        if name == "run" and ("lift" not in args or set(args) != set(body)):
+            return _err("Укажите числовое смещение прогона. Для резки нужен явный ноль")
+        if name == "ucs_point" and args.get("n") not in (1, 2, 3, 4):
+            return _err("Укажите номер точки от 1 до 4")
         svc.heartbeat()
-        svc.command(name, **command_args(name, body))
+        svc.command(name, **args)
         return {"ok": True}
  
     # --- программы G-code (без робота) -----------------------------------------

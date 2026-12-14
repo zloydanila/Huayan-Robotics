@@ -78,6 +78,13 @@ def _has_body_file() -> bool:
     return os.path.isfile(flange_body.BODY_FILE)
 
 
+def _poses_along(Ta, Tb, reach):
+    turn = float(np.linalg.norm(rot_log(Ta[:3, :3].T @ Tb[:3, :3])))
+    travel = float(np.linalg.norm(Tb[:3, 3] - Ta[:3, 3])) + turn * reach
+    n = max(2, int(math.ceil(travel / STEP_MM)) + 1)
+    return [interp_T(Ta, Tb, t) for t in np.linspace(0.0, 1.0, n)]
+
+
 class Checker:
     def __init__(self, segments: list, part_pts_mm, table: dict = None, part_gap_mm: float = PART_GAP_MM,
                  table_gap_mm: float = TABLE_GAP_MM):
@@ -90,12 +97,6 @@ class Checker:
         P = np.asarray(part_pts_mm, float)
         self._part = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(P)) if len(P) else None
 
-    def _poses_along(self, Ta, Tb):
-        turn = float(np.linalg.norm(rot_log(Ta[:3, :3].T @ Tb[:3, :3])))
-        travel = float(np.linalg.norm(Tb[:3, 3] - Ta[:3, 3])) + turn * self.reach
-        n = max(2, int(math.ceil(travel / STEP_MM)) + 1)
-        return [interp_T(Ta, Tb, t) for t in np.linspace(0.0, 1.0, n)]
-
     def check_route(self, start_pose, poses, labels=None) -> dict:
         """start_pose and poses: flange poses [x, y, z, rx, ry, rz]; one MoveL to each in turn. -> dict(ok,
         issues=[(move index, text)], min_part_mm, min_table_mm, samples)."""
@@ -104,7 +105,7 @@ class Checker:
         prev = pose_to_T(start_pose)
         for k, p in enumerate(poses):
             cur = pose_to_T(p)
-            for T in self._poses_along(prev, cur):
+            for T in _poses_along(prev, cur, self.reach):
                 Ts.append(T)
                 owner.append(k)
             prev = cur
@@ -165,7 +166,9 @@ class Fit:
                  table_gap_mm: float = TABLE_GAP_MM, slack_mm: float = FIT_SLACK_MM):
         self.body = flange_body.Body(segments, step_mm=15.0)
         self.tip = np.asarray([bool(segments[i].get("tip")) for i in self.body.seg])
-        self.X_inv = np.linalg.inv(np.asarray(T_flange_gun, float))
+        self.X = np.asarray(T_flange_gun, float)
+        self.X_inv = np.linalg.inv(self.X)
+        self.reach = float(np.linalg.norm(self.body.pts, axis=1).max() + self.body.r_max)
         self.table = table
         self.part_gap, self.table_gap = float(part_gap_mm) + slack_mm, float(table_gap_mm) + slack_mm
         self._part = None
@@ -174,6 +177,17 @@ class Fit:
         import open3d as o3d
         P = np.asarray(pts_mm, float)
         self._part = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(P)) if len(P) else None
+
+    def transit_clear(self, a, b, nozzle_gap):
+        """Check the swept body and tip on a flange MoveL between two gun poses."""
+        import open3d as o3d
+        poses = np.asarray(_poses_along(a @ self.X_inv, b @ self.X_inv, self.reach)) @ self.X
+        if np.any(self.margins(poses) < 0):
+            return False
+        if self._part is None:
+            return True
+        tips = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(poses[:, :3, 3]))
+        return min(tips.compute_point_cloud_distance(self._part)) >= nozzle_gap
 
     def margins(self, T_base_gun) -> np.ndarray:
         """T_base_gun (K, 4, 4) -> (K,) the least air over the gap of any sphere of the body (mm)."""

@@ -118,9 +118,17 @@ class PaintProcess(Process):
             pass
         return d
 
-    def _save_store(self):
+    def _save_store(self, updated):
         with open(store_file(), "w", encoding="utf-8") as f:
-            json.dump(self._store, f, indent=1, ensure_ascii=False)
+            json.dump(updated, f, indent=1, ensure_ascii=False, allow_nan=False)
+        self._store = updated
+
+    def _require_idle_plan(self):
+        if self._planning is not None or self._job is not None or self._run_job() is not None:
+            raise RuntimeError("дождитесь завершения расчёта, проверки или прогона")
+
+    def _discard_plan(self):
+        self.plan = self.plan_info = self.check = self._progress = None
 
     def settings(self) -> SP.SpraySettings:
         s = SP.SpraySettings()
@@ -134,33 +142,36 @@ class PaintProcess(Process):
 
     def cmd_paint_gun(self, x=None, y=None, z=None, rx=None, ry=None, rz=None, open_lead=None, close_lead=None,
                       io_mode=None):
+        self._require_idle_plan()
         g = list(self._store["gun_tcp"])
         for i, v in enumerate((x, y, z, rx, ry, rz)):
             if v is not None:
                 g[i] = float(v)
-        if math.dist(g[:3], (0, 0, 0)) > 600:
+        if not all(map(math.isfinite, g)) or math.dist(g[:3], (0, 0, 0)) > 600:
             raise RuntimeError("сопло дальше 60 см от фланца? проверьте числа (мм)")
-        self._store["gun_tcp"] = g
+        updated = dict(self._store, gun_tcp=g)
         for key, v in (("open_lead_mm", open_lead), ("close_lead_mm", close_lead)):
             if v is not None:
                 if not 0 <= float(v) <= 200:
                     raise RuntimeError("опережение клапана: 0…200 мм")
-                self._store[key] = float(v)
+                updated[key] = float(v)
         if io_mode is not None:
             if io_mode not in IO_MODES:
                 raise RuntimeError(f"способ включения клапана: {' / '.join(IO_MODES)}")
-            self._store["io_mode"] = io_mode
-        self._save_store()
+            updated["io_mode"] = io_mode
+        moved = g != self._store["gun_tcp"]
+        self._save_store(updated)
         self.check = None
-        if self.plan is not None and (self.plan_info or {}).get("gun_tcp") not in (None, g):
-            self.st._msg("Траектория считалась под прежнее крепление пистолета (как его держать над каждым участком) -- "
-                         "постройте её заново («Траектория»)", "warn")
+        if moved:
+            self._discard_plan()
         self.st._msg(f"Пистолет: сопло {g[0]:.0f}, {g[1]:.0f}, {g[2]:.0f} мм от фланца, углы {g[3]:.0f}/{g[4]:.0f}/{g[5]:.0f}°; "
                      f"клапан открыть за {self._store['open_lead_mm']:.0f} мм, закрыть за {self._store['close_lead_mm']:.0f} мм "
                      f"({self._store['io_mode']})")
 
     def cmd_paint_settings(self, standoff=None, fan=None, overlap=None, speed=None, flow=None, film=None):
-        st = self._store.setdefault("settings", {})
+        self._require_idle_plan()
+        st = dict(self._store.get("settings", {}))
+        s = self.settings()
         lim = dict(standoff=(80, 400), fan=(30, 500), overlap=(0.0, 0.9), speed=(20, 800), flow=(10, 1000))
         for arg, val in (("standoff", standoff), ("fan", fan), ("overlap", overlap), ("speed", speed), ("flow", flow)):
             if val is None:
@@ -169,14 +180,19 @@ class PaintProcess(Process):
             if not lo <= float(val) <= hi:
                 raise RuntimeError(f"{arg}: {lo}…{hi}")
             st[SETTING_ARGS[arg]] = float(val)
+            setattr(s, SETTING_ARGS[arg], float(val))
         if film is not None:
-            s = self.settings()
+            if not math.isfinite(float(film)) or float(film) <= 0:
+                raise RuntimeError("толщина плёнки должна быть положительной")
             v = s.speed_for_film(float(film))
             if not 20 <= v <= 800:
                 raise RuntimeError(f"для {film} мкм нужна скорость {v:.0f} мм/с -- вне 20…800")
             st["speed_mm_s"] = round(v, 1)
-        self._save_store()
+        previous = self.settings()
+        self._save_store(dict(self._store, settings=st))
         s = self.settings()
+        if s != previous:
+            self._discard_plan()
         self.st._msg(f"Распыл: {s.standoff_mm:.0f} мм от детали, факел {s.fan_width_mm:.0f} мм, перекрытие "
                      f"{s.overlap * 100:.0f} %, {s.speed_mm_s:.0f} мм/с -> плёнка ~{s.wet_film_um():.0f} мкм. "
                      "Траекторию постройте заново")
@@ -203,8 +219,8 @@ class PaintProcess(Process):
         raise RuntimeError("нет ни одного скана детали -- сначала «Скан детали»")
 
     def cmd_paint_plan(self, scan=""):
-        if self._planning is not None:
-            raise RuntimeError("траектория уже считается")
+        self._require_idle_plan()
+        self._discard_plan()
         folder = self._scan_folder(str(scan or ""))
         s = self.settings()
         from rawshan.scan.object import table as TBL
@@ -265,7 +281,7 @@ class PaintProcess(Process):
             raise RuntimeError("подключите робота")
 
     def _key(self, away):
-        return (id(self.plan), tuple(self._store["gun_tcp"]), round(float(away), 1))
+        return (id(self.plan), tuple(self._store["gun_tcp"]), float(away))
 
     def _build(self, air, away, from_wp: int = 0):
         """The run's commands from where the arm is now; from_wp > 0: only the plan from that waypoint on
@@ -318,6 +334,7 @@ class PaintProcess(Process):
 
     def cmd_paint_check(self, away=0.0):
         from rawshan.motion.arm_route import route_check
+        self._require_idle_plan()
         away = self._away(away)
         if self.plan is None:
             raise RuntimeError("сначала «Траектория»")
@@ -380,8 +397,11 @@ class PaintProcess(Process):
         if j is None:
             return False
         try:
-            for _ in range(CHECK_CALLS_PER_TICK):
-                j["done"], j["total"] = next(j["job"])
+            # A second next() on the exhausted IK generator loses its return value
+            # while we wait for the body check to finish.
+            if j["ik"] is None:
+                for _ in range(CHECK_CALLS_PER_TICK):
+                    j["done"], j["total"] = next(j["job"])
         except StopIteration as stop:
             j["ik"] = stop.value or {}
         except Exception as e:     # a failed calculation is not a robot fault: the arm is not moving for it
@@ -827,5 +847,7 @@ class PaintProcess(Process):
             close_lead_mm=self._store["close_lead_mm"], io_mode=self._store["io_mode"],
             settings=dict(standoff=s.standoff_mm, fan=s.fan_width_mm, overlap=s.overlap, speed=s.speed_mm_s,
                           flow=s.flow_ml_min, film_um=round(s.wet_film_um(), 1)),
-            scans=[dict(name=x.get("name"), at=_scan_time(x.get("name") or ""), mesh=bool(x.get("mesh")))
+            scans=[dict(name=x.get("name"), at=_scan_time(x.get("name") or ""), mesh=bool(x.get("mesh")),
+                        **{k: x[k] for k in ("height_mm", "size_mm", "cloud_within_5mm_pct", "cloud_mesh_p95_mm",
+                                             "interrupted", "why", "need_stand", "icp_reasons") if k in x})
                    for x in store.list_scans(10) if x.get("model")]))

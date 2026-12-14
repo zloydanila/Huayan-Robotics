@@ -10,7 +10,7 @@
 
 <div class="rs-top">
   <span class="t">Rawshan · Фрезеровщик</span>
-  <span class="rs-tabs" id="tabs"><button data-tab="mill" class="on">Фрезеровка</button><button data-tab="ucs">Настройка UCS</button></span>
+  <span class="rs-tabs" id="tabs"><button data-tab="mill" class="on">Фрезеровка</button><button data-tab="ucs">Настройка UCS</button><button data-tab="surface">Поверхность Z</button></span>
   <span class="rs-tag hd" id="conn">—</span>
   <span class="rs-tag hd" id="runtag" style="display:none"></span>
   <span class="sp"></span>
@@ -29,6 +29,7 @@
 
     <div class="rs-box"><div class="h">UCS детали<span style="flex:1"></span>
       <button class="rs-b small ghost" data-tab="ucs">Настроить UCS…</button></div><div class="in">
+      <div class="rs-row"><button data-tab="surface" class="rs-b small">Поверхность Z</button><span id="sf-status"></span></div>
       <div id="ucs-info" class="rs-muted"></div>
       <div class="rs-row"><span class="rs-muted">Ноль программы:</span><b id="zero">—</b><span style="flex:1"></span>
         <button class="rs-b small" data-cmd="zero_here" id="zero-here">Ноль здесь</button>
@@ -128,10 +129,86 @@
         <button class="rs-b" id="wz-back">← Назад</button>
         <span style="flex:1"></span>
         <button class="rs-b primary" id="wz-take">Запомнить</button>
+        <button class="rs-b" data-tab="surface" id="sf-link">Поверхность Z →</button>
         <button class="rs-b" id="wz-next">Далее →</button>
       </div>
     </div>
     <div class="rs-box"><div class="h">Сообщения</div><div class="in log" id="log2"></div></div>
+  </div>
+
+  <div class="rs-col" id="col-surface">
+    <div class="rs-box">
+      <div class="h">Компенсация глубины<span style="flex:1"></span><span id="sf-file"></span></div>
+      <div class="in">
+        <div id="sf-modes">
+          <button data-sf="fast">Быстрый<small>Плоскость UCS · 3–4 точки</small></button>
+          <button data-sf="precise">Точный<small>Касания по сетке · 3×3 или 5×5</small></button>
+          <button data-sf="auto">Автоматический<small>Ferret + 4 касания · опытный</small></button>
+        </div>
+        <div id="sf-guide"></div>
+        <div class="rs-row" id="sf-links">
+          <button class="rs-b" data-tab="ucs">Настроить UCS</button>
+          <button class="rs-b" data-tab="mill">К программе →</button>
+        </div>
+        <div id="sf-work" hidden>
+          <div class="rs-row">
+            <span id="sf-meta"></span><span style="flex:1"></span>
+            <span class="rs-seg" id="sf-size"><button data-size="3">3 × 3</button><button data-size="5">5 × 5</button></span>
+            <button class="rs-b small" id="sf-reset">Начать заново</button>
+          </div>
+          <div class="sf-split">
+            <div>
+              <div id="sf-image" hidden>
+                <div id="sf-photo"><img id="sf-frame" alt="ИК-кадр Ferret"><i hidden></i></div>
+                <div class="rs-row">
+                  <select class="rs-inp" id="sf-corner" aria-label="Метка UCS"></select>
+                  <button class="rs-b primary" id="sf-anchor">Привязать кадр</button>
+                </div>
+              </div>
+              <div id="sf-map">
+                <canvas id="sf-canvas" width="720" height="440" aria-label="Высота в осях детали"></canvas>
+                <div class="sf-scale"><span id="sf-low"></span><i></i><span id="sf-high"></span></div>
+                <div id="sf-readout" class="rs-muted">Высоты от плоскости UCS в мм · серый — нет данных</div>
+              </div>
+              <div id="walk-list" hidden></div>
+            </div>
+            <div class="sf-panel">
+              <strong id="sf-title"></strong>
+              <div id="sf-progress"></div>
+              <div id="walk-plan" hidden>
+                <div class="rs-row"><label for="walk-height">Переход Z, мм</label>
+                  <input id="walk-height" type="number" class="rs-inp num" min="20" max="80" value="20" step="1">
+                  <button class="rs-b" id="walk-calc">Рассчитать обход</button></div>
+                <div class="rs-muted">Расчёт без движения. Перед запуском сверьте позиции в таблице.</div>
+              </div>
+              <div id="sf-info"></div>
+              <div id="walk-preview" hidden>
+                <p id="walk-summary"></p>
+                <button class="rs-b warn" id="walk-start">Запустить обход →</button>
+              </div>
+              <div id="sf-detail" hidden>
+                <canvas width="255" height="155" id="sf-loupe" aria-label="Уточнение метки"></canvas>
+                <div class="rs-muted">Нажмите на увеличенном фрагменте для точной наводки</div>
+              </div>
+              <div class="rs-row">
+                <button class="rs-b primary" id="sf-scan">Снять кадр</button>
+                <button class="rs-b primary" id="sf-touch">Записать касание</button>
+                <button class="rs-b" id="sf-undo">Отменить последнее</button>
+              </div>
+              <div id="sf-errors"></div>
+              <div id="sf-warning" role="status"></div>
+              <button class="rs-b small" id="sf-frame-choice" data-frame="1">Переключить джойстик на оси детали</button>
+              <div class="rs-row">
+                <button class="rs-b success" id="sf-apply">Применить карту Z</button>
+                <button class="rs-b primary" id="sf-done" data-tab="mill">К проверке пути →</button>
+              </div>
+            </div>
+          </div>
+          <div class="rs-muted">Карта действует до смены UCS, программы, нуля или отключения. В сохранённую UCS она не входит.</div>
+        </div>
+      </div>
+    </div>
+    <div class="rs-box"><div class="h">Сообщения</div><div class="in log" id="log3"></div></div>
   </div>
 
   <!-- ===== справа: координаты, джойстик, скорость ===== -->
@@ -146,7 +223,23 @@
       <div class="rs-muted" id="axes-note">«Деталь» — от нуля программы в осях UCS.</div>
     </div></div>
 
-    <div class="rs-box"><div class="h">Джойстик</div>
+    <div class="rs-box" id="walk-control" hidden>
+      <div class="h">Обход поверхности</div>
+      <div class="in">
+        <button class="rs-b danger" data-cmd="stop">Остановить обход</button>
+        <b id="walk-stage"></b>
+        <div id="walk-z"></div>
+        <div id="walk-hand">
+          <div class="walk-steps">
+            <span>От детали</span><button class="rs-b" data-dz="2">+2</button><button class="rs-b" data-dz=".5">+0,5</button><button class="rs-b" data-dz=".1">+0,1</button>
+            <span>К детали</span><button class="rs-b" data-dz="-2">−2</button><button class="rs-b" data-dz="-.5">−0,5</button><button class="rs-b" data-dz="-.1">−0,1</button>
+          </div>
+          <div class="rs-muted">Один клик — один шаг Z в мм. Контакт определяете вы. После подтверждения рука сразу отойдёт.</div>
+          <button class="rs-b primary big" id="walk-next">Касание → дальше</button>
+        </div>
+      </div>
+    </div>
+    <div class="rs-box" id="jog-box"><div class="h">Джойстик</div>
       <div class="rs-jogfoot top">
         <span class="rs-seg" id="frame"><button data-frame="0" class="on">оси базы</button><button data-frame="1">оси детали</button></span>
         <span class="rs-seg" id="jmode"><button data-jmode="hold" class="on">держать</button><button data-jmode="step">шаг</button></span>
@@ -172,7 +265,7 @@
       <div class="rs-jogfoot"><span class="rs-muted" id="jog-note">Держите кнопку — рука едет; отпустили — стоит.</span></div>
     </div>
 
-    <div class="rs-box"><div class="h">Скорость и ускорение</div><div class="in">
+    <div class="rs-box" id="speed-box"><div class="h">Скорость и ускорение</div><div class="in">
       <div class="rs-row" style="margin-top:0"><span class="rs-muted">Скорость, на ходу</span>
         <input type="range" id="ovr" min="1" max="100" value="30" style="flex:1"><b id="ovr-v">30%</b></div>
       <div class="rs-muted">Ползунок меняет скорость контроллера (override) сразу, в том числе во время программы.</div>

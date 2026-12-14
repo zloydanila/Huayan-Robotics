@@ -1,6 +1,6 @@
 """Thin, safety-conscious wrapper around vendor/elfin-sdk/CPS.py's CPSClient
 for the Elfin robot arm. First piece of rawshan/hw/arm/ (see project
-CLAUDE.md roadmap step 2) -- deliberately small: connect/bring-up, read TCP
+docs/architecture.md) -- deliberately small: connect/bring-up, read TCP
 pose, a bounded relative step along one TCP axis, and a stop. Scripts needing
 raw HRIF_* calls not wrapped here should still go through CPSClient directly
 (see vendor/elfin-sdk/CPS_API_REFERENCE.md) rather than extending this file
@@ -218,6 +218,11 @@ class ElfinArm:
         result = []
         self._check(self.cps.HRIF_ReadCurTCP(self.box_id, self.rbt_id, result), "ReadCurTCP")
         return tuple(float(v) for v in result[0:6])
+
+    def read_cur_ucs(self) -> tuple:
+        result = []
+        self._check(self.cps.HRIF_ReadCurUCS(self.box_id, self.rbt_id, result), "ReadCurUCS")
+        return tuple(float(v) for v in result[:6])
 
     def read_joint_limits(self) -> tuple:
         """(joint_min[6], joint_max[6]) in degrees, as set on the controller (HRIF_ReadMaxRange)."""

@@ -1,0 +1,30 @@
+# Rawshan · инструкции Codex
+
+Начинай с этого файла и `git status -sb`. Выбери одну строку ниже, открой профильную
+документацию и только нужные участки кода и тестов. При ответе ссылайся на нужный
+раздел. Если код изменился, сверь конкретный факт и поправь инструкцию. Не перечитывай
+проект, журнал, SDK или исследования целиком для восстановления контекста.
+
+| Задача | С чего начать | Где править |
+|---|---|---|
+| Что готово, что проверить дальше | [Состояние и результаты](docs/status.md) | [Журнал решений](PROJECT_LOG.md), искать по теме |
+| Архитектура, данные, новый процесс | [Дерево и правила слоёв](docs/architecture.md) | `rawshan/core/paths.py`, `rawshan/processes/registry.py` |
+| Панель станции, API | [Веб-панель](apps/web/README.md) | `apps/web/`, `rawshan/station/service.py` |
+| Покраска, карта слоя, движение | [Модель](rawshan/processes/paint/README.md) · [Интерфейс](docs/simulation.md#покраска-3d) | `apps/web/paint/`, `experiments/paint/`, `rawshan/processes/paint/` |
+| Скан детали, стол, качество сетки | [Скан объекта](docs/object_scan.md) | `rawshan/scan/object/` |
+| Фрезеровка, UCS, G-code | [Подход](rawshan/processes/milling/README.md) · [Карта Z](docs/milling_surface.md) | `apps/mill/` (8100), `rawshan/processes/milling/` |
+| Штукатурка и стена | [План слоя](rawshan/processes/plaster/README.md) · [Скан](rawshan/scan/README.md) | `rawshan/processes/plaster/`, `rawshan/scan/` |
+| Оборудование | [Рука](rawshan/hw/arm/README.md) · [Камера](rawshan/hw/camera/README.md) · [Привязка](docs/handeye.md) · [QuickLink](docs/quicklink.md) | `rawshan/hw/`, `rawshan/calib/`, [движение](rawshan/motion/README.md) |
+| Проверки | [Тесты по задаче](tests/README.md) · [Запуск Mac](docs/mac.md) · [Выезд](docs/robot_test_checklist.md) | `tests/`, `rawshan/station/sim/` |
+
+- Общайся по-русски. Рабочая ветка проекта на GitHub — `claude/rawshan-dev`.
+  Проверяй фактические ветку и адрес перед отправкой. В `master` без прямой просьбы не сливай.
+- По умолчанию работай в симуляторе. На Mac для покраски есть `./Paint-sim.command`.
+  Для стены используй `python apps/web/server.py --sim wall` в окружении проекта.
+  Сервер без `--sim` работает с оборудованием. Для испытаний на роботе нужно явное поручение.
+- Python 3.12. Windows использует включённую в Git `.venv` с патчами Ferret, Mac использует
+  локальную `.venv-mac`. Не перезаписывай калибровки и сканы. В связанном worktree
+  поставь путь текущего репозитория первым в `PYTHONPATH`.
+- Процессы независимы. Общая логика идёт в нижележащие слои. Проверка — `test_layers`.
+- После изменений обновляй профильный Markdown и при изменении статуса [сводку](docs/status.md).
+  Решения с причинами добавляй в конец `PROJECT_LOG.md`. Исторические замеры сохраняй.

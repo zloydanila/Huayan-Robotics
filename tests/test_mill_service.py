@@ -88,6 +88,55 @@ class MillServiceTest(unittest.TestCase):
         self.assertTrue(self.wait(lambda s: self.svc.machine.job is None))
         self.assertIn("внутренняя ошибка", stops)
 
+    def test_stop_interrupts_busy_worker_and_discards_queued_motion(self):
+        import threading
+        self.connect()
+        started, release = threading.Event(), threading.Event()
+        stopped = threading.Event()
+        old = self.arm.stop
+
+        def stop():
+            stopped.set()
+            old()
+
+        def busy(**kw):
+            started.set()
+            release.wait(3)
+
+        self.arm.stop = stop
+        self.svc.machine.start_check = busy
+        self.svc.command("check")
+        try:
+            self.assertTrue(started.wait(1))
+            self.svc.command("jog_step", dir="x+", dist=1)
+            self.svc.command("stop")
+            self.assertTrue(stopped.is_set())
+        finally:
+            release.set()
+        self.assertTrue(self.wait(lambda s: self.said(s, "СТОП")))
+        self.assertIsNone(self.arm.target)
+        self.assertFalse(self.svc._stopping.is_set())
+
+    def test_invalid_air_run_cannot_default_to_cutting(self):
+        from fastapi.testclient import TestClient
+        from apps.mill.server import create_app
+        commands = []
+        self.svc.command = lambda *a, **kw: commands.append((a, kw))
+        with TestClient(create_app(service=self.svc, pendant=False)) as client:
+            for body in ({}, {"lift": "10"}, {"lift": None}, {"lift": 10, "from_line": "bad"}):
+                self.assertEqual(client.post("/mill/api/cmd/run", json=body).status_code, 400)
+            self.assertFalse(commands)
+            self.assertEqual(client.post("/mill/api/cmd/run", json={"lift": 10}).status_code, 200)
+            self.assertEqual(commands, [(("run",), {"lift": 10})])
+
+    def test_shutdown_stops_arm(self):
+        self.connect()
+        called = []
+        self.arm.stop = lambda: called.append(True)
+        self.svc.shutdown()
+        self.assertTrue(called)
+        self.assertFalse(self.svc._thread.is_alive())
+
     @staticmethod
     def said(s, text):
         return any(text in m["text"] for m in s.get("messages", []))

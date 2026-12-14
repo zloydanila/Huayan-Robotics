@@ -138,8 +138,7 @@ def rasterize_heightmap(coords_2d_mm: np.ndarray, values_mm: np.ndarray,
     heightmap is a 2D array (NaN where no points fell in that cell) and
     extent is (u_min, u_max, v_min, v_max) in mm, for axis labelling.
 
-    Pure numpy (no scipy.stats.binned_statistic_2d -- not installed in this
-    project's venv, see CLAUDE.md's shared single-.venv note) -- groups
+    Pure numpy, independent of scipy.stats.binned_statistic_2d. Groups
     points by their flat cell index via np.argsort, then takes the median
     within each contiguous run. O(n log n), fine at the point counts this
     module deals with (single-digit millions at most).

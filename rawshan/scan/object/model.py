@@ -25,7 +25,7 @@ where it gives islands measured 1-3 cm too high: they passed for "part". And a t
 import numpy as np
 
 from rawshan.scan.object import table as TBL
-from rawshan.scan.object.geometry import transform, pixel_rays, rotation_deg
+from rawshan.scan.object.geometry import transform, pixel_rays, rotation_deg, sample_pixels
 from rawshan.scan.object.voxels import VoxelGrid, PART, TABLE
 
 TABLE_BAND_MM = 12.0         # this close to the table plane = the table (the table seen at an angle /
@@ -42,6 +42,8 @@ ICP_MAX_DIST_MM = 8.0
 ICP_MAX_SHIFT_MM = 8.0       # a correction bigger than this is not believed (keep the robot-pose placement)
 ICP_MAX_TURN_DEG = 2.0
 ICP_MIN_FITNESS = 0.3
+ICP_MIN_GAIN_MM = 0.15       # ignore subpixel improvements on already aligned frames
+ICP_MIN_GAIN_RATIO = 0.2     # improvement required relative to both initial error and motion
 GRID_MARGIN_MM = 450.0       # the grid reaches this far around the part (where the camera will be)
 
 
@@ -98,23 +100,57 @@ class ObjectModel:
     def _icp(self, part_pts):
         """Correction (4x4) of a frame's object points against the model, or identity with why not."""
         import open3d as o3d
-        info = dict(used=False, shift_mm=0.0, turn_deg=0.0, fitness=0.0)
+        info = dict(used=False, reason="few_points", shift_mm=0.0, turn_deg=0.0, fitness=0.0)
         target = self.part_pts()
         if len(target) < 3000 or len(part_pts) < 1000:
             return np.eye(4), info
         src = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(part_pts)).voxel_down_sample(ICP_VOXEL_MM)
         dst = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(target)).voxel_down_sample(ICP_VOXEL_MM)
         dst.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=3 * ICP_VOXEL_MM, max_nn=30))
-        reg = o3d.pipelines.registration.registration_icp(
-            src, dst, ICP_MAX_DIST_MM, np.eye(4), o3d.pipelines.registration.TransformationEstimationPointToPlane(),
-            o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=30))
+        registration = o3d.pipelines.registration
+        initial = registration.evaluate_registration(src, dst, ICP_MAX_DIST_MM)
+        if initial.fitness < ICP_MIN_FITNESS:
+            info.update(reason="overlap", fitness=round(float(initial.fitness), 3))
+            return np.eye(4), info
+        reg = registration.registration_icp(
+            src, dst, ICP_MAX_DIST_MM, np.eye(4), registration.TransformationEstimationPointToPlane(),
+            registration.ICPConvergenceCriteria(max_iteration=30))
         T = np.asarray(reg.transformation)
-        info.update(shift_mm=round(float(np.linalg.norm(T[:3, 3])), 2),
-                    turn_deg=round(rotation_deg(np.eye(3), T[:3, :3]), 2), fitness=round(float(reg.fitness), 3))
-        if reg.fitness >= ICP_MIN_FITNESS and info["shift_mm"] <= ICP_MAX_SHIFT_MM and info["turn_deg"] <= ICP_MAX_TURN_DEG:
-            info["used"] = True
-            return T, info
-        return np.eye(4), info
+        if not np.isfinite(T).all() or not np.isfinite(reg.fitness):
+            info.update(reason="invalid")
+            return np.eye(4), info
+        # A small translation at the base origin can still swing the observed wall several mm.
+        shift = float(np.linalg.norm(T[:3, 3]))
+        turn = rotation_deg(np.eye(3), T[:3, :3])
+        motion = float(np.linalg.norm(transform(T, part_pts) - part_pts, axis=1).max())
+        if not np.isfinite([shift, motion, turn]).all():
+            info.update(reason="invalid")
+            return np.eye(4), info
+        info.update(shift_mm=round(shift, 2), turn_deg=round(turn, 2), motion_mm=round(motion, 2),
+                    fitness=round(float(reg.fitness), 3))
+        if reg.fitness < ICP_MIN_FITNESS or max(shift, motion) > ICP_MAX_SHIFT_MM or turn > ICP_MAX_TURN_DEG:
+            info.update(reason="limits")
+            return np.eye(4), info
+
+        # Score BOTH placements against the original correspondences. Otherwise sliding along
+        # a flat top can win new matches while displacing a newly visible side of the part.
+        i, j = np.asarray(initial.correspondence_set).T
+        a, b, normals = np.asarray(src.points)[i], np.asarray(dst.points)[j], np.asarray(dst.normals)[j]
+
+        def error(points):
+            return float(np.median(np.abs(np.einsum("ij,ij->i", points - b, normals))))
+
+        before = error(a)
+        gain = before - error(transform(T, a))
+        if not np.isfinite(gain):
+            info.update(reason="invalid")
+            return np.eye(4), info
+        info.update(gain_mm=round(gain, 3))
+        if gain < max(ICP_MIN_GAIN_MM, ICP_MIN_GAIN_RATIO * max(before, motion)):
+            info.update(reason="weak_gain")
+            return np.eye(4), info
+        info.update(used=True, reason="accepted")
+        return T, info
 
     def integrate(self, T_base_depth, depth_mm, intr: dict, pts_cam_m, cols=None) -> dict:
         """One frame: depth image (raw, mm: free / empty space) + its processed cloud (camera frame, m: the
@@ -221,9 +257,7 @@ class ObjectModel:
         """Free space along rays that came back, 'looked at, nothing' along those that did not."""
         d = np.asarray(depth_mm, dtype=np.float64)
         dirs = pixel_rays(intr, nu, nv)
-        u = ((np.arange(nu) + 0.5) * intr["width"] / nu).astype(int)
-        v = ((np.arange(nv) + 0.5) * intr["height"] / nv).astype(int)
-        uu, vv = np.meshgrid(u, v)
+        uu, vv = sample_pixels(intr, nu, nv)
         z = d[np.clip(vv.reshape(-1), 0, d.shape[0] - 1), np.clip(uu.reshape(-1), 0, d.shape[1] - 1)]
         hit = (z >= self.min_range) & (z <= self.max_range)
         R, o = T[:3, :3], T[:3, 3]

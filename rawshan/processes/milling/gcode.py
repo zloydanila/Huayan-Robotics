@@ -181,7 +181,11 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
         words = _WORD.findall(line)
         rest = _WORD.sub("", line).strip()
         if rest:
-            prog.warnings.append((ln, f"не понял «{rest}» -- пропущено"))
+            prog.errors.append((ln, f"не удалось разобрать «{rest}»"))
+            continue
+        if not all(math.isfinite(float(num)) for _, num in words):
+            prog.errors.append((ln, "слишком большое число"))
+            continue
         vals, gs, ms = {}, [], []
         for letter, num in words:
             if letter == "G":
@@ -191,12 +195,17 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
             else:
                 vals[letter] = float(num)
         vals.pop("N", None)
+        if any(sum(k == axis for k, _ in words) > 1 for axis in "XYZ"):
+            prog.errors.append((ln, "повтор координаты в строке"))
+            continue
 
         n_err = len(prog.errors)
         try:
             new_motion = None
             dwell = False
             for g in gs:
+                if not math.isfinite(g * 10) or g * 10 != round(g * 10):
+                    raise GcodeError(f"G{g:g} не поддерживается")
                 gi = int(round(g * 10))               # 90.1 -> 901
                 if gi in (0, 10, 20, 30):
                     new_motion = gi // 10
@@ -227,6 +236,8 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
                 elif 382 <= gi <= 385:
                     prog.errors.append((ln, f"G{g:g} (щуп) не поддерживается"))
                 else:
+                    if gi in (100, 520, 680, 690, 920, 921, 922, 923) or any(k in vals for k in "XYZIJKR"):
+                        raise GcodeError(f"G{g:g} не поддерживается")
                     prog.warnings.append((ln, f"G{g:g} -- неизвестно, пропущено"))
             if len(prog.errors) > n_err:
                 continue                                   # an unsupported G on this line: do not move on it
@@ -260,7 +271,9 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
                 if ax in vals:
                     raise GcodeError(f"ось {ax} (поворотная) -- в 3-осевом режиме нельзя")
             if dwell:
-                prog.events.append(Event("dwell", float(vals.get("P", 0.0)), ln))
+                if vals.get("P", -1) < 0 or new_motion is not None or any(k in vals for k in "XYZ"):
+                    raise GcodeError("для G4 нужен P в секундах без перемещения")
+                prog.events.append(Event("dwell", vals["P"], ln))
                 continue
             if new_motion is not None:
                 motion = new_motion

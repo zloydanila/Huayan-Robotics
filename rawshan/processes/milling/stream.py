@@ -20,7 +20,8 @@ import numpy as np
 
 from rawshan.processes.milling import gcode as G
 from rawshan.processes.milling import ucs as U
-from rawshan.processes.milling.check import RUN_RAPID_MM_S, SAFE_ABOVE_MM, flange_pose
+from rawshan.processes.milling.check import RUN_RAPID_MM_S, approach, flange_pose, surface_points
+from rawshan.processes.milling.twist import CHORD_ERROR_MM
 
 ACC_MM_S2 = 1000.0          # на 100 мм/с² рука дёргается на коротких отрезках (проба 2026-12-03)
 BLEND_MM = 0.3              # скругление стыков; не больше 0,4 длины соседних команд
@@ -79,25 +80,31 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
     events = [e for e in prog.events if e.line >= from_line] if from_line else list(prog.events)
     z0 = np.asarray(zero, float) + [0.0, 0.0, lift_mm]
     rpy = tuple(rpy)
+    if lift_mm and moves and min(p[2] for m in moves for p in m.pts) + z0[2] <= 0:
+        raise RuntimeError("Прогон в воздухе задевает поверхность. Проверьте ноль и величину смещения")
 
-    def to_base(q):                                          # точка в UCS -> база, с поправкой поверхности
-        q = np.asarray(q, float)
-        if zcorr is not None:
-            q = q + [0.0, 0.0, zcorr(q[0], q[1])]
-        return U.from_ucs(ucs, q)
+    def corrected(p):
+        if zcorr is None:
+            return tuple(p)
+        return (p[0], p[1], p[2] + zcorr(z0[0] + p[0], z0[1] + p[1]))
 
-    def pose(p_prog):                                        # точка программы -> поза фланца в базе
-        base = to_base(z0 + np.asarray(p_prog, float))
+    def pose(p):  # already compensated, in program coordinates
+        base = U.from_ucs(ucs, z0 + p)
         return tuple(round(v, 4) for v in flange_pose((*base, *rpy), tcp))
 
+    curved = zcorr is not None and getattr(zcorr, "z4", None) != 0
+    if curved:
+        merge_tol = min(merge_tol, CHORD_ERROR_MM)
     cmds = []
     for m in moves:
         speed = rapid if m.kind == "rapid" else min(m.feed / 60.0, max_feed)
-        pts = [tuple(p) for p in m.pts]
+        pts = [corrected(p) for p in surface_points(m, z0, zcorr, initial=not from_line and m is moves[0])]
         if len(pts) < 2 or all(math.dist(pts[0], p) < 1e-6 for p in pts[1:]):
             continue
-        helix = m.arc and _helical(pts)
-        if m.arc and not helix and len(pts) >= 3:
+        # A warped circle is generally not a circle. Follow the parser's chord-toleranced
+        # polyline, without helix decimation. Untwisted parts retain native controller arcs.
+        helix = m.arc and not curved and _helical(pts)
+        if m.arc and not curved and not helix and len(pts) >= 3:
             for via, end, i0, i1 in _arc_pieces(pts):
                 seg = pts[i0:i1 + 1]
                 cmds.append(dict(kind="C", via=pose(via), to=pose(end), speed=speed, line=m.line,
@@ -106,29 +113,25 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
         last = pts[0]
         for i, p in enumerate(pts[1:], 1):                   # G0 / G1 (2 точки) и винтовые дуги (по точкам)
             end = i == len(pts) - 1
+            if math.dist(p, last) < 1e-6:
+                continue
             if not end and helix and math.dist(p, last) < HELIX_GAP_MM:
                 continue
-            cmds.append(dict(kind="L", to=pose(p), speed=speed, line=m.line, length=math.dist(last, p), prog=p,
+            cmds.append(dict(kind="L", to=pose(p), speed=speed, line=m.line, length=math.dist(last, p), prog=p, rapid=m.kind == "rapid",
                              frm=last))
             last = p
     if merge_tol > 0:
         cmds = _merge_lines(cmds, [e.line for e in events], merge_tol)
     if not cmds:
         return [], {}
-    # подход: вверх по Z UCS до безопасной высоты, над первой точкой, вниз к ней (первой командой программы)
-    top = max(p[2] for m in prog.moves for p in m.pts) + z0[2] + SAFE_ABOVE_MM
-    cur_u = U.to_ucs(ucs, current_tip[:3])
-    first_u = z0 + np.asarray(moves[0].pts[0], float)
-    safe = max(top, cur_u[2])
-    above_here = U.from_ucs(ucs, (cur_u[0], cur_u[1], safe))
-    above_first = to_base((first_u[0], first_u[1], safe))
-    start_tip = to_base(first_u)
     pre = []
-    for q, prev_q in ((above_here, current_tip[:3]), (above_first, above_here), (start_tip, above_first)):
-        if float(np.linalg.norm(np.subtract(q, prev_q))) < 0.01:     # уже там -- нулевую команду не шлём
-            continue
+    prev = current_tip[:3]
+    for label, q in approach(prog, ucs, z0, current_tip, zcorr, from_line):
         pre.append(dict(kind="L", to=tuple(round(v, 4) for v in flange_pose((*q, *rpy), tcp)),
-                        speed=rapid, line=0, length=float(np.linalg.norm(np.subtract(q, prev_q)))))
+                        speed=rapid, line=0, length=math.dist(q, prev), approach=label))
+        prev = q
+    if moves[0].kind == "rapid" and not from_line and cmds[0]["kind"] == "L":
+        cmds[0]["length"] = math.dist(flange_pose((*prev, *rpy), tcp)[:3], cmds[0]["to"][:3])
     if from_line and pre:                                    # спуск к месту остановки: там может быть материал
         cut = next((c["speed"] for c in cmds if c["speed"] != rapid), None)
         pre[-1]["speed"] = min(rapid, cut) if cut else rapid
@@ -158,16 +161,51 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
         if text is None:
             continue
         k = next((i for i, c in enumerate(cmds) if c["line"] >= e.line), None)
-        if k is not None and k not in pauses:
-            pauses[k] = text
+        if k is not None:
+            pauses[k] = (pauses[k] + " · " if k in pauses else "") + text
     # скругление стыков: 0 -- в конце, перед паузой, на очень коротких командах
     for i, c in enumerate(cmds):
         nxt = cmds[i + 1] if i + 1 < len(cmds) else None
-        if nxt is None or (i + 1) in pauses:
+        if c.get("approach") or nxt is None or (i + 1) in pauses or nxt.get("dwell_s"):
             c["radius"] = 0.0
         else:
             c["radius"] = round(min(blend, 0.4 * c["length"], 0.4 * nxt["length"]), 3)
     return cmds, pauses
+
+
+def verify_target(arm, cmd):
+    """Do not cross the workpiece or descend until the previous waypoint is confirmed."""
+    actual = arm.read_tcp_pose().as_tuple()
+    err = math.dist(actual[:3], cmd["to"][:3])
+    turn = U.axis_angle_deg(actual, cmd["to"])
+    if not np.isfinite(actual).all() or err > 0.5 or turn > 0.1:
+        raise RuntimeError(f"Этап «{cmd['approach']}» не подтверждён ({err:.2f} мм, {turn:.2f}°). Переход отменён")
+
+
+def queue_ready(s, arm, idle, now):
+    if not s.get("await_pose"):
+        return True
+    if not idle or now - s["t_last"] < 0.5:
+        return False
+    verify_target(arm, s["cmds"][s["sent"] - 1])
+    s.pop("await_pose")
+    return True
+
+
+def dwell_ready(s, cmd, idle, sent0, now):
+    if not cmd.get("dwell_s"):
+        return True
+    if not idle or s["sent"] != sent0 or now - s["t_last"] < 0.5:
+        return False
+    if s.get("dwell_until") is None:
+        dwell = float(cmd["dwell_s"])
+        s.update(dwell_until=now + dwell, prompt=f"пауза {dwell:g} с (G4)")
+        return False
+    if now < s["dwell_until"]:
+        return False
+    s.update(dwell_until=None, prompt="")
+    cmd.pop("dwell_s")
+    return True
 
 
 def _helical(pts):
@@ -213,6 +251,7 @@ def _merge_lines(cmds, event_lines, tol=MERGE_TOL_MM, max_pts=MERGE_MAX_PTS):
 
     for c in cmds:
         ok = (c["kind"] == "L" and bool(run) and c["speed"] == run[0]["speed"] and len(run) < max_pts
+              and not c.get("rapid") and not run[0].get("rapid")
               and not any(run[-1]["line"] < e <= c["line"] for e in event_lines))
         if ok:
             a = run[0]["frm"]

@@ -1,7 +1,9 @@
 """Web server without the robot: command whitelist, argument filtering, path safety (~5 s)."""
 import os
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -39,10 +41,12 @@ class ServerApi(unittest.TestCase):
             self.assertEqual(self.c.get(f"/rawshan/api/fill?run={bad}&layer=5").status_code, 404, bad)
 
     def test_fill_rejects_odd_layer(self):
-        runs = [d for d in os.listdir(server.RUNS_DIR) if server.RUN_NAME_RE.match(d)] if os.path.isdir(server.RUNS_DIR) else []
-        if not runs:
-            self.skipTest("no saved scans on this machine")
-        self.assertEqual(self.c.get(f"/rawshan/api/fill?run={runs[0]}&layer=7").status_code, 400)
+        # Validation needs a run directory, but should reject 7 mm before reading any scan.
+        from apps.web.routes import plaster
+        run = "20261214_120000"
+        with tempfile.TemporaryDirectory() as root, patch.object(plaster, "RUNS_DIR", root):
+            os.mkdir(os.path.join(root, run))
+            self.assertEqual(self.c.get(f"/rawshan/api/fill?run={run}&layer=7").status_code, 400)
 
     def test_wall_ids_are_checked(self):
         self.assertEqual(self.c.get("/rawshan/api/walls/..%5C..%5Cx").status_code, 400)

@@ -4,7 +4,7 @@ __pycache__/
 *.egg-info/
 # NOTE: .venv/ is intentionally NOT ignored -- it's the single shared
 # environment for the whole repo and is checked into git on purpose
-# (patched pyorbbecsdk2 DLLs live inside it; see CLAUDE.md).
+# (patched pyorbbecsdk2 DLLs live inside it; see docs/architecture.md).
 # Except pyvenv.cfg: it holds this computer's absolute Python path and is
 # written per machine by setup_venv.ps1 (Rawshan.cmd runs it automatically).
 .venv/pyvenv.cfg

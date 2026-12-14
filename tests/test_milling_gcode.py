@@ -97,6 +97,13 @@ class Problems(unittest.TestCase):
             self.assertIn(bit, texts)
         self.assertEqual([ln for ln, _ in p.errors], [1, 2, 3, 4, 5, 6])
 
+    def test_bad_motion_does_not_fall_back_to_modal_g0(self):
+        for line in ("G92 Z0", "G52 X1", "G0.01 X2", "G4 P-1", "G4 P1 X2", "X1 X2", "Z--3", "X#1"):
+            with self.subTest(line=line):
+                program = G.parse("G0 Z5\n" + line)
+                self.assertFalse(program.ok)
+                self.assertEqual(len(program.moves), 1)
+
     def test_harmless_and_unknown(self):
         p = G.parse("G54 G40 G49 G80 G94 G64 G43 H1\nT1 M6\nM8\nG0 X1\nM9\nM5\nG12\nM99\nG0 X2\nM30\nG0 X99")
         self.assertTrue(p.ok, p.errors)

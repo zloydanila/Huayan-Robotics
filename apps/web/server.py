@@ -262,6 +262,9 @@ def create_app(controller: str, with_robot: bool = True, sim: str = "") -> FastA
     _plaster_routes.register(app, _json)
     from apps.web.routes import milling as _milling_routes
     _milling_routes.register(app, _json)
+    if sim:
+        from apps.web.routes import paint_sim
+        paint_sim.register(app)
 
     @app.get("/rawshan/api/objects")
     async def api_objects():
@@ -364,6 +367,8 @@ def create_app(controller: str, with_robot: bool = True, sim: str = "") -> FastA
                                  headers={"Cache-Control": "no-store"})
 
     async def proxy(request: Request, upstream_path: str) -> Response:
+        if sim:  # Never forward missing simulation assets or unknown API paths to the controller.
+            return Response(status_code=404)
         client: httpx.AsyncClient = request.app.state.client
         headers = {k: v for k, v in request.headers.items() if k.lower() not in _SKIP_HEADERS}
         try:
@@ -420,7 +425,7 @@ SIM_PAGE = """<!DOCTYPE html>
   <div class="tile"><span>Готовность</span></div>
   <div class="tile"><span>HRApp</span></div>
   <div class="tile"><span>Движение</span></div>
-  <div class="tile"><span>Симуляция</span></div>
+  <a class="tile" href="/rawshan/paint/?scene=__SCENE__" style="color:#67e0ce">Покраска 3D</a>
 </div><div class="sim-badge">СИМУЛЯЦИЯ: сцена «__SCENE__», робота и камеры нет</div></div>
 __PANEL__
 </body></html>

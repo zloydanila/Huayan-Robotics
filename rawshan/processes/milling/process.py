@@ -19,7 +19,6 @@ import numpy as np
 from rawshan.core import paths as _paths
 from rawshan.processes.base import Process
 from rawshan.processes.milling import check as C
-from rawshan.processes.milling import gcode as G
 from rawshan.processes.milling import programs as P
 from rawshan.processes.milling import stream as S
 from rawshan.processes.milling import ucs as U
@@ -60,6 +59,7 @@ class MillingProcess(Process):
     def __init__(self, station):
         super().__init__(station)
         self.points = [None, None, None]      # tool tip, base mm
+        self._touch_rpy = [None] * 3
         self.ucs = None                       # [x, y, z, rx, ry, rz]
         self.ucs_name = ""
         self.zero = [0.0, 0.0, 0.0]           # program zero in the UCS
@@ -123,6 +123,8 @@ class MillingProcess(Process):
         for k in ("tcp_at", "tcp_rms_mm"):
             self._store.pop(k, None)
         self._save_store()
+        self.ucs, self.ucs_name = None, ""
+        self.points, self._touch_rpy = [None] * 3, [None] * 3
         self._changed()
         self.st._msg(f"Фрезеровка: длина инструмента {length:.1f} мм" +
                      (" -- точки UCS снимите заново" if any(self.points) else ""))
@@ -132,7 +134,14 @@ class MillingProcess(Process):
         if n not in (1, 2, 3):
             raise RuntimeError("точка 1, 2 или 3")
         self._need_arm()
-        tip = self._tip(self.st.arm.read_tcp_pose().as_tuple())
+        C.require_frame(self.st.arm)
+        pose = self.st.arm.read_tcp_pose().as_tuple()
+        tip = self._tip(pose)
+        self.ucs, self.ucs_name = None, ""
+        self._changed()
+        if n == 1:
+            self.points, self._touch_rpy = [None] * 3, [None] * 3
+        self._touch_rpy[n - 1] = pose[3:6]
         self.points[n - 1] = [round(v, 3) for v in tip]
         self.st._msg(f"UCS: точка {n} = ({tip[0]:.1f}, {tip[1]:.1f}, {tip[2]:.1f}) мм")
 
@@ -143,10 +152,15 @@ class MillingProcess(Process):
             u = U.from_3_points(*self.points)
         except U.UcsError as e:
             raise RuntimeError(str(e))
-        flipped = False
-        pose = getattr(self.st, "_last_pose", None)
-        if pose is not None:          # Z out of the material, towards the tool (the flange's Z points into it)
-            u, flipped = U.face_tool(u, U.rot(*pose[3:6])[:, 2])
+        if any(r is None for r in self._touch_rpy):
+            raise RuntimeError("Снимите все три точки заново")
+        for rpy in self._touch_rpy:
+            axis = U.rot(*rpy)[:, 2]
+            if abs(float(U.rot(*u[3:6])[:, 2] @ axis)) < np.cos(np.radians(C.TILT_MAX_DEG)):
+                raise RuntimeError("Ось инструмента не согласуется с нормалью детали")
+            if float(axis @ U.rot(*self._touch_rpy[0])[:, 2]) <= 0:
+                raise RuntimeError("Направление инструмента изменилось между касаниями")
+        u, flipped = U.face_tool(u, U.rot(*self._touch_rpy[0])[:, 2])
         self.ucs, self.ucs_name, self.zero = [round(v, 4) for v in u], "", [0.0, 0.0, 0.0]
         self._changed()
         p2, p3 = U.to_ucs(u, self.points[1]), U.to_ucs(u, self.points[2])
@@ -163,7 +177,8 @@ class MillingProcess(Process):
             raise RuntimeError("имя UCS: буквы, цифры, пробел, _ - (до 40)")
         if self.ucs is None:
             raise RuntimeError("UCS не задан")
-        self._store["ucs"][name] = dict(pose=self.ucs, points=self.points, zero=self.zero,
+        self._store["ucs"][name] = dict(pose=self.ucs, points=list(self.points), zero=self.zero, tcp_mm=self.tcp_offset,
+                                        touch_rpy=list(self._touch_rpy),
                                         created=time.strftime("%Y-%m-%d %H:%M"))
         self._save_store()
         self.ucs_name = name
@@ -174,6 +189,9 @@ class MillingProcess(Process):
         d = self._store["ucs"].get(name)
         if d is None:
             raise RuntimeError(f"нет UCS «{name}»")
+        if d.get("fixed_rpy") or d.get("tcp_mm", self.tcp_offset) != self.tcp_offset:
+            raise RuntimeError("UCS сохранена для другой панели или другого инструмента")
+        self._touch_rpy = list(d.get("touch_rpy", [None] * 3))
         self.ucs, self.ucs_name = list(d["pose"]), str(name)
         self.points = [list(p) if p else None for p in d.get("points", [None] * 3)]
         self.zero = list(d.get("zero", [0.0, 0.0, 0.0]))
@@ -221,8 +239,9 @@ class MillingProcess(Process):
         if not self.program:
             raise RuntimeError("откройте программу")
         self._need_arm()
+        self._changed()
         try:
-            prog = G.parse(P.load_text(self.program))
+            prog, digest = P.parse_saved(self.program)
         except P.ProgramError as e:
             raise RuntimeError(str(e))
         if not prog.ok:
@@ -233,12 +252,14 @@ class MillingProcess(Process):
         arm = self.st.arm
         pose = arm.read_tcp_pose().as_tuple()
         rpy = C.tool_rpy(self.ucs, pose[3:6])
-        route, marks, step = C.program_route(prog, self.ucs, self.zero, rpy)
+        C.require_frame(arm)
+        C.require_orientation(pose, rpy)
+        route, marks, step = C.checked_route(prog, self.ucs, self.zero, rpy, self._tip(pose))
         tcp = self._tcp()
         start = (*self._tip(pose), *pose[3:6])
         job = route_check(route, lambda p, seed: arm.inverse_kin(p, seed, tcp), start, arm.read_joint_pose(),
                           self.st._joint_limits, self.st._joint_vmax, self.st._space, step_mm=step)
-        self._job = dict(job=job, marks=marks, done=0, total=0, t0=time.monotonic(), program=self.program,
+        self._job = dict(job=job, digest=digest, marks=marks, done=0, total=0, t0=time.monotonic(), program=self.program,
                          points=len(route))
         self.check = None
         self.st._msg(f"Проверяю «{self.program}»: {len(route)} точек, шаг {step:.0f} мм, через кинематику "
@@ -272,20 +293,35 @@ class MillingProcess(Process):
         self._need_arm()
         if self.st._scan is not None:
             raise RuntimeError("рука занята")
-        prog = G.parse(P.load_text(self.program))
+        try:
+            prog, digest = P.parse_saved(self.program)
+        except P.ProgramError as e:
+            raise RuntimeError(str(e)) from e
+        if digest != c["digest"]:
+            self._changed()
+            raise RuntimeError("Файл программы изменён. Нажмите «Проверить» заново")
         if not prog.ok:
             raise RuntimeError("в программе ошибки")
         arm = self.st.arm
         pose = arm.read_tcp_pose().as_tuple()
         rpy = C.tool_rpy(self.ucs, pose[3:6])
+        C.require_frame(arm)
+        C.require_orientation(pose, rpy)
         cmds, pauses = S.build(prog, self.ucs, self.zero, rpy, self.tcp_offset, self._tip(pose), lift)
         if not cmds:
             raise RuntimeError("в программе нет перемещений")
-        if not self.st._long_move_ok("mill", cmds[1]["to"], "к началу программы"):
+        far = max((c["to"] for c in cmds[:3] if c.get("approach")),
+                  key=lambda p: np.linalg.norm(np.subtract(p[:3], pose[:3])), default=cmds[0]["to"])
+        if not self.st._long_move_ok("mill", far, "к началу программы"):
             return
+        C.check_entry(arm, pose, cmds, self.st._joint_limits, self.st._joint_vmax, self.st._space,
+                      self.st._stop.is_set)
         self.st.heartbeat()
         arm.stop()
         arm.wait_until_ready()
+        if self.st._stop.is_set():
+            return
+        S.verify_target(arm, dict(to=pose, approach="исходная поза"))
         self._set_override(self._speed_pct)
         seed = list(arm.read_joint_pose()) if hasattr(arm, "read_joint_pose") else [0.0] * 6
         self.st._scan = dict(kind="mill", phase="stream", cmds=cmds, pauses=pauses, asked=set(), sent=0, cur=0,
@@ -335,6 +371,8 @@ class MillingProcess(Process):
             s["cur"] = s["sent"]
         if s["held"] or s["paused"]:
             return False
+        if not S.queue_ready(s, arm, idle, now):
+            return False
         if self._ovr_pending is not None and idle:
             self._set_override(self._ovr_pending)
         limit = next((k for k in sorted(s["pauses"]) if k >= s["sent"] and k not in s["asked"]), n)
@@ -342,9 +380,12 @@ class MillingProcess(Process):
             s.update(paused=True, pause_k=limit, prompt=s["pauses"][limit])
             self.st._msg(s["pauses"][limit], "warn")
             return False
+        sent0 = s["sent"]
         while s["sent"] < limit and s["sent"] - s["cur"] < self.STREAM_AHEAD:
             k = s["sent"]
             c = cmds[k]
+            if self.st._stop.is_set() or not S.dwell_ready(s, c, idle, sent0, now):
+                return False
             if c["kind"] == "C":
                 start = cmds[k - 1]["to"] if k > 0 else s["start_pose"]
                 ret = arm.queue_arc(start, c["via"], c["to"], c["speed"], S.ACC_MM_S2, c["radius"], k + 1)
@@ -356,7 +397,10 @@ class MillingProcess(Process):
                     raise RuntimeError(f"контроллер не принял команду {k + 1} (строка {c['line']}): код {ret} "
                                        f"{arm.error_text(ret)}")
                 break
-            s.update(rej_since=None, sent=k + 1, t_last=now)
+            s.update(rej_since=None, sent=k + 1, t_last=time.monotonic())
+            if c.get("approach"):
+                s["await_pose"] = True
+                return False
         return s["sent"] >= n and idle and now - s["t_last"] > 0.5
 
     _speed_pct = 30
@@ -434,7 +478,7 @@ class MillingProcess(Process):
             if st != "ok" and len(marks) < MAX_MARKS:
                 marks.append([*p, st, line])
         unchecked = len(j["marks"]) - len(sts)
-        self.check = dict(program=j["program"], worst=rep["worst"], counts=counts, issues=rep["issues"][:12],
+        self.check = dict(program=j["program"], digest=j["digest"], worst=rep["worst"], counts=counts, issues=rep["issues"][:12],
                           n_issues=len(rep["issues"]), marks=marks, calls=rep.get("calls", 0),
                           seconds=round(time.monotonic() - j["t0"], 1), unchecked=max(0, unchecked))
         text = {"ok": "все точки в порядке", "warn": f"жёлтых {counts['warn']} (близко к пределу)",
