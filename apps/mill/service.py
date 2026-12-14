@@ -204,7 +204,9 @@ class MillService:
             else:
                 self.arm.set_speed_along_axis(axis, sign * sp, runtime_s=JOG_WATCHDOG_S)
         except ElfinError as e:
-            if "code=20018" in str(e):        # рука ещё тормозит после прошлого отпускания -- следующий тик пройдёт
+            # 20018 -- рука ещё тормозит после прошлого отпускания; 49606 -- ещё едет (шаг или доворот ориентации):
+            # следующий тик пройдёт, когда она встанет
+            if "code=20018" in str(e) or "code=49606" in str(e):
                 return
             raise
 

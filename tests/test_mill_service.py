@@ -121,6 +121,24 @@ class MillServiceTest(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertFalse(self.said(self.svc.snapshot(), "Ошибка робота"))
 
+    def test_hold_jog_while_the_arm_is_still_moving(self):
+        from apps.mill.service import ElfinError
+        self.connect()
+        real, calls = self.arm.set_speed_along_axis, []
+
+        def moving(*a, **kw):                                      # первый тик -- рука ещё доезжает шаг / доворот
+            calls.append(1)
+            if len(calls) == 1:
+                raise ElfinError("SpeedL failed: code=49606 (Command not allowed in Robot Moving state)")
+            return real(*a, **kw)
+        self.arm.set_speed_along_axis = moving
+        self.svc.command("jog", dir="x+", speed=10, frame=0)
+        self.svc.command("jog", dir="x+", speed=10, frame=0)
+        self.assertTrue(self.wait(lambda s: len(calls) >= 2))
+        self.svc.command("jog_stop")
+        time.sleep(0.2)
+        self.assertFalse(self.said(self.svc.snapshot(), "Ошибка робота"))
+
     def test_limits_are_stored(self):
         self.svc.command("limits", feed=12, rapid=40, acc=800)
         self.assertTrue(self.wait(lambda s: s["machine"]["limits"]["feed"] == 12))
