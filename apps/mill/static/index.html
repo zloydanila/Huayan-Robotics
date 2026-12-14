@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rawshan · Фрезеровщик</title>
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="/mill/static/mill.css">
 </head>
 <body class="rs-ui">
@@ -48,6 +49,9 @@
       <div class="rs-row" style="margin-top:0">
         <label class="rs-b primary">Открыть G-code…<input type="file" id="file" accept=".nc,.gcode,.ngc,.tap,.txt,.cnc" hidden></label>
         <select class="rs-inp" id="prog-list"><option value="">— загруженные ранее —</option></select>
+        <button class="rs-b" id="material-open" disabled title="Рассчитать форму заготовки по G-code без движения робота">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 2 2 7v10l10 5 10-5V7L12 2ZM2 7l10 5 10-5M12 12v10M7 5l10 5"/></svg>
+          Снятие материала · 3D</button>
       </div>
       <div id="prog-sum" class="rs-muted">Программа не открыта</div>
       <div id="view" class="view"></div>
@@ -321,6 +325,7 @@
   </div>
 </div>
 
-<script src="/mill/static/mill.js?v=ferret2"></script>
+<iframe title="Снятие материала в 3D" id="material-frame" hidden style="position:fixed;inset:auto 0 0;width:100%;border:0;z-index:8;height:calc(100% - 54px)"></iframe>
+<script src="/mill/static/mill.js?v=stock1"></script>
 </body>
 </html>

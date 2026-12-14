@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rawshan · Снятие материала</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="material.css?v=1">
+</head>
+<body>
+<header>
+  <div class="brand"><svg viewBox="0 0 24 24"><path d="m2 8 10-5 10 5-10 5zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>Снятие материала</div>
+  <span id="fileName"></span><span class="badge">Симуляция</span>
+  <button id="save" title="Сохранить текущий ракурс" disabled><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>PNG</button>
+  <button id="close" title="Вернуться в панель (Esc)" hidden>Закрыть ×</button>
+</header>
+<main>
+ <section class="work">
+  <div id="viewport">
+   <div id="scene"></div>
+   <div id="tipMark" hidden></div>
+   <div class="views group">
+    <button id="oblique" class="selected"><svg viewBox="0 0 24 24"><path d="M12 2 2 7v10l10 5 10-5V7L12 2ZM2 7l10 5 10-5M12 12v10"/></svg>3D</button>
+    <button id="topView"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM8 8h8v8H8z"/></svg>Сверху</button>
+   </div>
+   <div class="group mode">
+    <button id="wood" class="selected">Дерево</button><button id="heat">Глубина</button>
+   </div>
+   <div class="tools group">
+    <button id="plus" aria-label="Приблизить">+</button><button id="minus" aria-label="Отдалить">−</button>
+    <button id="fit" title="Вписать целиком" aria-label="Вписать целиком"><svg viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></button>
+   </div>
+   <div class="legend" id="legend" hidden><span>0</span><i></i><span id="range"></span></div>
+   <div id="coords">X — &nbsp; Y — &nbsp; Z —</div>
+   <div id="scale"></div>
+   <div id="loading" role="status">Строим поверхность…</div>
+  </div>
+  <div class="timeline">
+    <div><button id="play" title="Показать ход обработки по строкам" disabled>▶ Показать ход</button>
+     <input type="range" min="0" max="1" value="1" id="position" aria-label="Ход обработки по строкам">
+     <button id="end" title="Показать готовую деталь">Итог</button>
+     <label>Строка <input id="line" type="number" min="0" step="1" value="0"> <span id="lines"></span></label>
+    </div>
+    <small id="gesture">Левая кнопка — вращение · правая — сдвиг · колесо — масштаб · двойной клик — деталь крупно</small>
+  </div>
+ </section>
+ <aside>
+  <section class="result">
+   <h2>Результат <span id="pct">—</span></h2>
+   <div class="stats">
+    <div><small>Макс. глубина</small><strong id="depth">—</strong></div>
+    <div><small>Снято</small><strong id="volume">—</strong></div>
+    <div><small>Ширина следа¹</small><b id="groove">—</b></div>
+    <div><small>Площадь реза</small><b id="area">—</b></div>
+   </div>
+   <div id="warnings" role="status"></div>
+  </section>
+  <form id="parameters">
+   <section>
+    <h2>Фреза <small id="source"></small></h2>
+    <select id="kind" aria-label="Тип фрезы"><option value="v">V-гравёр</option><option value="flat">Концевая плоская</option><option value="ball">Сферическая</option></select>
+    <div class="fields">
+     <label>Ø фрезы, мм<input id="diameter" type="number" value="3.175" min="0.01" max="200" step="any" required></label>
+     <label class="v">Угол, °<input id="angle" type="number" value="30" min="1" max="179" step="any" required></label>
+     <label class="v">Ø кончика<input id="tip" type="number" value="0.1" min="0" max="50" step="any" required></label>
+    </div>
+   </section>
+   <section>
+    <h2>Заготовка <button type="button" class="link" id="a4">А4 ↗</button></h2>
+    <div class="fields">
+     <label>X, мм<input id="width" type="number" value="210" min="1" max="10000" required step="any"></label>
+     <label>Y, мм<input id="height" type="number" value="297" min="1" max="10000" required step="any"></label>
+     <label>Толщина<input id="thickness" type="number" value="12" min="0.01" max="1000" required step="any"></label>
+    </div>
+    <details id="offsets">
+     <summary>Ноль XY от левого нижнего угла</summary>
+     <div class="fields two">
+      <label>X, мм<input id="originX" type="number" value="0" min="-10000" max="10000" step="any" required></label>
+      <label>Y, мм<input id="originY" type="number" value="0" min="-10000" max="10000" step="any" required></label>
+     </div>
+    </details>
+    <label class="quality">Детализация<select id="pitch">
+      <option value="0.2">Быстро · 0,20 мм</option><option value="0.075" selected>Точно · 0,075 мм</option><option value="0.04">Максимум · от 0,04 мм</option>
+    </select></label>
+    <button type="submit" class="primary" id="apply" disabled>Пересчитать</button>
+    <small id="resolution"></small>
+   </section>
+  </form>
+  <footer>¹ Наибольшая ширина одного следа. Расчёт по G-code для плоской заготовки с Z0 на поверхности. Без карты Z, кинематики, биения и сколов. Проверьте параметры фрезы и размеры.</footer>
+ </aside>
+</main>
+<script src="/mill/shared/vendor/three/three.min.js"></script>
+<script src="/mill/shared/vendor/three/OrbitControls.js"></script>
+<script src="material-view.js?v=1"></script>
+<script src="material.js?v=1"></script>
+</body>
+</html>

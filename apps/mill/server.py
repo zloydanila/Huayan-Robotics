@@ -197,6 +197,15 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
         return {"ok": True}
  
     # --- программы G-code (без робота) -----------------------------------------
+    @app.get("/mill/api/material")
+    async def api_material(name: str, digest: str):
+        def read():
+            return JSONResponse(P.material_program(name, P.load_text(name), digest), headers=NO_STORE)
+        try:
+            return await asyncio.to_thread(read)
+        except (P.ProgramError, OSError, ValueError) as e:
+            return _err(e)
+
     @app.get("/mill/api/programs")
     async def api_programs():
         return JSONResponse(await asyncio.to_thread(P.listing), headers=NO_STORE)
