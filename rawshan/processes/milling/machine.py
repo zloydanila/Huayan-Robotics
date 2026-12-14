@@ -34,6 +34,7 @@ from rawshan.processes.milling import stream as S
 from rawshan.processes.milling import twist as T
 from rawshan.processes.milling.surface import Survey
 from rawshan.processes.milling.guided import Guide
+from rawshan.processes.milling.setup_walk import SetupGuide
 from rawshan.processes.milling import ucs as U
 
 CHECK_CALLS_PER_TICK = 400          # расчётов кинематики за такт -- не больше, и не дольше CHECK_TICK_BUDGET_S
@@ -55,6 +56,8 @@ _UCS_NAME = re.compile(r"^[\w\- .Ѐ-ӿ]{1,40}$")
 
 # команды страницы и их аргументы (сервер пропускает только эти)
 COMMANDS = {
+    "surface_setup_start": {"rev", "owner", "kind", "size", "clearance"},
+    "surface_setup": {"rev", "kind", "size", "clearance"},
     "surface_plan": {"rev", "clearance"},
     "surface_start": {"rev", "owner"},
     "surface_step": {"rev", "owner", "step"},
@@ -309,11 +312,12 @@ class Machine:
                 raise RuntimeError("Дождитесь конца проверки или остановки")
             if kw.pop("rev", None) != self.surface_rev:
                 raise RuntimeError("Карта уже изменилась. Проверьте текущий шаг")
-            if name != "surface_mode" and self.survey is None:
-                raise RuntimeError("Сначала выберите режим карты")
-            if name in ("surface_step", "surface_next", "surface_start") and not self.guide:
-                raise RuntimeError("Сначала рассчитайте маршрут")
-            if name not in ("surface_step", "surface_next", "surface_start"):
+            if name in ("surface_step", "surface_next", "surface_start", "surface_setup_start"):
+                if not self.guide:
+                    raise RuntimeError("Сначала рассчитайте маршрут")
+            else:
+                if name not in ("surface_mode", "surface_setup") and self.survey is None:
+                    raise RuntimeError("Сначала выберите режим карты")
                 self.guide = None
             getattr(self, name)(**kw)
             self.surface_rev += 1
@@ -468,11 +472,24 @@ class Machine:
         if not self.arm.is_motion_done():
             raise RuntimeError("Дождитесь остановки руки")
         pose = self._read_pose()
-        z = -self._cutter_dir(pose[3:6])
+        axes = self._part_axes(pose)
+        z = axes["rot"][:, 2]
         if not np.isfinite(z).all():
             raise RuntimeError("Некорректная ось фрезы. Задайте три касания вручную и посчитайте UCS")
         if self.ucs is not None and float(z @ U.rot(*self.ucs[3:6])[:, 2]) < math.cos(math.radians(2)):
             raise RuntimeError("Ось расходится с текущей UCS. Проверьте угол и касания")
+        self.part_axes = axes
+        kind = axes["kind"]
+        self.msg("Оси детали взяты по фрезе: " +
+                 ("стена -- X вдоль стены вправо, Y вверх по стене, Z от стены" if kind == "wall" else
+                  "стол -- X и Y как у базы, Z вверх от детали") +
+                 ". Джойстик в «осях детали»: Z− -- к детали, Z+ -- от неё. Фрезу больше не поворачивайте")
+        if not self.tool_axis_verified:
+            self.msg("Ось фрезы не взята по касаниям: «Подвезти к точке» недоступно. Снимите три точки вручную и "
+                     "нажмите «Посчитать UCS» -- ось возьмётся по поверхности, дальше подвоз заработает", "warn")
+
+    def _part_axes(self, pose):
+        z = -self._cutter_dir(pose[3:6])
         up = np.array([0.0, 0.0, 1.0])
         if abs(float(z @ up)) < math.cos(math.radians(45.0)):
             kind = "wall"
@@ -482,14 +499,7 @@ class Machine:
             x = np.array([1.0, 0.0, 0.0]) - z * float(z[0])
         x = x / np.linalg.norm(x)
         y = np.cross(z, x)
-        self.part_axes = dict(rot=np.column_stack([x, y, z]), rpy=[float(a) for a in pose[3:6]], kind=kind)
-        self.msg("Оси детали взяты по фрезе: " +
-                 ("стена -- X вдоль стены вправо, Y вверх по стене, Z от стены" if kind == "wall" else
-                  "стол -- X и Y как у базы, Z вверх от детали") +
-                 ". Джойстик в «осях детали»: Z− -- к детали, Z+ -- от неё. Фрезу больше не поворачивайте")
-        if not self.tool_axis_verified:
-            self.msg("Ось фрезы не взята по касаниям: «Подвезти к точке» недоступно. Снимите три точки вручную и "
-                     "нажмите «Посчитать UCS» -- ось возьмётся по поверхности, дальше подвоз заработает", "warn")
+        return dict(rot=np.column_stack([x, y, z]), rpy=[float(a) for a in pose[3:6]], kind=kind)
 
     def _targets_snapshot(self):
         try:
@@ -659,6 +669,9 @@ class Machine:
         if n == 1:  # starting another part must not inherit the previous far corner
             self.points, self.point_poses = [None] * 4, [None] * 4
             self._corners = None              # программу могли перезалить под тем же именем
+        self._record_point(n, pose)
+
+    def _record_point(self, n, pose):
         tip = self._tip(pose)
         self.points[n - 1] = [round(v, 3) for v in tip]
         self.point_poses[n - 1] = [round(v, 4) for v in pose]
@@ -788,10 +801,22 @@ class Machine:
     def guiding(self):
         return bool(self.guide and self.guide.active)
 
+    def surface_setup(self, kind="", size=None, clearance=None):
+        self.guide = SetupGuide(self, kind, size, clearance)
+
     def surface_plan(self, clearance=20):
         self.guide = Guide(self, clearance)
 
+    def surface_setup_start(self, owner=None, kind="", size=None, clearance=None):
+        g = self.guide
+        if not isinstance(g, SetupGuide) or (kind, size, clearance) != (g.axes["kind"], g.size, g.clearance):
+            raise RuntimeError("Настройки изменились. Пересчитайте маршрут UCS")
+        g.start_motion(self, owner)
+
     def surface_start(self, owner=None):
+        # A legacy surface tab must never confirm the first UCS contact.
+        if isinstance(self.guide, SetupGuide):
+            raise RuntimeError("Подтвердите точку 1 на вкладке настройки UCS")
         self.guide.start_motion(self, owner)
 
     def surface_step(self, owner=None, step=0):

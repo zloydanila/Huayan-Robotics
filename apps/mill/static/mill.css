@@ -210,3 +210,13 @@ body.tab-surface #col-surface { display: flex; grid-column: span 2; }
 @media (max-width:800px) { body.walking #col-right { order:-1; } }
 .wrist-report { margin: 8px 0; padding: 8px 10px; border-left: 3px solid #5ca3fe; background: #243247; line-height: 1.45; font-variant-numeric: tabular-nums; }
 .wrist-alt { color: #afdaff; margin: 6px 0; }
+
+/* Настройка UCS с подтверждением касаний */
+#setup-height { width:76px; }
+#setup-pane .wz-txt { line-height:1.45; }
+#setup-pane .wz-pic { text-align:center; }
+#setup-drawing svg { max-height:315px; }
+#setup-file { overflow-wrap:anywhere; margin-top:6px; }
+#setup-direction { white-space:pre-line; font-variant-numeric:tabular-nums; color:var(--text2); }
+#setup-progress { background:var(--green); }
+#setup-start { height:auto; min-height:40px; white-space:normal; }

@@ -29,7 +29,7 @@ from rawshan.processes.milling.machine import COMMANDS  # noqa: E402
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 SHARED = os.path.join(ROOT, "apps", "web", "static")       # gcode3d.js и three.js -- общие с панелью Rawshan
 PORT = 8100
-NAME_ARGS = {"program", "ucs", "mode"}         # текстовые аргументы: имя, не путь
+NAME_ARGS = {"program", "ucs", "mode", "kind"}         # текстовые аргументы: имя, не путь
 ALL_COMMANDS = {**COMMANDS, **SERVICE_COMMANDS}
 NO_STORE = {"Cache-Control": "no-store"}
 log = logging.getLogger("rawshan.mill.web")
@@ -155,7 +155,7 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
                     isinstance(v, str) and 0 < len(v) <= 120 for v in expected.values()):
                 return _err("Проверьте выбранную программу и режим")
         args = command_args(name, body)
-        if name in ("surface_plan", "surface_start", "surface_step", "surface_next") and (
+        if name in ("surface_setup", "surface_setup_start", "surface_plan", "surface_start", "surface_step", "surface_next") and (
                 set(body) != ALL_COMMANDS[name] or set(args) != ALL_COMMANDS[name]):
             return _err("Неполная команда обхода поверхности")
         # Не подставлять значения по умолчанию вместо испорченных полей.

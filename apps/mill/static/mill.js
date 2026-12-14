@@ -7,7 +7,9 @@
   var C = { green: "#4cc192", red: "#ff4066", orange: "#e6a23c" };
   var state = {}, lastRendered = 0, owner = window.crypto.getRandomValues(new Uint32Array(1))[0] || 1;
   function walkVisible() {
-    return tab === "surface" && !document.hidden && Date.now()-lastRendered < 1200 &&
+    var g = ((state.machine || {}).surface || {}).guide;
+    var visible = g && g.setup ? tab === "ucs" && setupAuto : tab === "surface";
+    return visible && !document.hidden && Date.now()-lastRendered < 1200 &&
       (!window.frameElement || window.frameElement.getClientRects().length > 0);
   }
   function stopWalk() {
@@ -57,7 +59,7 @@
   }
   function send(cmd, args) {
     if (cmd === "stop") stopJog(true);
-    if (!lastRendered && ["run", "check", "ucs_goto", "resume", "jog_step", "surface_start", "surface_next", "surface_step"].indexOf(cmd) >= 0) {
+    if (!lastRendered && ["run", "check", "ucs_goto", "resume", "jog_step", "surface_setup_start", "surface_start", "surface_next", "surface_step"].indexOf(cmd) >= 0) {
       cmdError("Нет актуального состояния робота. Дождитесь восстановления связи.");
       return;
     }
@@ -377,7 +379,10 @@
     var rt = $("runtag");
     if (run) { rt.style.display = ""; rt.className = "rs-tag " + (run.paused ? "warn" : "ok");
       rt.textContent = run.paused ? "пауза" : (run.what === "tilt" || run.what === "align") ? "поворот фрезы" : run.what === "goto" ? "подвоз к точке" : (run.lift ? "прогон в воздухе" : "работа"); }
-    else if (walking) { rt.style.display = ""; rt.className = "rs-tag hd"; rt.textContent = "обход Z"; }
+    else if (walking) {
+      rt.style.display = ""; rt.className = "rs-tag hd";
+      rt.textContent = m.surface.guide.setup && !m.surface.guide.setup.grid ? "обход UCS" : "обход Z";
+    }
     else if (chk) { rt.style.display = ""; rt.className = "rs-tag hd"; rt.textContent = "проверка " + chk.pct + "%"; }
     else if (s.jogging) { rt.style.display = ""; rt.className = "rs-tag hd"; rt.textContent = "джог"; }
     else rt.style.display = "none";
@@ -544,7 +549,7 @@
   } catch (e) { /* ничего */ }
   function wzMove(d) { setWz(wz + d); }
   function setTab(t) {
-    if (t !== "surface") stopWalk();
+    if (t !== tab) stopWalk();
     tab = t; save("mill.tab", t);
     document.body.classList.toggle("tab-ucs", t === "ucs");
     document.body.classList.toggle("tab-surface", t === "surface");
@@ -649,8 +654,129 @@
     5: ["Итог", ""]
   };
 
+  var setupAuto = false, setupRun = null, setupDone = null;
+  $("setup-manual").onclick = function () {
+    setupAuto = false;
+    setWz(1);
+  };
+  $("setup-auto").onclick = function () {
+    setupAuto = true;
+    wzTake = 0;
+    render(state);
+  };
+  ["setup-kind", "setup-size", "setup-height"].forEach(function (id) {
+    $(id).oninput = function () { setupDone = null; render(state); };
+  });
+  $("setup-plan").onclick = function () {
+    if (!$("setup-height").reportValidity()) return;
+    setupDone = null;
+    sfSend("setup", {kind:$("setup-kind").value, size:+$("setup-size").value, clearance:+$("setup-height").value});
+  };
+  $("setup-start").onclick = function () {
+    var g = state.machine.surface.guide;
+    if (!g || !g.setup || g.active || !walkVisible() || this.disabled) return;
+    if (window.confirm("Фреза касается точки 1, шпиндель выключен? Проверены направление отхода, вся область, крепёж, кабели и свободный путь руки? В зоне нет людей?\n" +
+        "Старт заменит текущую UCS и карту, запишет точку 1 и сразу запустит отход. После каждого подтверждения рука продолжит движение. Резка не запустится.")) {
+      walkMine = true;
+      sfSend("setup_start", {owner:owner, kind:$("setup-kind").value, size:+$("setup-size").value,
+        clearance:+$("setup-height").value});
+    }
+  };
+  $("setup-review").onclick = function () { setTab(setupDone.size ? "surface" : "mill"); };
+
+  function setupDrawing(a, count) {
+    var w = a.extent[0], h = a.extent[1], scale = Math.min(244/w, 210/h);
+    var dx = w*scale, dy = h*scale, x = 160-dx/2, y = 137+dy/2;
+    var nodes = [[0,0,1],[w,0,2],[w,h,4],[0,h,3]];
+    if (a.size) {
+      for (var j = 0; j < a.size; j++) for (var i = 0; i < a.size; i++) {
+        if ((!i || i === a.size-1) && (!j || j === a.size-1)) continue;
+        var col = j%2 ? a.size-1-i : i;
+        nodes.push([w*col/(a.size-1), h*(a.size-1-j)/(a.size-1), ""]);
+      }
+    }
+    var points = nodes.map(function (p) { return [x+p[0]*scale, y-p[1]*scale]; });
+    return '<svg viewBox="0 0 320 286" role="img" aria-label="Обход углов 1, 2, 4, 3 и узлов карты Z">' +
+      '<rect x="'+x+'" y="'+(y-dy)+'" width="'+dx+'" height="'+dy+'" fill="#182739" stroke="#546577"/>' +
+      '<polyline points="'+points.join(" ")+'" fill="none" stroke="#639cdc" stroke-width="2" stroke-dasharray="5 4"/>' +
+      '<g text-anchor="middle" fill="#c6d6e8" font-size="13"><text x="160" y="'+(y+32)+'">+X  '+fx(w)+' мм →</text>' +
+      '<text transform="translate('+(x-21)+' 137) rotate(-90)">+Y  '+fx(h)+' мм →</text>' +
+      points.map(function (p,i) {
+        var c = i<count ? "#4cc192" : i===count ? "#f5b345" : "#91b6e1";
+        return '<g transform="translate('+p.join(" ")+')"><circle r="'+(i<4 ? 12 : 6)+'" fill="'+c+'"/>' +
+          (i===count ? '<circle r="16" stroke="'+c+'" fill="none"/>' : "") +
+          '<text y="4" font-weight="bold" fill="#101a26">'+nodes[i][2]+'</text></g>';
+      }).join("") + '</g></svg>';
+  }
+
+  function renderSetup(m, free) {
+    var p = m.surface || {}, g = p.guide, a = g && g.setup, active = !!(a && g.active);
+    if (active) {
+      setupAuto = true;
+      setupRun = a;
+      $("setup-kind").value = a.kind;
+      $("setup-size").value = a.size;
+      $("setup-height").value = g.clearance;
+    } else if (setupRun) {
+      setupDone = !p.notice && m.ucs && (!setupRun.size || p.applicable) ? setupRun : null;
+      setupRun = null;
+    }
+    if (setupDone && (!m.ucs || m.program !== setupDone.program || (setupDone.size && !p.applicable && !p.ready))) setupDone = null;
+    $("setup-manual").disabled = $("setup-auto").disabled = !!(g && g.active);
+    $("setup-manual").classList.toggle("on", !setupAuto);
+    $("setup-auto").classList.toggle("on", setupAuto);
+    $("setup-classic").hidden = setupAuto;
+    $("setup-pane").hidden = !setupAuto;
+    if (!setupAuto) return false;
+    var kind = $("setup-kind").value, size = +$("setup-size").value, t = m.ucs_targets || {};
+    var match = a && a.kind === kind && a.size === size && g.clearance === +$("setup-height").value &&
+      a.program === m.program && a.digest === t.digest;
+    var issue = !m.tool_axis_verified ? "Сначала вручную снимите три точки и нажмите «Посчитать UCS». После смены крепления проверьте ось заново." :
+      !t.ok ? (t.reason || "Откройте G-code.") : !preview || preview.digest !== t.digest ? "Откройте актуальный G-code." : "";
+    var total = size ? size*size : 4, done = !!setupDone;
+    var count = active ? g.index+1 : done ? total : 0;
+    var desc = kind === "wall" ? "Стена · X вправо, Y вверх, отход к роботу." : "Пол или стол · X и Y по осям базы, отход вверх.";
+    $("setup-file").textContent = (m.program || "G-code не выбран") + " · " + total + (size ? " касаний" : " касания");
+    setHtml($("setup-drawing"), t.ok ? setupDrawing({extent:t.size,size:size},count) : "");
+    $("setup-progress").style.width = 100*count/total+"%";
+    $("setup-kind").disabled = $("setup-size").disabled = $("setup-height").disabled = active;
+    $("setup-plan").disabled = !free || !!issue;
+    $("setup-plan").hidden = active;
+    $("setup-plan").textContent = done ? "Новая настройка" : match ? "Пересчитать" : "Рассчитать от точки 1";
+    $("setup-start").hidden = active || !match;
+    $("setup-start").disabled = !free || !!issue || !match;
+    $("setup-review").hidden = !done;
+    $("setup-review").textContent = size ? "Проверить карту Z →" : "К проверке пути →";
+    $("setup-alert").textContent = p.notice || (!active && !done && issue) || "";
+    $("setup-title").textContent = active ? (count === total ? "Завершаю обход" :
+      (count < 4 ? "Угол UCS "+a.order[g.index] : "Сетка Z") + " · касание "+(count+1)+" из "+total) :
+      done ? "UCS готова" : match ? "Сверьте маршрут до старта" : "Точка 1 · левый нижний угол";
+    $("setup-hint").textContent = active ? (g.phase === "wait" ?
+      "Подведите выключенную фрезу кнопками Z справа. Подтвердите только реальное касание. Сразу начнётся отход." :
+      g.label + ". Оставайтесь на вкладке. Для отмены нажмите СТОП.") :
+      done ? (size ? "Сверьте высоты и отдельно примените карту Z." : "Ноль программы в точке 1. Проверьте путь перед запуском.") :
+      "Выключите шпиндель. Поставьте фрезу перпендикулярно поверхности в касание с точкой 1. Убедитесь, что весь прямоугольник с запасом 3 мм по X и Y помещается на детали. Если перепад от плоскости точки 1 неизвестен или превышает ±6 мм, используйте ручной режим.";
+    var direction = desc + "\nУглы 1 → 2 → 4 → 3" + (size ? ", затем ещё "+(total-4)+" точек сетки." : ".");
+    if (match) {
+      direction += "\nПервый отход по X / Y / Z базы, мм  " +
+        a.axes.map(function (r) { return fx(g.clearance*r[2],2); }).join(" / ") +
+        "\nОжидание на +"+g.wait_z+" мм от расчётной плоскости. Контакт определяете вы.";
+    }
+    if (active) {
+      var target = g.stops[g.index];
+      if (!a.grid && g.index === a.order.length) $("setup-title").textContent = "Отход и расчёт UCS";
+      if (target) direction += "\nЦель  X "+fx(target[1][0])+"   Y "+fx(target[1][1])+" мм";
+      walkControls(g, a.xyz, !!target && Math.abs(a.xyz[2]) <= 6 &&
+        Math.hypot(a.xyz[0]-target[1][0], a.xyz[1]-target[1][1]) <= .2);
+      $("walk-z").textContent = (a.grid ? "Z от UCS  " : "Z от плоскости точки 1  ") + fx(a.xyz[2],2)+" мм";
+    }
+    $("setup-direction").textContent = direction;
+    return true;
+  }
+
   function renderWizard(s, m, free) {
     if (tab !== "ucs") return;
+    if (renderSetup(m, free && !m.checking && !s.jogging)) return;
     var pts = m.points || [], have = pts.filter(Boolean).length;
     // точка запомнена -> дальше сам
     if (wzTake && pts[wzTake - 1] && m.touch_seq !== wzTakeKey) {
@@ -660,7 +786,7 @@
     // на «Итог»: UCS не из этих точек -- посчитать (один раз на набор точек)
     var have3 = !!(pts[0] && pts[1] && pts[2]);
     var stale = !ucsFromPoints(m) || (pts[3] ? !m.twist : !!m.twist);   // точку 4 сняли или забыли -- пересчитать
-    if (wz === 5 && have3 && stale && wzComputed !== ptsKey(m)) {
+    if (free && wz === 5 && have3 && stale && wzComputed !== ptsKey(m)) {
       wzComputed = ptsKey(m);
       send("tool_axis_from_points");               // ось фрезы -- по касаниям, затем UCS
     }
@@ -751,7 +877,7 @@
   };
   $("walk-start").onclick = function () {
     var p = state.machine.surface;
-    if (!p.guide || p.guide.active || !walkVisible()) return;
+    if (!p.guide || p.guide.setup || p.guide.active || !walkVisible()) return;
     if (window.confirm("Запустить автоматические перемещения? Проверьте весь маршрут, в том числе вылет камеры и фрезы. " +
         "Шпиндель выключен, в рабочей зоне нет людей и препятствий. Подтверждение касания запускает следующий переход.")) {
       walkMine = true;
@@ -764,7 +890,7 @@
   $("walk-next").onclick = function () { if (walkVisible()) sfSend("next", {owner:owner}); };
 
   function walkUi(p, raw, free, targetOk) {
-    var g = p.guide, active = !!(g && g.active), wait = active && g.phase === "wait";
+    var g = p.guide, active = !!(g && g.active);
     var canPlan = !p.image && !p.scanning && !p.error && !p.applicable && !p.ready && (p.mode === "precise" || p.views > 0);
     $("walk-plan").hidden = active || !canPlan;
     $("walk-calc").disabled = !free;
@@ -789,6 +915,11 @@
       ". Переход на Z от +"+g.clearance+" мм. Ожидание на +"+g.wait_z+" мм от плоскости UCS. Сверьте маршрут и свободное пространство.";
     $("walk-start").disabled = !free || +$("walk-height").value !== g.clearance;
     if (!active) return;
+    walkControls(g, raw, targetOk);
+  }
+
+  function walkControls(g, raw, targetOk) {
+    var wait = g.phase === "wait";
     $("walk-stage").textContent = walkMine ? g.label : "Обход запущен на другой странице";
     $("walk-z").textContent = "Z от UCS   "+fx(raw && raw[2],2)+" мм";
     $("walk-hand").hidden = !walkMine || (g.phase !== "wait" && !g.stepping);
@@ -905,6 +1036,7 @@
     if (!p) return;
     tag($("sf-status"), p.ready ? "ok" : "warn", sfNames[p.mode] + (p.ready ? "" : " · настройка"));
     if (tab !== "surface") return;
+    if (p.guide && p.guide.setup) p = Object.assign({}, p, {guide:null});
     var g = p.guide, active = !!(g && g.active);
     var auto = p.mode === "auto", ok = !!(m.ucs && m.program), work = ok && !!p.z;
     $("sf-file").textContent = m.program || "G-code не выбран";
