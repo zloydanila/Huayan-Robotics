@@ -56,3 +56,25 @@ class PlaneProbeTest(unittest.TestCase):
                 plane.report([(self.left, right)] * 5, self.geom)
             self.assertIn(message, output.getvalue())
             self.assertNotIn("Оценка Z в центре", output.getvalue())
+
+    def raw_pair(self, shift):
+        right = cv2.warpAffine(self.left, np.float32([[1, 0, -shift], [0, 1, -.31]]), (1280, 800))
+        return self.left[:, ::-1].tobytes(), right[:, ::-1].tobytes()
+
+    def test_raw_ferret_two_mirrored_channels(self):
+        pair = self.raw_pair(325.57)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            plane.report([pair]*5, self.geom, raw_ferret=True)
+        self.assertIn("Оценка Z в центре левого кадра 220.", out.getvalue())
+        # A reversed rig still fails the signed disparity check.
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "не выдана"):
+            plane.report([pair[::-1]]*5, self.geom, raw_ferret=True)
+
+    def test_handheld_sequence_is_not_a_stationary_plane(self):
+        shifts = [303.20, 325.57, 332.80, 333.94, 329.51, 328.93, 327.15, 324.45]
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaisesRegex(RuntimeError, "Размах Z"):
+            plane.report([self.raw_pair(d) for d in shifts], self.geom, raw_ferret=True)
+        self.assertIn("Пар принято 8/8", out.getvalue())
+        self.assertNotIn("Оценка Z в центре", out.getvalue())

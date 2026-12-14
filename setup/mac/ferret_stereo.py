@@ -92,7 +92,7 @@ def capture(ob, plane=None):
         raise RuntimeError("Мало различных пар ИК")
     print("Ferret STEREO FRAMES OK. Синхронизация и глубина ещё не проверены.")
     if plane:
-        plane.report(pairs, geom)
+        plane.report(pairs, geom, raw_ferret=True)
 
 
 def main():
