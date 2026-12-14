@@ -5,10 +5,11 @@ The subset a CAM post for a simple 3-axis mill (Grbl / "generic") writes:
   motion    G0 rapid, G1 line, G2 / G3 arc CW / CCW (I J K centre or R radius; helical: the third axis moves
             linearly along the arc), G4 dwell (P seconds)
   modes     G17 / G18 / G19 arc plane, G20 / G21 inch / mm, G90 / G91 absolute / incremental,
-            G90.1 / G91.1 absolute / incremental arc centre (incremental is the default), F feed (mm/min)
+            G90.1 / G91.1 absolute / incremental arc centre (incremental is the default), G80 cancel motion,
+            F feed (mm/min)
   machine   S speed, M3 / M4 / M5 spindle, M6 T tool change, M7 / M8 / M9 coolant, M0 / M1 pause,
             M2 / M30 end
-  harmless  G54 (our zero is the UCS zero), G40, G49, G80, G94, G61 / G64, G43 H (tool length is our TCP),
+  harmless  G54 (our zero is the UCS zero), G40, G49, G94, G61 / G64, G43 H (tool length is our TCP),
             N line numbers, ( ) and ; comments, % lines, lowercase, no spaces ("G1X10Y5F600")
 
 Everything that would move the tool in a way this subset does not model is an ERROR (the program is not
@@ -29,11 +30,12 @@ ARC_RADIUS_TOL_MM = 0.05      # start / end radius of an arc may differ this muc
 
 _WORD = re.compile(r"([A-Z])\s*([-+]?(?:\d+\.?\d*|\.\d+))")
 _PLANES = {17: ((0, 1, 2), "IJ"), 18: ((2, 0, 1), "KI"), 19: ((1, 2, 0), "JK")}   # (a, b, normal), centre letters
-_HARMLESS_G = {40, 49, 54, 61, 64, 80, 94}
+_HARMLESS_G = {40, 49, 54, 61, 64, 94}
 _ERROR_G = {28: "G28 (уезд «домой»)", 30: "G30 (уезд «домой»)", 41: "G41 (коррекция на радиус)",
             42: "G42 (коррекция на радиус)", 53: "G53 (машинные координаты)", 93: "G93 (подача в обратном времени)",
             55: "G55 (другой ноль)", 56: "G56 (другой ноль)", 57: "G57 (другой ноль)", 58: "G58 (другой ноль)",
-            59: "G59 (другой ноль)"}
+            59: "G59 (другой ноль)", 95: "G95 (подача на оборот)"}
+_MODAL_GROUPS = ({0, 1, 2, 3, 80}, {17, 18, 19}, {20, 21}, {90, 91}, {90.1, 91.1})
 
 
 class GcodeError(ValueError):
@@ -108,6 +110,8 @@ def _arc_points(s, e, centre, plane, cw, tol, line):
     sa, sb = s[a] - centre[a], s[b] - centre[b]
     ea, eb = e[a] - centre[a], e[b] - centre[b]
     r0, r1 = math.hypot(sa, sb), math.hypot(ea, eb)
+    if not math.isfinite(r0 + r1):
+        raise GcodeError("радиус дуги вне числового диапазона")
     if r0 < 1e-6:
         raise GcodeError("дуга нулевого радиуса")
     if abs(r0 - r1) > max(ARC_RADIUS_TOL_MM, 1e-3 * r0):
@@ -147,7 +151,7 @@ def _centre_from_r(s, e, radius, plane, cw):
     d = math.hypot(da, db)
     if d < 1e-9:
         raise GcodeError("дуга через R с совпадающими началом и концом (полный круг задают через I/J)")
-    if abs(radius) < d / 2 - ARC_RADIUS_TOL_MM:
+    if not radius or abs(radius) < d / 2 - ARC_RADIUS_TOL_MM:
         raise GcodeError(f"дуга: радиус R{abs(radius):.3f} меньше половины хорды {d / 2:.3f} мм")
     h = math.sqrt(max(radius * radius - (d / 2) ** 2, 0.0))
     ua, ub = da / d, db / d
@@ -168,6 +172,7 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
     motion, plane, scale, absolute, arc_abs, feed = None, 17, 1.0, True, False, None
     spindle_s, tool = None, 0             # modal: S and T stay set until changed ("S12000" then "M3" a line later)
     ended = False
+    implicit_z = pos[2] == 0
     src = text.splitlines()
     prog.lines = len(src)
     for ln, raw in enumerate(src, 1):
@@ -191,12 +196,23 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
             if letter == "G":
                 gs.append(float(num))
             elif letter == "M":
-                ms.append(int(float(num)))
+                ms.append(float(num))
             else:
                 vals[letter] = float(num)
         vals.pop("N", None)
-        if any(sum(k == axis for k, _ in words) > 1 for axis in "XYZ"):
-            prog.errors.append((ln, "повтор координаты в строке"))
+        letters = [k for k, _ in words if k in "XYZIJKRFPST"]
+        if len(set(letters)) != len(letters):
+            prog.errors.append((ln, "повтор координаты или параметра в строке"))
+            continue
+        if any(not m.is_integer() for m in ms):
+            prog.errors.append((ln, "дробная M-команда"))
+            continue
+        ms = [int(m) for m in ms]
+        if any(len(group.intersection(gs)) > 1 for group in _MODAL_GROUPS):
+            prog.errors.append((ln, "несовместимые G-команды в одной строке"))
+            continue
+        if len({3, 4, 5}.intersection(ms)) > 1:
+            prog.errors.append((ln, "несовместимые команды шпинделя"))
             continue
 
         n_err = len(prog.errors)
@@ -209,6 +225,8 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
                 gi = int(round(g * 10))               # 90.1 -> 901
                 if gi in (0, 10, 20, 30):
                     new_motion = gi // 10
+                elif gi == 800:
+                    motion = None
                 elif gi == 40:
                     dwell = True
                 elif gi in (170, 180, 190):
@@ -241,9 +259,15 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
                     prog.warnings.append((ln, f"G{g:g} -- неизвестно, пропущено"))
             if len(prog.errors) > n_err:
                 continue                                   # an unsupported G on this line: do not move on it
+            if any(not math.isfinite(vals[k] * scale) for k in "XYZIJKRF" if k in vals):
+                raise GcodeError("число вне диапазона после перевода в мм")
             if "S" in vals:
+                if vals["S"] < 0:
+                    raise GcodeError("отрицательные обороты S")
                 spindle_s = vals["S"]
             if "T" in vals:
+                if vals["T"] < 0 or not vals["T"].is_integer():
+                    raise GcodeError("номер инструмента T должен быть целым и неотрицательным")
                 tool = int(vals["T"])
             for m in ms:
                 if m in (3, 4):
@@ -267,9 +291,12 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
                 if vals["F"] <= 0:
                     raise GcodeError("подача F должна быть больше нуля")
                 feed = vals["F"] * scale
-            for ax in "ABC":
+            # X1e-3 otherwise becomes X1 followed by an ignored E-3.
+            if "E" in vals:
+                raise GcodeError("E не поддерживается. Укажите числа в десятичной записи")
+            for ax in "ABCUVW":
                 if ax in vals:
-                    raise GcodeError(f"ось {ax} (поворотная) -- в 3-осевом режиме нельзя")
+                    raise GcodeError(f"ось {ax} -- в 3-осевом режиме нельзя")
             if dwell:
                 if vals.get("P", -1) < 0 or new_motion is not None or any(k in vals for k in "XYZ"):
                     raise GcodeError("для G4 нужен P в секундах без перемещения")
@@ -279,7 +306,9 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
                 motion = new_motion
             has_xyz = any(k in vals for k in "XYZ")
             has_arc = any(k in vals for k in "IJKR")
-            if not has_xyz and not (has_arc and motion in (2, 3)):
+            if has_arc and motion not in (2, 3):
+                raise GcodeError("I/J/K/R допустимы только для дуги G2/G3")
+            if not has_xyz and not has_arc:
                 continue
             if motion is None:
                 raise GcodeError("координаты без G0/G1/G2/G3")
@@ -288,6 +317,19 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
                 if ax in vals:
                     v = vals[ax] * scale
                     end[i] = v if absolute else pos[i] + v
+            if not all(math.isfinite(v) for v in end) or not math.isfinite(math.dist(pos, end)):
+                raise GcodeError("перемещение вне числового диапазона")
+            if implicit_z and ("Z" in vals or motion != 0 or not absolute):
+                # Before the first explicit clearance, XY-only rapids have no taught
+                # height. Use the first absolute G0 Z for these positioning moves.
+                if absolute and motion == 0 and end[2] > 0 and prog.moves:
+                    for move in prog.moves:
+                        move.pts[-1] = (*move.pts[-1][:2], end[2])
+                    for prev, move in zip(prog.moves, prog.moves[1:]):
+                        move.pts[0] = prev.pts[-1]
+                    pos[2] = end[2]
+                    prog.warnings.append((ln, "начальные G0 без Z подняты на высоту первого G0 с Z"))
+                implicit_z = False
             if motion == 0:
                 prog.moves.append(Move("rapid", [tuple(pos), tuple(end)], 0.0, ln))
             else:
@@ -297,11 +339,17 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
                     prog.moves.append(Move("cut", [tuple(pos), tuple(end)], feed, ln))
                 else:
                     cw = motion == 2
+                    if any(k in vals and k not in _PLANES[plane][1] for k in "IJK"):
+                        raise GcodeError(f"координата центра вне плоскости G{plane}")
+                    if "R" in vals and any(k in vals for k in "IJK"):
+                        raise GcodeError("дуга задана одновременно через R и I/J/K")
                     if "R" in vals:
                         centre = _centre_from_r(pos, end, vals["R"] * scale, plane, cw)
                     else:
                         _axes, letters = _PLANES[plane]
                         (a, b, _n) = _axes
+                        if arc_abs and not all(k in vals for k in letters):
+                            raise GcodeError(f"G90.1 требует обе координаты центра {letters}")
                         if not any(k in vals for k in letters):
                             raise GcodeError(f"дуга без центра ({letters[0]}/{letters[1]}) и без R")
                         centre = list(pos)
@@ -311,7 +359,7 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
                     pts = _arc_points(pos, end, centre, plane, cw, arc_tol_mm, ln)
                     prog.moves.append(Move("cut", pts, feed, ln, arc=True))
             pos = end
-        except GcodeError as e:
+        except (OverflowError, ValueError) as e:
             prog.errors.append((ln, str(e)))
     return prog
 

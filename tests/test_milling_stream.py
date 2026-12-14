@@ -16,6 +16,43 @@ def build(text, tcp=(0, 0, 0), lift=0.0, here=(100.0, 50.0, 60.0)):
 
 
 class Build(unittest.TestCase):
+    def test_entry_clearance_matches_check_queue_and_servo_on_grid(self):
+        from rawshan.processes.milling import check, servo
+        from rawshan.processes.milling.surface import Grid
+        grid = Grid([0, 15, 30], [0, 10, 20], np.array([[0, .3, 0], [.3, 0, .3], [0, .3, 0]]))
+        here = (130., 65., 20.)
+        for first in ("G0 X25 Y20\nG0 Z6", "G0 X0 Y0 Z0\nG0 X25 Y20 Z6", "G0 X25 Y20 Z0"):
+            with self.subTest(first=first):
+                p = G.parse(first + "\nG1 Z-1 F120")
+                route, _, _ = check.checked_route(p, UCS, [0]*3, RPY, here, zcorr=grid)
+                cmds, pauses = S.build(p, UCS, [0]*3, RPY, [0]*3, here, zcorr=grid)
+                blocks = servo.chunks(cmds, pauses, (*here, *RPY), 500)
+                for pts in ([r[0] for r in route], [c["to"] for c in cmds],
+                            np.vstack([b["poses"] for b in blocks])):
+                    xyz = np.asarray([here, *(q[:3] for q in pts)])
+                    lateral = np.linalg.norm(np.diff(xyz[:, :2], axis=0), axis=1) > 1e-6
+                    self.assertTrue(lateral.any())
+                    self.assertGreaterEqual(xyz[1:, 2][lateral].min(), 25.)
+                    np.testing.assert_allclose(xyz[-1, :2], [125., 70.])
+
+    def test_rapid_cannot_plunge_or_traverse_on_the_surface(self):
+        from rawshan.processes.milling import check
+        for text, line, z in (("G0 X10 Y10 Z-1", 1, 0), ("G0 X5\nG0 Y25\nG1 Z-2 F100", 2, 0),
+                              ("G0 Z6\nG1 Z-2 F120\nG0 X25 Z6", 3, 0), ("G0 Z1\nG0 X20", 1, -2)):
+            with self.subTest(text=text):
+                p = G.parse(text)
+                args = (p, UCS, (0, 0, z), RPY)
+                with self.assertRaisesRegex(RuntimeError, f"Строка {line}"):
+                    check.checked_route(*args, (130, 50, 20))
+                with self.assertRaisesRegex(RuntimeError, f"Строка {line}"):
+                    S.build(*args, [0]*3, (130, 50, 20))
+
+    def test_resume_on_retract_does_not_reenter_the_cut(self):
+        p = G.parse("G0 Z6\nG1 Z-2 F120\nG1 X25\nG0 Z6\nG0 X35")
+        cmds, _ = S.build(p, UCS, [0]*3, RPY, [0]*3, (150, 70, 30), from_line=4)
+        self.assertGreaterEqual(min(c["to"][2] for c in cmds), 26)
+        self.assertEqual(cmds[-1]["to"][:3], (135, 50, 26))
+
     def test_lines_and_approach(self):
         cmds, pauses = build("G21 G90\nG0 Z5\nG0 X10 Y0\nG1 Z-1 F600\nG1 X40\nG0 Z5\nM30\n",
                              here=(130.0, 50.0, 60.0))                       # to the side, above the safe height

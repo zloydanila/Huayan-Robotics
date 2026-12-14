@@ -157,12 +157,15 @@ class MillServiceTest(unittest.TestCase):
         self.connect()
         stops = []
         real_stop = self.svc.machine.stop
-        self.svc.machine.stop = lambda reason="": (stops.append(reason), real_stop(reason))
+        def stop(reason="", **kw):
+            stops.append((reason, kw.get("remember", True)))
+            return real_stop(reason, **kw)
+        self.svc.machine.stop = stop
         self.svc.machine.job = dict(servo=None)          # «идёт программа», такт на ней сломается
         self.svc.heartbeat()
         self.assertTrue(self.wait(lambda s: self.said(s, "Внутренняя ошибка")))
         self.assertTrue(self.wait(lambda s: self.svc.machine.job is None))
-        self.assertIn("внутренняя ошибка", stops)
+        self.assertIn(("внутренняя ошибка", False), stops)
 
     def test_stop_interrupts_busy_worker_and_discards_queued_motion(self):
         import threading
@@ -246,6 +249,11 @@ class MillServiceTest(unittest.TestCase):
                               ("jog_step", dict(dir="x+", speed=10, frame=2, dist=1)),
                               ("surface_setup", dict(rev=1, size=3, clearance=20)),
                               ("surface_setup_start", dict(rev=1, owner=5)),
+                              ("surface_scan", dict(rev=1, marks=1)),
+                              ("surface_scan", dict(marks=True)),
+                              ("surface_anchor", dict(rev=1, n=1, u=55, v=12.4)),
+                              ("surface_anchor", dict(rev=1, pixels=[[10, 20], [20, 40]])),
+                              ("surface_apply", dict(rev=1, reset_z="1")),
                               ("ucs_goto", dict(n=1)), ("run", dict(lift=0, force=1)),
                               ("run", dict(lift=10, expected={"program": "stale.nc"})),
                               ("zero_here", dict(x=0, y=0)), ("speed", dict(pct=True))):

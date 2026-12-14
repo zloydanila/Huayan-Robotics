@@ -165,6 +165,18 @@ class MillingOnStation(unittest.TestCase):
         self.assertTrue(self.wait_run_done(), self.msgs())
         self.assertIn("Программа выполнена", self.msgs(6))
 
+    def test_cannot_move_while_waiting_for_spindle_and_continue(self):
+        self.checked("sp.nc")
+        self.run_cmd("mill_run", lift=0)
+        self.assertTrue(fakes.wait_for(lambda: (self.mill()["run"] or {}).get("paused"), 30, self.svc))
+        sent = len(self.arm.queued)
+        self.arm.p[0] += 2
+        self.run_cmd("mill_continue")
+        self.assertIsNone(self.mill()["run"])
+        self.assertIsNone(self.mill()["check"])
+        self.assertEqual(len(self.arm.queued), sent)
+        self.assertIn("не подтверждён", self.msgs())
+
     def test_arcs_go_as_movec_in_one_queue(self):
         self.checked("arc.nc")
         self.run_cmd("mill_run", lift=10)

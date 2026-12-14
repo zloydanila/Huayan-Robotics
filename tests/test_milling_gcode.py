@@ -17,6 +17,15 @@ def max_radius_error(pts, centre, r):
 
 
 class Lines(unittest.TestCase):
+    def test_leading_xy_uses_first_absolute_rapid_height_only(self):
+        p = G.parse("G0 X10\nY4\nZ6\nG1 Z-1 F120")
+        self.assertEqual(ends(p), [(10, 0, 6), (10, 4, 6), (10, 4, 6), (10, 4, -1)])
+        self.assertTrue(p.warnings)
+        for a, b in zip(p.moves, p.moves[1:]):
+            self.assertEqual(a.pts[-1], b.pts[0])
+        for text in ("G0 X10 Z0\nG0 Z6", "G0 X10\nG91 G0 Z6", "G0 X10\nG1 Z6 F200"):
+            self.assertEqual(ends(G.parse(text))[0], (10, 0, 0))
+
     def test_square(self):
         p = G.parse("G21 G90\nG0 Z5\nG0 X0 Y0\nG1 Z-1 F300\nG1 X50 F600\nY40\nX0\nY0\nG0 Z5\nM30")
         self.assertTrue(p.ok, p.errors)
@@ -90,6 +99,16 @@ class Arcs(unittest.TestCase):
 
 
 class Problems(unittest.TestCase):
+    def test_ambiguous_modal_commands_and_numeric_overflow(self):
+        for text in ("G91 G90 G1 X5 F20", "G0 G1 X2 F10", "G1 X1 F2 F32",
+                     "M3.9 S1000", "M3 M5", "T1.2", "S-10", "G95\nG1 X2 F120",
+                     "G1 X1 F120\nG80\nX5", "G2 X2 I1 R1 F100", "G90.1 G2 X2 I1 F100",
+                     "G20 G1 X" + "9"*308 + " F600", "G1 X1e-3 F100", "G1 X1 U20 F100",
+                     "G1 X1 R1 F100", "G17 G2 X2 I1 K4 F100", "G2 X.01 R0 F100"):
+            with self.subTest(text=text):
+                self.assertFalse(G.parse(text).ok)
+        self.assertTrue(G.parse("G1 X1 F120\nG80\nG0 X5").ok)
+
     def test_errors(self):
         p = G.parse("G1 X10\nG0 X0 A30\nG81 X1 Y1 Z-3 R1\nG41 X5\nG28\nG55")
         texts = " | ".join(t for _, t in p.errors)

@@ -621,6 +621,51 @@ class MachineTest(unittest.TestCase):
                 self.m.stop()
                 self.arm.queued.clear()
 
+    def test_refused_speed_does_not_start_queue(self):
+        from unittest.mock import patch
+        self.wall(0.)
+        with patch.object(self.m, "_set_override", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "не подтвердил скорость"):
+                self.m.run()
+        self.assertIsNone(self.m.job)
+        self.assertFalse(self.arm.queued)
+
+    def test_empty_queue_is_not_proof_of_arrival(self):
+        for at_end in (True, False):
+            with self.subTest(at_end=at_end):
+                self.wall(0.)
+                self.m.run()
+                job = self.m.job
+                sent = len(job["cmds"]) - (0 if at_end else 1)
+                job.update(sent=sent, t_last=-10)
+                self.m.tick()
+                self.assertIsNone(self.m.job)
+                self.assertIsNone(self.m.check)
+                self.assertIsNone(self.m.resume_at)
+                self.assertEqual(job["sent"], sent)
+                self.assertIn("не подтверждён", self.last(1))
+
+    def test_moved_during_spindle_pause_cannot_resume_queue(self):
+        self.wall(0.)
+        self.m.run()
+        self.m.job.update(paused=True, pause_k=0, sent=0)
+        self.arm.p[0] += 2
+        with self.assertRaisesRegex(RuntimeError, "не подтверждён"):
+            self.m.resume()
+        self.assertIsNone(self.m.job)
+        self.assertIsNone(self.m.check)
+        self.assertIsNone(self.m.resume_at)
+
+    def test_nonfinite_feedback_invalidates_queue_and_live_pose(self):
+        self.wall(0.)
+        self.m.run()
+        self.arm.p[2] = float("nan")
+        with self.assertRaisesRegex(RuntimeError, "некорректную позу"):
+            self.m.tick()
+        self.assertIsNone(self.m.job)
+        self.assertIsNone(self.m.check)
+        self.assertIsNone(self.m.snapshot()["live"])
+
     def test_wall_does_not_cross_after_a_failed_retract(self):
         self.wall()
         self.m.run()
@@ -695,6 +740,15 @@ class MachineTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "изменён"):
             self.m.run()
         self.assertIsNone(self.m.check)
+
+    def test_file_replaced_during_check_cannot_publish_old_result(self):
+        self.wall()
+        self.m.start_check()
+        P.save("sq.nc", ARCS)
+        self.m.tick()
+        self.assertIsNone(self.m._check_job)
+        self.assertIsNone(self.m.check)
+        self.assertIn("повторите проверку", self.last(1))
 
     def test_frame_change_after_check_is_blocked(self):
         self.wall()
