@@ -8,10 +8,20 @@
   const decode=s=>new Int16Array(Uint8Array.from(atob(s),x=>x.charCodeAt(0)).buffer);
   const dose=["#17283a","#2154ab","#31bed9","#5ce9b8","#ffdb76"];
   const diverge=["#ff6158","#ffc06a","#4de0b0","#38aff6","#4653d8"];
-  let data, target, relief, laid, frame, duration, current=0, mode="laid", running=false;
+  let data, target, relief, truth, check, laid, frame, duration, current=0, mode, running=false;
+  let choice="auto", viewer, three=true, tileIndex, request;
+  const labels=["Сканирование","Нанесение","Повторный скан","Коррекция"];
+  const press=(el,on)=>el.setAttribute("aria-pressed",String(on));
+  try{
+    viewer=new WallScene($("scene"),$("probe"));
+    viewer.init(canvas);
+  }catch(e){
+    console.warn(e);
+    viewer=null;three=false;$("robot").disabled=true;$("robot").textContent="3D недоступно";
+  }
   let table, min, max, probe=null, sequence=0, last=0, timer;
   function scale(){
-    const left=mode==="left", wall=mode==="relief";
+    const left=mode==="left"||mode==="check", wall=mode==="relief";
     min=left?-1:wall?-6:0;
     max=left?1:wall?6:Math.ceil(data.peak);
     const colors=left?diverge:wall?[...diverge].reverse():dose;
@@ -31,7 +41,8 @@
     if(probe===null)return;
     const i=probe;
     $("probe").textContent=target[i]===-32768?"Вне рабочей области":
-      "План  "+fmt(target[i]/100)+" мм\nНанесено  "+fmt(laid[i])+" мм\nОстаток  "+fmt(target[i]/100-laid[i])+" мм";
+      "Скан  "+fmt(relief[i]/100)+" мм\nПлан  "+fmt(target[i]/100)+" мм\nНанесено  "+fmt(laid[i])+
+      " мм\nЗамер  "+fmt(check[i]/100)+" мм\nОстаток  "+fmt(data.plane-truth[i]/100-laid[i])+" мм";
   }
   canvas.onpointermove=e=>{
     if(!data)return;
@@ -42,8 +53,8 @@
     probe=y*data.nx+x;
     const tip=$("probe");
     tip.hidden=false;
-    tip.style.left=Math.max(0,Math.min(box.width-175,e.clientX-box.left+12))+"px";
-    tip.style.top=Math.max(0,e.clientY-box.top-84)+"px";
+    tip.style.left=Math.max(0,Math.min(box.width-186,e.clientX-box.left+12))+"px";
+    tip.style.top=Math.max(0,e.clientY-box.top-110)+"px";
     showProbe();
   };
   canvas.onpointerleave=()=>{probe=null;$("probe").hidden=true;};
@@ -54,8 +65,12 @@
     current=Math.min(duration,Math.max(0,t));
     const {events,nx,ny,cell}=data;
     laid.fill(0);
-    let at=0, k=1, active, x, y, startX, startY;
-    for(const [end,x0,y0,x1,y1,mm,pass] of events){
+    let at=0,k=1,active,x,y,startX,startY,stage=0,capture=-1,seen=-1;
+    const done=current>=duration;
+    for(const [end,x0,y0,x1,y1,mm,pass,phase,tile] of events){
+      stage=phase;capture=tile;
+      if(tile>=0)seen=tile;
+      else if(phase===2&&pass===0&&at===data.stages[2])seen=-1;
       const frac=Math.min(1,Math.max(0,(current-at)/(end-at)));
       x=x0+(x1-x0)*frac;
       y=mm?(y0+y1)/2:y0+(y1-y0)*frac;
@@ -71,27 +86,35 @@
           }
         }
       }
-      if(end>=current)break;
+      if(end>current)break;
       at=end;
     }
+    const scanning=stage===0||stage===2;
+    const next=choice==="auto"?(done?"left":["relief","laid","check","left"][stage]):choice;
+    if(next!==mode){mode=next;scale();}
+    const reveal=scanning&&choice==="auto"&&!done;
     const pixels=new Uint32Array(frame.data.buffer), factor=1024/(max-min);
     let sum=0;
     for(let i=0;i<target.length;i++){
-      if(target[i]===-32768){pixels[i]=0xff57483b;continue;}
+      if(target[i]===-32768){pixels[i]=0;continue;}
       sum+=laid[i];
-      const v=mode==="left"?target[i]/100-laid[i]:mode==="laid"?laid[i]:mode==="relief"?relief[i]/100:target[i]/100;
+      if(reveal&&tileIndex[i]>seen){pixels[i]=0xff49382b;continue;}
+      const v=mode==="check"?check[i]/100:mode==="left"?data.plane-truth[i]/100-laid[i]:mode==="laid"?laid[i]:mode==="relief"?relief[i]/100:target[i]/100;
       pixels[i]=table[Math.min(1024,Math.max(0,Math.round((v-min)*factor)))];
     }
     map.putImageData(frame,0,0);
+    ctx.clearRect(0,0,canvas.width,canvas.height);
     ctx.save();ctx.translate(0,canvas.height);ctx.scale(cell,-cell);
     ctx.drawImage(buffer,0,0);
-    const done=current>=duration;
-    if(!done&&["laid","left"].includes(mode)){
+    if(!done&&capture>=0){
+      const [a,b,A,B]=data.tiles[capture];
+      ctx.strokeStyle="#acfcff";ctx.lineWidth=2;ctx.strokeRect(a,b,A-a,B-b);
+    }else if(!done&&!scanning&&["laid","left"].includes(mode)){
       ctx.strokeStyle="#fff";ctx.lineWidth=1.6;
       ctx.shadowColor="#102335";ctx.shadowBlur=6;
       ctx.beginPath();
       if(active){
-        const h=data.pitch/(2*cell);
+        const h=data.pitches[stage===3?1:0]/(2*cell);
         ctx.moveTo(x,y-h);ctx.lineTo(x,y+h);
       }else{
         ctx.setLineDash([3,3]);ctx.moveTo(startX,startY);ctx.lineTo(x,y);
@@ -100,16 +123,21 @@
       ctx.beginPath();ctx.arc(x,y,4.2,0,Math.PI*2);ctx.fillStyle="white";ctx.fill();
     }
     ctx.restore();
+    if(three)viewer.show(data,current,active&&!done,capture>=0&&!done,data.pitches[stage===3?1:0],truth,laid);
+    document.querySelectorAll("[data-step]").forEach(b=>press(b,!done&&Number(b.dataset.step)===stage));
+    press($("prior"),current===data.stages[3]&&mode==="left");
+    press($("final"),done&&mode==="left");
     $("volume").textContent=fmt(sum*cell*cell/1e6)+" л · план "+fmt(data.planned)+" л";
-    $("stage").textContent=done?"Итог":(active?"Нанесение":"Переезд")+" · "+k+" / "+data.passes;
+    const detail=scanning?(Math.max(0,seen+1)+" / "+data.tiles.length):active?(stage===1?k+" / "+data.passes:"добавление"):"переезд";
+    $("stage").textContent=done?"Итог":labels[stage]+" · "+detail;
     $("clock").textContent=time(current)+" / "+time(duration);
     $("timeline").value=current;
     showProbe();
   }
   function view(next){
-    mode=next;
-    document.querySelectorAll("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.mode===mode));
-    if(data){scale();draw(current);}
+    choice=next;mode=null;
+    document.querySelectorAll("[data-mode]").forEach(b=>press(b,b.dataset.mode===choice));
+    if(data)draw(current);
   }
   function stop(){
     cancelAnimationFrame(timer);running=false;$("play").textContent="▶ Пуск";
@@ -126,53 +154,124 @@
   function seek(t){
     if(!data)return;
     stop();
-    if(mode==="relief"||mode==="target")view("laid");
+
     draw(t);
   }
   $("play").onclick=()=>{
     if(!data)return;
     if(running){stop();return;}
-    seek(current>=duration?0:current);
+    if(current>=duration){current=0;view("auto");}
+    seek(current);
     running=true;last=performance.now();$("play").textContent="Ⅱ Пауза";
     timer=requestAnimationFrame(tick);
   };
-  $("reset").onclick=()=>seek(0);
+  function jump(t,layer){
+    if(!data)return;
+    stop();current=t;view(layer);
+  }
+  $("reset").onclick=()=>jump(0,"auto");
+  $("prior").onclick=()=>data&&jump(data.stages[3],"left");
+  $("final").onclick=()=>jump(duration,"left");
+  document.querySelectorAll("[data-step]").forEach(b=>b.onclick=()=>data&&jump(data.stages[Number(b.dataset.step)],"auto"));
+  function display(on){
+    three=on&&!!viewer;
+    $("wall").hidden=three;$("scene").hidden=$("home").hidden=!three;
+    $("probe").hidden=true;probe=null;
+    press($("robot"),three);press($("flat"),!three);
+    if(three)viewer.fit();
+    draw(current);
+  }
+  $("robot").onclick=()=>display(true);
+  $("flat").onclick=()=>display(false);
+  $("home").onclick=()=>viewer.home();
+  display(three);
   $("timeline").oninput=e=>seek(Number(e.target.value));
-  $("end").onclick=()=>{if(data){seek(duration);view("left");}};
+  $("end").onclick=$("final").onclick;
   $("pass").onclick=()=>{
     if(!data)return;
-    const e=data.events.find((row,i,a)=>row[0]>current+.001&&row[6]!==a[i+1]?.[6]);
-    seek(e?e[0]:duration);
+    const e=data.events.find((row,i,a)=>row[0]>current+.001&&row[6]>0&&row[6]!==a[i+1]?.[6]);
+    // Keep the last deposited band visible before the following scan starts.
+    seek(e&&e[0]<duration?e[0]-.000001:duration);
   };
   document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{stop();view(b.dataset.mode);});
   document.addEventListener("visibilitychange",()=>{if(document.hidden)stop();});
-  async function load(){
+  function ranking(d){
+    const root=$("ranking");
+    $("variants").hidden=d.scores.length===1;
+    root.replaceChildren();
+    function row(el,labels){
+      for(const value of labels){
+        const span=document.createElement("span");span.textContent=value;el.append(span);
+      }
+      root.append(el);
+    }
+    row(document.createElement("div"),["мм","мм/с","±0,5 мм","ход"]);
+    for(const s of [...d.scores].sort((a,b)=>b.within-a.within)){
+      const b=document.createElement("button");
+      press(b,s.width===d.selected.width&&s.speed===d.selected.speed);
+      row(b,[s.width,s.speed,fmt(s.within)+"%",time(s.seconds)]);
+      b.onclick=()=>{
+        const f=$("params").elements;
+        f.width.value=s.width;f.speed.value=s.speed;
+        load(false,d.scores);
+      };
+    }
+  }
+  function report(d){
+    const a=d.before,b=d.after,s=d.selected;
+    $("before").textContent=fmt(a.within)+"%";
+    $("percent").textContent=fmt(b.within)+"%";
+    $("extra").textContent=fmt(d.extra*1000,1)+" мл";
+    $("thin").textContent="Недобор "+fmt(a.missing,3)+" → "+fmt(b.missing,3)+" л";
+    $("thick").textContent="Избыток "+fmt(a.excess,3)+" → "+fmt(b.excess,3)+" л";
+    $("paramsNote").textContent=(d.scores.length>1?"Выбрано · ":"")+s.width+" мм · "+s.speed+" мм/с · шаг "+d.pitches[0]+" мм · "+d.strokes+" мазков";
+    $("errors").textContent="Камера · 2 × "+d.tiles.length+" кадров. Ошибка на 95% площади до "+fmt(d.scanError,3)+" мм при первом и "+fmt(d.rescanError,3)+" мм при повторном скане.";
+    $("result").textContent=fmt(d.area,3)+" м² · план "+fmt(d.planned,3)+" л · нанесено "+fmt(b.deposited,3)+" л. Отклонение на 95% площади до "+fmt(a.p95,3)+" → "+fmt(b.p95,3)+" мм. Движение и снимки "+time(duration)+", выдержка "+fmt(d.wait/60)+" мин. Пик скорости суставов "+fmt(d.jointLoad)+"% лимита.";
+    document.querySelector('[data-step="3"]').disabled=d.stages[3]===duration;
+    ranking(d);
+  }
+  async function load(auto=false,previous=null){
     stop();
+    request?.abort();request=new AbortController();
     const ticket=++sequence, form=new FormData($("params"));
-    const fraction=data?current/duration:.57;
-    const msg=$("loading");msg.hidden=false;msg.textContent="Строю карту стены…";
+    form.set("auto",String(auto));
+    const oldStage=data?data.stages.findLastIndex(t=>t<=current):0;
+    const fraction=data?(current-data.stages[oldStage])/((data.stages[oldStage+1]??duration)-data.stages[oldStage]||1):.28;
+    const msg=$("loading");msg.hidden=false;
+    msg.textContent=auto?"Сравниваю 9 вариантов по скану…":"Собираю сканы и рассчитываю движение…";
+    $("optimize").disabled=true;
     try{
-      const response=await fetch("/rawshan/api/plaster-sim?"+new URLSearchParams(form));
+      const response=await fetch("/rawshan/api/plaster-sim/cycle?"+new URLSearchParams(form),{signal:request.signal});
       if(!response.ok)throw Error();
       const d=await response.json();
       if(ticket!==sequence)return;
+      if(previous)d.scores=previous;
       data=d;
       duration=d.events.at(-1)[0];
-      target=decode(d.target); relief=decode(d.relief); laid=new Float32Array(target.length);
+      target=decode(d.target);relief=decode(d.relief);truth=decode(d.truth);check=decode(d.check);
+      laid=new Float32Array(target.length);
+      tileIndex=new Uint8Array(target.length).fill(255);
+      d.tiles.forEach(([x,y,X,Y],j)=>{
+        for(let v=y;v<Y;v++)for(let u=x;u<X;u++){
+          const i=v*d.nx+u;tileIndex[i]=Math.min(j,tileIndex[i]);
+        }
+      });
       buffer.width=d.nx;buffer.height=d.ny;
       frame=map.createImageData(d.nx,d.ny);
       $("timeline").max=duration;
-      $("plan").textContent=fmt(d.planned);
-      $("actual").textContent=fmt(d.deposited);
-      $("percent").textContent=fmt(d.within)+"%";
-      $("thin").textContent="Недобор "+fmt(d.missing,3)+" л";
-      $("thick").textContent="Избыток "+fmt(d.excess,3)+" л";
-      $("paramsNote").textContent=fmt(d.area,3)+" м² · шаг "+d.pitch+" мм · полос "+d.strokes;
-      $("result").textContent="На 95% площади отклонение до "+fmt(d.p95,3)+" мм. Время движения "+time(duration)+". Выдержка "+fmt(d.wait/60)+" мин.";
-      current=duration*fraction;
-      view(mode);msg.hidden=true;
-    }catch(e){if(ticket===sequence)msg.textContent="Не удалось пересчитать стену. Измените параметр или обновите страницу.";}
+      $("params").elements.width.value=d.selected.width;
+      $("params").elements.speed.value=d.selected.speed;
+      report(d);
+      if(auto)$("variants").open=true;
+      current=d.stages[oldStage]+fraction*((d.stages[oldStage+1]??duration)-d.stages[oldStage]);
+      view(choice);msg.hidden=true;
+    }catch(e){
+      if(ticket===sequence){
+        console.error(e);msg.textContent="Не удалось пересчитать стену. Измените параметр или обновите страницу.";
+      }
+    }finally{if(ticket===sequence)$("optimize").disabled=false;}
   }
-  $("params").onchange=load;
+  $("params").onchange=()=>load();
+  $("optimize").onclick=()=>load(true);
   load();
 })();

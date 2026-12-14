@@ -9,6 +9,7 @@
 | Задача | Маски для отдельных запусков |
 |---|---|
 | Покраска, карта, запись движений, проверки корпуса | `test_paint*.py`, `test_spray_path.py`, `test_elfin_kinematics.py` |
+| Штукатурка, сканы, автоподбор, кадры руки и коррекция | `test_plaster_cycle.py`, `test_material_sim.py` |
 | Скан детали и сетка | `test_object_scan.py` |
 | UCS, подход к стене, касания, остановка | `test_mill*.py`, `test_stops.py` |
 | Панель, режим симуляции, связи слоёв | `test_server_api.py`, `test_sim.py`, `test_layers.py` |

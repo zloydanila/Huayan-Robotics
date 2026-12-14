@@ -15,3 +15,21 @@
 #result{font-size:13px}
 @media(max-width:980px){.workspace{height:80dvh;min-height:565px}}
 @media(max-width:580px){.bar,.key{padding:9px;gap:5px}.bar .micro{display:none}.group button{font-size:12px;padding:7px}.workspace{min-height:510px}.controls button{font-size:12px}#stage,#volume{font-size:12px}}
+#scene,#scene canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+#scene{background:radial-gradient(ellipse at 50% 40%,#293c4b 0%,#101b28 80%)}
+#home{position:absolute;bottom:10px;right:10px;font-size:12px;background:#0d1620d9;color:#cadbea}
+#steps,#compare{display:flex;gap:6px;margin:0 0 12px}
+#steps button,#compare button{flex:1;background:#202e40;color:#bacade;font-size:13px;padding:7px 4px}
+#steps button[aria-pressed=true],#compare button[aria-pressed=true],#ranking button[aria-pressed=true]{background:#19423f;color:var(--accent)}
+#steps button:hover,#compare button:hover,#ranking button:hover{background:#324558}
+#compare{margin:12px 0 0}
+#thin,#thick,#errors{font-size:13px}
+#optimize{margin-top:12px;width:100%;font-size:13px;padding:10px}
+#variants{margin-top:12px}
+#ranking button,#ranking div{display:grid;grid-template-columns:repeat(4,1fr);font-size:12px;width:100%;padding:5px;text-align:right}
+#ranking div{color:var(--muted)}
+#loading{z-index:3;text-align:center;padding:15px}
+#wall{background:#354256}
+.bar{gap:6px}.bar .group{max-width:100%;overflow:auto}.bar .group button{padding:7px 9px}
+@media(max-width:980px){aside .summary{grid-column:1/-1}}
+@media(max-width:670px){#steps button{font-size:11px}#stage,#volume{font-size:11px}.bar .group button{font-size:11px;padding:6px}.workspace{min-height:570px}}
