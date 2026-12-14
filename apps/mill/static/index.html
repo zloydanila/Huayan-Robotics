@@ -32,8 +32,10 @@
       <div class="rs-row"><button data-tab="surface" class="rs-b small">Поверхность Z</button><span id="sf-status"></span></div>
       <div id="ucs-info" class="rs-muted"></div>
       <div class="rs-row"><span class="rs-muted">Ноль программы:</span><b id="zero">—</b><span style="flex:1"></span>
-        <button class="rs-b small" data-cmd="zero_here" id="zero-here">Ноль здесь</button>
-        <button class="rs-b small" data-cmd="zero_reset" id="zero-reset">Ноль = точка 1</button></div>
+        <button class="rs-b small" data-cmd="zero_reset" id="zero-reset">Ноль = точка 1</button>
+        <button class="rs-b small" data-cmd="zero_xy" id="zero-xy">XY здесь, Z по поверхности</button>
+        <button class="rs-b small ghost" id="zero-here">Задать XYZ…</button></div>
+      <div id="zero-note" class="rs-muted"></div>
       <div class="rs-row"><select class="rs-inp" id="ucs-list"><option value="">— сохранённые UCS —</option></select>
         <button class="rs-b small" id="ucs-load">Загрузить</button>
         <button class="rs-b small" id="ucs-del">Удалить</button></div>
@@ -288,6 +290,6 @@
   </div>
 </div>
 
-<script src="/mill/static/mill.js"></script>
+<script src="/mill/static/mill.js?v=zero2"></script>
 </body>
 </html>

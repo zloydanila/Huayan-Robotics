@@ -77,7 +77,7 @@ class MachineTest(unittest.TestCase):
         self.assertAlmostEqual(snap["ucs_points"][1][0], 100.0, places=3)
         self.arm.p[:3] = (60, 20, 5)
         self.m.tick()
-        self.m.command("zero_here")
+        self.m.command("zero_here", x=10, y=20, z=5)
         self.assertEqual([round(v, 3) for v in self.m.zero], [10.0, 20.0, 5.0])
         self.assertEqual([round(v, 2) for v in self.m.snapshot()["live"]["prog"]], [0.0, 0.0, 0.0])
         self.m.command("ucs_save", ucs="Стол 1")
@@ -86,6 +86,45 @@ class MachineTest(unittest.TestCase):
         self.assertEqual([round(v, 3) for v in self.m.zero], [10.0, 20.0, 5.0])
         self.m.command("ucs_delete", ucs="Стол 1")
         self.assertEqual(self.m.snapshot()["saved"], [])
+
+    def test_xy_zero_never_copies_clearance_or_previous_z(self):
+        self.teach()
+        self.arm.p[:3] = (55.541, 49.297, -2.347)
+        self.m.tick()
+        for args in ({}, dict(x=5.54, y=49.3, z=1.94)):
+            with self.assertRaisesRegex(RuntimeError, "Подтвердите"):
+                self.m.command("zero_here", **args)
+        self.assertEqual(self.m.zero, [0., 0., 0.])
+        self.m.command("zero_here", x=5.54, y=49.3, z=-2.35)
+        self.assertEqual(self.m.zero[2], -2.347)
+        self.arm.p[2] = 1.94
+        self.m.command("zero_xy")
+        self.assertEqual(self.m.zero, [5.541, 49.297, 0.])
+
+    def test_air_lift_must_clear_program_depth_including_offset(self):
+        self.teach()
+        self.m.zero = [0., 0., -2.347]
+        self.m.open_program("sq.nc")
+        self.m.start_check()
+        self.assertTrue(self.ticks(lambda: self.m.check is not None, 3))
+        self.assertAlmostEqual(self.m.check["min_z"], -3.347)
+        with self.assertRaisesRegex(RuntimeError, "достигает поверхности"):
+            self.m.command("run", lift=3, force=1)
+        self.assertIsNone(self.m.job)
+
+    def test_wall_offset_outside_rejected_before_check_or_run(self):
+        self.wall(0.)
+        self.m.zero = [5.541, 51., -2.347]
+        for mode in ("servo", "queue"):
+            self.m.command("mode", mode=mode)
+            with self.assertRaisesRegex(RuntimeError, "вне четырёх"):
+                self.m.command("run", lift=10)
+        with self.assertRaisesRegex(RuntimeError, "вне четырёх"):
+            self.m.command("check")
+        self.assertIsNone(self.m.check)
+        self.assertIsNone(self.m.job)
+        self.assertEqual(self.arm.queued, [])
+        self.assertEqual(self.arm.servo_log, [])
 
     def test_old_three_point_ucs_is_refused(self):
         self.m._store["ucs"]["старый"] = dict(pose=[0, 0, 0, 0, 0, 0], points=[None] * 3, zero=[0, 0, 0])
@@ -253,6 +292,25 @@ class MachineTest(unittest.TestCase):
         self.assertIsNone(self.m.resume_at)
         self.assertIn("20007", self.last())
         self.assertNotIn("Продолжить можно", self.last())
+
+    def test_servo_40072_preserves_rejection_without_resending(self):
+        pushes = []
+        def reject(points):
+            pushes.append(points)
+            raise RuntimeError("PushServoEsJ failed: code=40072")
+        self.checked("sq.nc")
+        self.m.command("mode", mode="servo")
+        self.arm.servo_state_before = ["0","0","0"]
+        self.arm.servo_push = reject
+        self.m.command("run", lift=10)
+        self.assertTrue(self.ticks(lambda: self.m.job is None, 5))
+        self.assertEqual(len(pushes), 1)
+        error = self.m.snapshot()["last_servo_error"]
+        self.assertEqual((error["code"], error["chunk"], error["first_index"]), (40072, 1, 0))
+        self.assertEqual(error["size"], len(pushes[0]))
+        self.assertEqual(error["first_joints"], pushes[0][0])
+        self.assertEqual(error["state_before"], ["0","0","0"])
+        self.assertIsNone(self.m.resume_at)
 
     def test_servo_rejection_after_first_packet_is_final(self):
         real, sizes = self.arm.servo_push, []

@@ -72,6 +72,27 @@ def rotate_steps(rpy_from, rpy_to, step_deg=1.0):
     return out
 
 
+def require_cut_area(prog, zero, twist):
+    """Check sampled cutting paths inside the convex UCS quadrilateral 1-2-4-3."""
+    corners = [(0., 0.), twist.p2[:2], twist.p4[:2], twist.p3[:2]]
+    edges = []
+    for i, (x, y) in enumerate(corners):
+        b, c = corners[(i+1) % 4], corners[(i+2) % 4]
+        dx, dy = b[0]-x, b[1]-y
+        if not dx*(c[1]-y) > dy*(c[0]-x):
+            raise RuntimeError("Проверьте углы UCS. Точки 1–2–4–3 должны образовывать выпуклый контур")
+        length = math.hypot(dx, dy)
+        edges.append((x, y, -dy/length, dx/length))
+    for move in prog.moves:
+        if move.kind != "cut":
+            continue
+        for p in move.pts:
+            x, y = p[0]+zero[0], p[1]+zero[1]
+            if any(not (x-a)*nx + (y-b)*ny >= -1e-6 for a, b, nx, ny in edges):
+                raise RuntimeError(f"Строка {move.line}: резание вне четырёх углов UCS "
+                                   f"(X {x:.2f}, Y {y:.2f} мм). Проверьте ноль программы и размеры детали")
+
+
 def surface_points(move, zero, zcorr, initial=False):
     """Same sampling for IK and execution. Keep the original program coordinates for preview marks."""
     # approach() has already traversed above the end of the first G0.

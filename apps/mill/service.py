@@ -151,7 +151,7 @@ class MillService:
                     if self.status != "ready" and name not in ("program", "zero_reset", "limits", "tool_axis", "ucs_point_clear",
                                                                "ucs_save", "ucs_load", "ucs_delete", "speed"):
                         raise RuntimeError("сначала подключитесь к роботу")
-                    if name in ("run", "check", "ucs_point", "zero_here", "surface_scan", "surface_touch",
+                    if name in ("run", "check", "ucs_point", "zero_xy", "zero_here", "surface_scan", "surface_touch",
                                 "surface_plan", "surface_start"):
                         self._jog_halt()
                     self.machine.command(name, **kw)

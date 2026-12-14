@@ -202,7 +202,7 @@ class SurfaceTest(unittest.TestCase):
 
     def test_zero_and_digest(self):
         self.t.arm.p[:3] = (499., -3., 102.)
-        self.m.zero_here()
+        self.m.zero_here(x=3, y=2, z=1)
         self.cmd("mode", mode="precise", size=5)
         for _ in range(25):
             self.touch(.5)

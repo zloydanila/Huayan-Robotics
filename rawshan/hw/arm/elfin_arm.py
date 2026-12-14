@@ -468,6 +468,7 @@ class ElfinArm:
         self._check(self.cps.HRIF_StartServoEsJ(self.box_id, self.rbt_id, float(dt_s), float(lookahead_s)),
                     "StartServoEsJ")
         self._servo_sent = 0
+        self.servo_state_before = None
         self.servo_count_verified = False
 
     def servo_can_push(self, size=1) -> bool:
@@ -478,6 +479,7 @@ class ElfinArm:
         if ready and self.servo_count_verified and len(result) < 3:
             raise ElfinError("ReadServoEsJState: контроллер перестал возвращать счётчики")
         if ready:
+            self.servo_state_before = list(result[:3])
             self.servo_count_verified = len(result) >= 3
         return ready
 

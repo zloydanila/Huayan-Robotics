@@ -114,7 +114,8 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
     # --- состояние и команды -----------------------------------------------------
     @app.get("/mill/api/state")
     async def state(request: Request):
-        return JSONResponse(request.app.state.svc.snapshot(), headers=NO_STORE)
+        return JSONResponse(request.app.state.svc.snapshot(), headers=NO_STORE,
+                            media_type="application/json; charset=utf-8")
  
     @app.get("/mill/api/surface/{rev}.jpg")
     async def surface_image(rev: int, request: Request):
