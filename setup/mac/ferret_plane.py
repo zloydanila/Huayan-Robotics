@@ -25,9 +25,11 @@ def peak(values, i):
     return .5*(after-before)/curvature if curvature > 1e-6 else 0.
 
 
-def match(a, b, x, y):
+def match(a, b, x, y, *, v=8):
     # Search both signs, including zero, so a mirrored or duplicate image is not forced into range.
-    r, v = 12, 8
+    r = 12
+    if y < r+v or y+r+v >= a.shape[0]:
+        return None
     block = a[y-r:y+r+1, x-r:x+r+1]
     if block.std() < 5:
         return None
@@ -56,7 +58,7 @@ def evaluate(left, right, geom):
                 continue
             rows.append((x-cx, y-cy, x-q[0], abs(y-q[1])))
     if len(rows) < 30:
-        raise ValueError(f"Мало однозначных совпадений ({len(rows)}/99). Нужна матовая страница с текстом или рисунком")
+        raise ValueError(f"Мало однозначных совпадений ({len(rows)}/99, минимум 30)")
     p = np.array(rows)
     d, vertical = np.median(p[:, 2:], axis=0)
     if d <= 0 or not 120 < fb/d < 500 or vertical > .8:
@@ -88,17 +90,43 @@ def evaluate(left, right, geom):
     return fb/fit[2], np.percentile(dz, 95), keep.sum(), vertical
 
 
+def diagnose(left, right):
+    """Wider search on a single rejected pair. Never feed these matches to the depth fit."""
+    for name, image in (("слева", left), ("справа", right)):
+        roi = image[200:600, 160:1120]
+        lo, hi = np.percentile(roi, [5, 95])
+        blocks = roi.reshape(16, 25, 40, 24).std(axis=(1, 3))
+        print(f"ИК {name}: яркость P5–P95 {lo:.0f}–{hi:.0f} из 255, "
+              f"контрастных участков {100*np.mean(blocks >= 5):.0f}%")
+    offsets = []
+    for y in range(240, 561, 80):
+        for x in range(440, 841, 80):
+            q = match(left, right, x, y, v=48)
+            if q is None:
+                continue
+            back = match(right, left, round(q[0]), round(q[1]), v=48)
+            if back is not None and np.hypot(back[0]-x, back[1]-y) <= 1.25:
+                offsets.append(q[1]-y)
+    print(f"Диагностика ±48 px: взаимных совпадений {len(offsets)}/30.")
+    if len(offsets) >= 8:
+        print(f"Медиана сдвига Y справа относительно левого кадра {np.median(offsets):+.2f} px.")
+
+
 def report(pairs, geom):
     if len(pairs) < 5:
         raise RuntimeError("Мало пар с совпадающими и возрастающими метками времени")
     results = []
+    rejected = None
     for n, pair in enumerate(pairs, 1):
+        images = [np.frombuffer(data, np.uint8).reshape(800, 1280) for data in pair]
         try:
-            images = [np.frombuffer(data, np.uint8).reshape(800, 1280) for data in pair]
             results.append(evaluate(*images, geom))
         except ValueError as exc:
+            rejected = (n, images)
             print(f"Пара {n} отклонена. {exc}")
     if len(results) < 5:
+        print(f"Проверка ИК по отклонённой паре {rejected[0]}")
+        diagnose(*rejected[1])
         raise RuntimeError("Нет пяти пригодных измерений. Оценка глубины не выдана")
     z, err, count, dy = np.array(results).T
     print(f"Пар принято {len(z)}/{len(pairs)}, минимум точек на плоскости {int(min(count))}/99.")
