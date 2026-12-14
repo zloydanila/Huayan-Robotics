@@ -454,6 +454,15 @@ class Machine:
                   "стол -- X и Y как у базы, Z вверх от детали") +
                  ". Джойстик в «осях детали»: Z− -- к детали, Z+ -- от неё. Фрезу больше не поворачивайте")
 
+    def jog_rpy(self):
+        """Углы фланца, которые держит джойстик: как при касании точки 1, а до неё -- как при «Фреза перпендикулярно
+        детали». None -- не держать (ни того, ни другого)."""
+        if self.points[0] is not None and self.point_poses[0] is not None:
+            return [float(a) for a in self.point_poses[0][3:6]]
+        if self.part_axes is not None:
+            return list(self.part_axes["rpy"])
+        return None
+
     def jog_axes(self, pose=None):
         """Оси для джойстика «оси детали» (столбцы -- X, Y, Z в базе): UCS, а до неё -- оси по фрезе."""
         if self.ucs is not None:

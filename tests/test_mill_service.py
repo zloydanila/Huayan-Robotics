@@ -79,6 +79,26 @@ class MillServiceTest(unittest.TestCase):
         self.svc.command("jog", dir="q+", speed=5)                  # неизвестное направление
         self.assertTrue(self.wait(lambda s: self.said(s, "направление джога")))
 
+    def test_jog_keeps_the_orientation_of_point_1(self):
+        self.connect()
+        self.arm.p[:3] = (900, 0, 900)
+        self.arm.p[3:] = (0.0, 90.0, 0.0)
+        self.svc.command("ucs_point", n=1)
+        self.assertTrue(self.wait(lambda s: s["machine"]["points"][0] is not None))
+        self.arm.p[3:] = (0.0, 89.7, 0.0)                         # SpeedL увёл углы на 0,3°
+        self.svc.command("jog_step", dir="y-", dist=5, speed=50, frame=0)
+        self.assertTrue(self.wait(lambda s: abs(float(self.arm.p[1]) + 5.0) < 0.01))
+        self.assertAlmostEqual(float(self.arm.p[4]), 90.0, places=3)        # шаг вернул углы точки 1
+        self.arm.p[3:] = (0.0, 89.8, 0.0)
+        self.svc.command("jog", dir="y-", speed=10, frame=0)                # «держать», потом отпустили
+        self.svc.command("jog_stop")
+        self.assertTrue(self.wait(lambda s: abs(float(self.arm.p[4]) - 90.0) < 1e-3), self.arm.p)
+        self.assertTrue(self.wait(lambda s: self.arm.is_motion_done()))
+        self.arm.p[3:] = (0.0, 80.0, 0.0)                         # повернули нарочно -- сам не доворачивает
+        self.svc.command("jog_step", dir="y-", dist=1, frame=0)
+        ok = self.wait(lambda s: self.said(s, "сама не доверну"))
+        self.assertTrue(ok, [m["text"] for m in self.svc.snapshot()["messages"]][-5:])
+
     def test_limits_are_stored(self):
         self.svc.command("limits", feed=12, rapid=40, acc=800)
         self.assertTrue(self.wait(lambda s: s["machine"]["limits"]["feed"] == 12))
