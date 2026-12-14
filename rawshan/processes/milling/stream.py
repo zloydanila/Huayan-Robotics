@@ -14,6 +14,7 @@ G0 / G1 -> MoveL (прямая), G2 / G3 -> MoveC (дуга через три т
 Винтовая дуга (G2/G3 со сменой третьей оси) -- MoveL по её точкам (MoveC плоский). Дуга больше ~170°
 (и полный круг) делится на части: три точки MoveC должны однозначно задавать дугу.
 """
+import bisect
 import math
 
 import numpy as np
@@ -98,7 +99,7 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
     cmds = []
     for m in moves:
         speed = rapid if m.kind == "rapid" else min(m.feed / 60.0, max_feed)
-        pts = [corrected(p) for p in surface_points(m, z0, zcorr, initial=not from_line and m is moves[0])]
+        pts = [corrected(p) for p in surface_points(m, z0, zcorr, initial=m is prog.moves[0])]
         if len(pts) < 2 or all(math.dist(pts[0], p) < 1e-6 for p in pts[1:]):
             continue
         # A warped circle is generally not a circle. Follow the parser's chord-toleranced
@@ -130,24 +131,36 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
         pre.append(dict(kind="L", to=tuple(round(v, 4) for v in flange_pose((*q, *rpy), tcp)),
                         speed=rapid, line=0, length=math.dist(q, prev), approach=label))
         prev = q
-    if moves[0].kind == "rapid" and not from_line and cmds[0]["kind"] == "L":
+    if moves[0].kind == "rapid" and moves[0] is prog.moves[0] and cmds[0]["kind"] == "L":
         cmds[0]["length"] = math.dist(flange_pose((*prev, *rpy), tcp)[:3], cmds[0]["to"][:3])
-    if from_line and pre:                                    # спуск к месту остановки: там может быть материал
-        cut = next((c["speed"] for c in cmds if c["speed"] != rapid), None)
-        pre[-1]["speed"] = min(rapid, cut) if cut else rapid
+    descent = pre and pre[-1]["approach"] == "подвод"
+    if descent:
+        # Начальный G1 и продолжение со строки могут начинаться прямо в материале.
+        cut = next((c["speed"] for c in cmds if not c.get("rapid")), rapid)
+        pre[-1]["speed"] = min(rapid, cut)
+    lines = [c["line"] for c in cmds]
+    start_before_descent = descent and moves[0].kind != "rapid" and not lift_mm and any(
+        e.kind == "spindle" and e.start and e.line <= lines[0] for e in events)
     cmds = pre + cmds
-    # G4: the robot waits at that point of the program itself (before the next move of that line)
-    for e in events:
-        if e.kind == "dwell" and e.value and e.value > 0:
-            k = next((i for i, c in enumerate(cmds) if c["line"] and c["line"] >= e.line), None)
-            if k is not None:
-                cmds[k]["dwell_s"] = cmds[k].get("dwell_s", 0.0) + float(e.value)
-    # паузы: перед первой командой, строка которой позже события (или на ней же: M3 в одной строке с G1)
+    # Событие относится к следующему ходу или ходу на той же строке.
+    # Запрос M3/M4 и разгон G4 должны предшествовать первому спуску в материал.
     pauses = {}
     if from_line and spindle_on is not None and not lift_mm and pre:     # продолжение резки: шпиндель -- до спуска
         pauses[len(pre) - 1] = (f"продолжение со строки {from_line}: включите шпиндель ({G.rpm_text(spindle_on)}) "
                                 "и нажмите «Продолжить» -- дальше спуск к месту остановки")
+    terminal_prompt = False
     for e in events:
+        k = len(pre) + bisect.bisect_left(lines, e.line)
+        if k == len(pre) and start_before_descent:
+            k -= 1
+        if e.kind == "dwell" and e.value and e.value > 0:
+            if k == len(cmds):
+                if terminal_prompt:
+                    raise RuntimeError(f"Строка {e.line}: G4 после заключительной M-команды без движения не поддерживается")
+                cmds[-1]["post_dwell_s"] = cmds[-1].get("post_dwell_s", 0.0) + float(e.value)
+            else:
+                cmds[k]["dwell_s"] = cmds[k].get("dwell_s", 0.0) + float(e.value)
+            continue
         text = None
         if e.kind == "spindle" and e.start and not lift_mm:     # any M3 / M4, also without S
             text = f"строка {e.line}: включите шпиндель ({G.rpm_text(e.value)}) и нажмите «Продолжить»"
@@ -160,13 +173,21 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
             text = f"строка {e.line}: пауза в программе (M{e.value}) -- «Продолжить»"
         if text is None:
             continue
-        k = next((i for i, c in enumerate(cmds) if c["line"] >= e.line), None)
-        if k is not None:
-            pauses[k] = (pauses[k] + " · " if k in pauses else "") + text
+        if k == len(cmds):
+            # В конце программы выключение шпинделя подсказывает machine._done_text.
+            terminal_prompt = True
+            continue
+        if cmds[k].get("dwell_s"):
+            # G4 до M5 (или M3) должна истечь ДО просьбы оператору.
+            if not k or k in pauses:
+                raise RuntimeError(f"Строка {e.line}: невозможно выполнить G4 перед M-командой "
+                                   "без предшествующего движения. Проверьте порядок команд")
+            cmds[k - 1]["post_dwell_s"] = cmds[k].pop("dwell_s")
+        pauses[k] = (pauses[k] + " · " if k in pauses else "") + text
     # скругление стыков: 0 -- в конце, перед паузой, на очень коротких командах
     for i, c in enumerate(cmds):
         nxt = cmds[i + 1] if i + 1 < len(cmds) else None
-        if c.get("approach") or nxt is None or (i + 1) in pauses or nxt.get("dwell_s"):
+        if c.get("approach") or c.get("post_dwell_s") or nxt is None or (i + 1) in pauses or nxt.get("dwell_s"):
             c["radius"] = 0.0
         else:
             c["radius"] = round(min(blend, 0.4 * c["length"], 0.4 * nxt["length"]), 3)
@@ -183,28 +204,29 @@ def verify_target(arm, cmd):
 
 
 def queue_ready(s, arm, idle, now):
-    if not s.get("await_pose"):
-        return True
-    if not idle or now - s["t_last"] < 0.5:
-        return False
-    verify_target(arm, s["cmds"][s["sent"] - 1])
-    s.pop("await_pose")
+    if s.get("await_pose"):
+        if not idle or now - s["t_last"] < 0.5:
+            return False
+        verify_target(arm, s["cmds"][s["sent"] - 1])
+        s.pop("await_pose")
+    if s["sent"]:
+        return dwell_ready(s, s["cmds"][s["sent"] - 1], idle, s["sent"], now, field="post_dwell_s")
     return True
 
 
-def dwell_ready(s, cmd, idle, sent0, now):
-    if not cmd.get("dwell_s"):
+def dwell_ready(s, cmd, idle, sent0, now, field="dwell_s"):
+    if not cmd.get(field):
         return True
     if not idle or s["sent"] != sent0 or now - s["t_last"] < 0.5:
         return False
     if s.get("dwell_until") is None:
-        dwell = float(cmd["dwell_s"])
+        dwell = float(cmd[field])
         s.update(dwell_until=now + dwell, prompt=f"пауза {dwell:g} с (G4)")
         return False
     if now < s["dwell_until"]:
         return False
     s.update(dwell_until=None, prompt="")
-    cmd.pop("dwell_s")
+    cmd.pop(field)
     return True
 
 
@@ -252,10 +274,21 @@ def _merge_lines(cmds, event_lines, tol=MERGE_TOL_MM, max_pts=MERGE_MAX_PTS):
     for c in cmds:
         ok = (c["kind"] == "L" and bool(run) and c["speed"] == run[0]["speed"] and len(run) < max_pts
               and not c.get("rapid") and not run[0].get("rapid")
-              and not any(run[-1]["line"] < e <= c["line"] for e in event_lines))
+              and bisect.bisect_right(event_lines, run[-1]["line"]) == bisect.bisect_right(event_lines, c["line"]))
         if ok:
-            a = run[0]["frm"]
-            ok = all(_seg_dist(r["prog"], a, c["prog"]) <= tol for r in run)
+            a, b = run[0]["frm"], c["prog"]
+            # Микроход туда и обратно может целиком укладываться в допуск.
+            # Не заменяем разворот вырожденным отрезком или короткой прямой.
+            dx, dy, dz = (b[i] - a[i] for i in range(3))
+            last = 0.0
+            for r in run:
+                p = r["prog"]
+                projection = (p[0] - a[0]) * dx + (p[1] - a[1]) * dy + (p[2] - a[2]) * dz
+                if projection <= last or _seg_dist(p, a, b) > tol:
+                    ok = False
+                    break
+                last = projection
+            ok = ok and last < dx * dx + dy * dy + dz * dz
         if not ok:
             flush()
         if c["kind"] == "L":

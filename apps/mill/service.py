@@ -33,6 +33,9 @@ SERVICE_COMMANDS = {"connect": set(), "disconnect": set(),
                     "jog": {"dir", "speed", "frame"},         # frame 0 -- оси базы, 1 -- оси детали (UCS)
                     "jog_step": {"dir", "dist", "speed", "frame"},
                     "jog_stop": set()}
+# Два одинаковых запроса, пока первый ещё в очереди/обработке, не являются
+# подтверждением дальнего хода. К «держать» это не относится: там идёт поток.
+SINGLE_COMMANDS = {"run", "check", "ucs_goto", "resume", "pause", "ucs_point"}
 
 
 class MillService:
@@ -45,6 +48,7 @@ class MillService:
         self._cmds = queue.Queue()
         self._generation = 0
         self._command_lock = threading.Lock()
+        self._pending = set()
         self._stopping = threading.Event()
         self.machine.stop_requested = self._stopping.is_set
         self._lock = threading.Lock()
@@ -65,10 +69,16 @@ class MillService:
                 self._stopping.set()
                 self._generation += 1
             if self._stopping.is_set() and name not in ("stop", "disconnect", "jog_stop"):
-                return
+                return False
+            if name in SINGLE_COMMANDS:
+                key = (self._generation, name)
+                if key in self._pending:
+                    return False
+                self._pending.add(key)
             self._cmds.put((self._generation, name, kw))
         if name == "stop":
             self._halt()
+        return True
 
     def _halt(self):
         arm = self.arm
@@ -108,20 +118,23 @@ class MillService:
                     self.machine.tick()
                 except ElfinError as e:
                     self.msg(f"Ошибка робота: {e}", "error")
-                    self.machine.stop("ошибка робота")
+                    self._stop_after_error("ошибка робота")
                 except Exception as e:          # поток не должен умирать молча
                     log.exception("tick failed")
                     self.msg(f"Внутренняя ошибка: {e}", "error")
                     if self.machine.guiding or self.machine.job is not None:   # программа не идёт дальше на сломанном такте
-                        try:
-                            self.machine.stop("внутренняя ошибка")
-                        except Exception:              # noqa: BLE001 -- рука недоступна: хотя бы снять задание
-                            log.exception("stop failed")
-                            self.machine.job = self.machine.guide = None
+                        self._stop_after_error("внутренняя ошибка")
             self._update_snapshot()
             # идёт «Проверить» -- почти без паузы: такт и так занят расчётами (machine.CHECK_TICK_BUDGET_S)
             time.sleep(CHECK_TICK_S if self.machine._check_job is not None else TICK_S)
         self._disconnect()
+
+    def _stop_after_error(self, reason):
+        try:
+            self.machine.abort(reason)
+        except Exception as e:
+            self.msg(f"СТОП не подтверждён: {e}. Подключение сброшено", "error")
+            self._disconnect()
 
     def _handle_commands(self):
         while True:
@@ -131,16 +144,13 @@ class MillService:
                 return
             if not self._running:
                 return
-            if generation != self._generation and name != "disconnect":
-                continue
             try:
+                if generation != self._generation and name != "disconnect":
+                    continue
                 if name == "stop":
                     self._jog_until = 0.0
                     self._orient_fix = False
                     self.machine.stop()
-                    with self._command_lock:
-                        if self._running and generation == self._generation:
-                            self._stopping.clear()
                 elif name == "connect":
                     self._connect()
                 elif name == "disconnect":
@@ -151,7 +161,20 @@ class MillService:
                     if self.status != "ready" and name not in ("program", "zero_reset", "limits", "tool_axis", "ucs_point_clear",
                                                                "ucs_save", "ucs_load", "ucs_delete", "speed"):
                         raise RuntimeError("сначала подключитесь к роботу")
-                    if name in ("run", "check", "ucs_point", "zero_xy", "zero_here", "surface_scan", "surface_touch",
+                    if name == "check" and self.machine._check_job is not None:
+                        raise RuntimeError("проверка уже идёт")
+                    if name == "mode" and self.machine.job is not None:
+                        raise RuntimeError("смените режим после остановки программы")
+                    expected = kw.pop("expected", None)
+                    if expected is not None:
+                        if expected["program"] != self.machine.program:
+                            raise RuntimeError("выбранная программа изменилась, откройте её заново")
+                        if name == "run" and (expected["mode"] != self.machine._store.get("mode", "queue") or
+                                              expected["digest"] != (self.machine.check or {}).get("digest")):
+                            raise RuntimeError("режим или проверка изменились, проверьте программу заново")
+                        if name != "run" and expected["digest"] != self.machine.ucs_targets().get("digest"):
+                            raise RuntimeError("файл программы изменён, откройте его заново")
+                    if name in ("run", "check", "ucs_goto", "ucs_point", "zero_xy", "zero_here", "surface_scan", "surface_touch",
                                 "surface_plan", "surface_start"):
                         self._jog_halt()
                     self.machine.command(name, **kw)
@@ -162,6 +185,10 @@ class MillService:
                 self._halt()
                 self._disconnect()
             except (RuntimeError, ValueError, TypeError, OverflowError) as e:
+                if name == "stop":
+                    self.msg(f"СТОП не подтверждён: {e}. Подключение сброшено", "error")
+                    self._disconnect()
+                    continue
                 if name.startswith("surface_"):
                     self.machine.surface_notice = str(e)
                 self.msg(f"«{name}» не выполнена: {e}", "warn")
@@ -170,6 +197,11 @@ class MillService:
                 self._halt()
                 self._disconnect()
                 self.msg(f"Сбой команды «{name}». Подключение сброшено", "error")
+            finally:
+                with self._command_lock:
+                    self._pending.discard((generation, name))
+                    if name == "stop" and self._running and generation == self._generation:
+                        self._stopping.clear()
 
     # --- джог -------------------------------------------------------------------------
     def _jog_vector(self, dir, frame):
@@ -177,7 +209,9 @@ class MillService:
         if dir not in JOG_DIRS:
             raise RuntimeError(f"направление джога: {', '.join(JOG_DIRS)}")
         axis, sign = JOG_DIRS[dir]
-        if int(frame or 0) == 1:              # UCS, а до неё -- оси «Фреза перпендикулярно детали»
+        if frame not in (0, 1):
+            raise RuntimeError("укажите оси базы или детали")
+        if frame == 1:                       # UCS, а до неё -- оси «Фреза перпендикулярно детали»
             return axis, sign, sign * self.machine.jog_axes(self.machine.pose)[:, axis]
         e = np.zeros(3)
         e[axis] = sign
@@ -228,6 +262,8 @@ class MillService:
         ref = self._orient_ref(p)
         if ref is not None:
             p[3:6] = ref
+        if self._stopping.is_set():
+            return
         self.arm.move_to_pose(p, speed_mm_s=sp, acc_mm_s2=200.0)
 
     def _orient_ref(self, pose):
@@ -339,7 +375,7 @@ class MillService:
         if self.machine.guiding and not self.machine.guide.alive():
             self.machine.stop("Потеряна связь со страницей обхода")
         if self.machine.job is not None and time.monotonic() - self._last_heartbeat > HEARTBEAT_TIMEOUT_S:
-            self.machine.stop("страница пропала (нет связи с браузером)")
+            self._stop_after_error("страница пропала (нет связи с браузером)")
         if self._jog_until and time.monotonic() > self._jog_until:
             self._jog_until = 0.0             # кнопку отпустили или связь пропала: SpeedL уже остановил руку
             self._orient_fix = False

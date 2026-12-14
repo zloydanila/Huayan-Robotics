@@ -31,6 +31,8 @@ IK_BUDGET_S = 0.04      # расчётов суставов за такт -- н�
 READ_EVERY_S = 0.025    # ReadServoEsJState -- не чаще раза в 20 мс (SDK)
 JUMP_FRAC = 0.9         # сустав между соседними точками быстрее этой доли своей макс. скорости -- стоп
 JUMP_DEFAULT_DEG_S = 90.0
+MAX_SAMPLES = 4_000_000  # 224 МБ поз и индексов, около 11 часов при 100 Гц
+SAMPLE_BLOCK = 65_536
 
 
 def _arc(a, via, b, tol=ARC_TOL_MM):
@@ -68,7 +70,8 @@ def polyline(cmds, start_pose):
         pts = _arc(P[-1], np.asarray(c["via"][:3], float), to[:3]) if c["kind"] == "C" else [to[:3]]
         for p in pts:
             if np.linalg.norm(p - P[-1]) < MIN_SEG_MM:
-                K[-1] = k
+                # Индекс относится к ходу, который привёл сюда. У следующей
+                # команды могут быть те же координаты, но своя M3 или G4.
                 continue
             P.append(np.asarray(p, float))
             R.append(R[-1] + (to[3:6] - R[-1] + 180.0) % 360.0 - 180.0)   # углы -- ближе к предыдущим: 179.9
@@ -106,7 +109,13 @@ def speeds(P, feed, acc, stops=(), junction=JUNCTION_MM):
     return v
 
 
-def sample(P, v, feed, acc, dt=DT_S):
+def _ticks(seconds, dt, available):
+    if not math.isfinite(seconds) or seconds > available * dt:
+        raise RuntimeError("Слишком много точек ServoEsJ. Проверьте подачу и G4 или разделите программу")
+    return max(1, math.ceil(seconds / dt))
+
+
+def sample(P, v, feed, acc, dt=DT_S, *, available=MAX_SAMPLES):
     """Трапеция на каждом отрезке, точки через dt: -> (позиции (M, 3), отрезок каждой точки (M,), доля (M,),
     время, с). Последняя точка -- ровно конец."""
     d = np.diff(P, axis=0)
@@ -121,15 +130,24 @@ def sample(P, v, feed, acc, dt=DT_S):
     T = ta + tc + tdn
     cum = np.r_[0.0, np.cumsum(T)]
     total = float(cum[-1])
-    t = np.r_[np.arange(0.0, total, dt), total]
-    i = np.clip(np.searchsorted(cum, t, side="right") - 1, 0, len(L) - 1)
-    tau = t - cum[i]
-    s = np.where(tau < ta[i], v0[i] * tau + 0.5 * acc * tau ** 2,
-                 np.where(tau < ta[i] + tc[i], da[i] + vp[i] * (tau - ta[i]),
-                          da[i] + dc[i] + vp[i] * (tau - ta[i] - tc[i]) - 0.5 * acc * (tau - ta[i] - tc[i]) ** 2))
-    f = np.clip(s / np.maximum(L[i], 1e-12), 0.0, 1.0)
-    pos = P[i] + d[i] * f[:, None]
-    return pos, i, f, total
+    # Равномерно растягиваем до целого числа тактов. Временные массивы
+    # интерполяции не должны расти до размера многочасовой программы.
+    ticks = _ticks(total, dt, available - 1)
+    n = ticks + 1
+    pos, seg, frac = np.empty((n, 3)), np.empty(n, dtype=int), np.empty(n)
+    for lo in range(0, n, SAMPLE_BLOCK):
+        hi = min(n, lo + SAMPLE_BLOCK)
+        t = np.arange(lo, hi) * (total / ticks)
+        i = np.clip(np.searchsorted(cum, t, side="right") - 1, 0, len(L) - 1)
+        tau = t - cum[i]
+        td = tau - ta[i] - tc[i]
+        s = np.where(tau < ta[i], v0[i] * tau + 0.5 * acc * tau ** 2,
+                     np.where(td < 0, da[i] + vp[i] * (tau - ta[i]),
+                              da[i] + dc[i] + vp[i] * td - 0.5 * acc * td ** 2))
+        f = np.clip(s / np.maximum(L[i], 1e-12), 0.0, 1.0)
+        pos[lo:hi], seg[lo:hi], frac[lo:hi] = P[i] + d[i] * f[:, None], i, f
+    pos[-1], seg[-1], frac[-1] = P[-1], len(L) - 1, 1.0
+    return pos, seg, frac, ticks * dt
 
 
 def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S):
@@ -139,51 +157,57 @@ def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S):
     if len(P) < 2:
         return []
     F = F * max(1.0, min(100.0, float(pct))) / 100.0
-    # G4 (dwell_s на команде): рука стоит в точке, с которой эта команда начинается. Для потока это
-    # отдельный кусок из одинаковых точек -- суставы держатся на месте, ServoEsJ не прерывается.
-    dwell_at, dwell_cmd = {}, {}
-    for k, c in enumerate(cmds):
-        sec = float(c.get("dwell_s") or 0.0)
-        if sec <= 0:
-            continue
-        before = np.flatnonzero(K < k)
-        i = int(before[-1]) if len(before) else 0          # the very first command: hold at the start
-        dwell_at[i] = dwell_at.get(i, 0.0) + sec
-        dwell_cmd[i] = k
-    # вершина, где начинается команда с паузой: последняя вершина предыдущей команды
-    cut = sorted({int(np.flatnonzero(K < k)[-1]) for k in pauses if k > 0 and (K < k).any() and (K >= k).any()}
-                 | {i for i in dwell_at if 0 < i < len(P) - 1})
-    # Each approach leg must end at rest. The machine verifies its endpoint before the next chunk.
-    cut = sorted(set(cut) | {int(np.flatnonzero(K == i)[-1]) for i, c in enumerate(cmds)
-                             if c.get("approach") and (K == i).any()})
-    bounds = [0] + [c for c in cut if 0 < c < len(P) - 1] + [len(P) - 1]
-    out = []
-    for a, b in zip(bounds, bounds[1:]):
-        if b <= a:
-            continue
-        p, f = P[a:b + 1], F[a:b]
+    if not (np.isfinite(P).all() and np.isfinite(R).all() and np.isfinite(F).all()
+            and (F > 0).all() and math.isfinite(acc) and acc > 0 and math.isfinite(dt) and dt > 0):
+        raise RuntimeError("Некорректная поза, скорость, ускорение или период ServoEsJ")
+
+    # edge[k] -- вершина ПЕРЕД командой k. У команды нулевой длины
+    # edge[k] == edge[k + 1], но просьбу оператору и G4 надо сохранить.
+    edge = np.searchsorted(K[1:], np.arange(len(cmds) + 1))
+    out, start, pause_k, remaining = [], 0, None, MAX_SAMPLES
+
+    def motion(end):
+        nonlocal start, pause_k, remaining
+        if start == end:
+            return
+        p, f, r = P[start:end + 1], F[start:end], R[start:end + 1]
         v = speeds(p, f, acc)
-        pos, seg, frac, total = sample(p, v, f, acc, dt)
-        r = R[a:b + 1]
-        rpy = r[seg] + (r[np.minimum(seg + 1, len(r) - 1)] - r[seg]) * frac[:, None]
-        k_next = K[a + 1] if a + 1 < len(K) else K[a]
-        out.append(dict(poses=np.hstack([pos, rpy]), cmd=K[a:b + 1][np.minimum(seg + 1, len(p) - 1)],
-                        seconds=total, pause_k=int(k_next) if int(k_next) in pauses else None, start=a))
-    # кусок-пауза ставится перед своим куском; просьба оператору (M3 / M0) на той же точке -- до паузы,
-    # иначе шпиндель включался бы уже после неё
-    final = []
-    for ch in out:
-        a = ch.pop("start")
-        sec = dwell_at.get(a)
-        if sec:
-            n = max(1, int(round(sec / dt)))
-            hold = np.hstack([np.repeat(P[a][None, :], n, axis=0), np.repeat(R[a][None, :], n, axis=0)])
-            pause_k = ch["pause_k"]
-            ch["pause_k"] = None
-            final.append(dict(poses=hold, cmd=np.full(n, dwell_cmd.get(a, K[a])), seconds=n * dt,
-                              pause_k=pause_k))
-        final.append(ch)
-    return final
+        pos, seg, frac, total = sample(p, v, f, acc, dt, available=remaining)
+        poses = np.empty((len(pos), 6))
+        poses[:, :3] = pos
+        for lo in range(0, len(pos), SAMPLE_BLOCK):
+            block = slice(lo, lo + SAMPLE_BLOCK)
+            i = seg[block]
+            poses[block, 3:] = r[i] + (r[i + 1] - r[i]) * frac[block, None]
+        out.append(dict(poses=poses, cmd=K[start + seg + 1], seconds=total, pause_k=pause_k))
+        start, pause_k, remaining = end, None, remaining - len(poses)
+
+    def hold(k, seconds):
+        nonlocal pause_k, remaining
+        n = _ticks(float(seconds), dt, remaining)
+        poses = np.empty((n, 6))
+        poses[:, :3], poses[:, 3:] = P[start], R[start]
+        out.append(dict(poses=poses, cmd=np.full(n, k), seconds=n * dt, pause_k=pause_k))
+        pause_k, remaining = None, remaining - n
+
+    for k, c in enumerate(cmds):
+        if k in pauses or c.get("dwell_s"):
+            motion(edge[k])
+            if k in pauses:
+                if pause_k is not None:
+                    raise RuntimeError("Несколько пауз ServoEsJ без движения между ними. Проверьте программу")
+                pause_k = k
+            if c.get("dwell_s"):
+                hold(k, c["dwell_s"])
+        # Каждый этап подхода заканчивается остановкой и проверкой фактической позы.
+        if c.get("approach") or c.get("post_dwell_s"):
+            motion(edge[k + 1])
+            if c.get("post_dwell_s"):
+                hold(k, c["post_dwell_s"])
+    motion(len(P) - 1)
+    if pause_k is not None:
+        raise RuntimeError("После паузы ServoEsJ нет движения. Проверьте конец программы")
+    return out
 
 
 def jump_limits(vmax):

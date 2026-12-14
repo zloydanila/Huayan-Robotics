@@ -222,7 +222,7 @@ class SimArm:
             return
         if self.servo is not None:                          # ServoEsJ: the point of now (joints -> pose: _joints)
             sv = self.servo
-            if sv["pts"]:
+            if sv["pts"] and sv["dt"] is not None:
                 if sv["t0"] is None:
                     sv["t0"] = now
                 k = min(int((now - sv["t0"]) / sv["dt"]), len(sv["pts"]) - 1)
@@ -412,9 +412,20 @@ class SimArm:
     def error_text(self, code):
         return "очередь полна" if code == 20099 else CODE_TEXT.get(int(code), "")
 
-    def servo_start(self, dt_s, lookahead_s):
+    def servo_prepare(self):
         self._refuse_if_faulted("ServoEsJ")
-        self.servo = dict(dt=float(dt_s), pts=[], t0=None)
+        self.servo = dict(dt=None, pts=[], t0=None)
+
+    def servo_begin(self, dt_s, lookahead_s):
+        self._refuse_if_faulted("StartServoEsJ")
+        if not self.servo or not self.servo["pts"] or self.servo["dt"] is not None:
+            raise RuntimeError("StartServoEsJ: нет подготовленного пакета точек")
+        self.servo.update(dt=float(dt_s), t0=time.monotonic())
+
+    def servo_start(self, dt_s, lookahead_s):
+        # Legacy callers start first and supply the first point on a later tick.
+        self.servo_prepare()
+        self.servo["dt"] = float(dt_s)
 
     def servo_can_push(self, size=1):
         sv = self.servo

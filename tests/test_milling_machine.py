@@ -312,6 +312,11 @@ class MachineTest(unittest.TestCase):
         self.assertEqual(error["state_before"], ["0","0","0"])
         self.assertIsNone(self.m.resume_at)
 
+        self.assertFalse(error["started"])
+        self.assertIsNone(self.m.check)
+        with self.assertRaisesRegex(RuntimeError, "Проверить"):
+            self.m.run(lift=10)
+
     def test_servo_rejection_after_first_packet_is_final(self):
         real, sizes = self.arm.servo_push, []
 
@@ -344,8 +349,19 @@ class MachineTest(unittest.TestCase):
         self.arm.servo_push = picky
         self.checked("sq.nc")
         self.m.command("mode", mode="servo")
-        self.m.command("run", lift=10)
-        self.assertTrue(self.ticks(lambda: self.m.job is None, 60), self.last(8))
+        # Model the actual 50 ms service cadence. The prefill adds time to this minute-long job.
+        from unittest.mock import patch
+        from experiments.milling.servo_cycle_sim import Clock, M, sim
+        clock = Clock()
+        clock.now = time.monotonic()
+        with patch.object(M, "time", clock), patch.object(sim, "time", clock):
+            self.m.command("run", lift=10)
+            for _ in range(1600):
+                clock.sleep(.05)
+                self.m.tick()
+                if not self.m.job:
+                    break
+            self.assertIsNone(self.m.job, self.last(8))
         self.assertIn("Прогон в воздухе завершён", self.last(3))
         self.assertEqual(max(s for s in sizes[2:]), 6)              # 25 -> 12 -> 6
         self.assertIn("шлю по 6", " | ".join(t for _l, t in self.log))

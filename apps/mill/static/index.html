@@ -19,7 +19,7 @@
   <button class="rs-b ghost" data-cmd="disconnect" id="b-disconnect">Отключить</button>
   <button class="rs-b stop" data-cmd="stop">СТОП</button>
 </div>
-
+<div role="alert" id="cmd-error" class="rs-err" hidden></div>
 <div class="rs-body">
 
   <!-- ===== слева: сообщения, инструмент, UCS ===== -->
@@ -69,7 +69,7 @@
       <div id="check-res"></div>
       <div class="rs-row runrow">
         <button class="rs-b" id="b-air" title="та же траектория выше детали: шпиндель выключен, проверка движения">Прогон в воздухе</button>
-        <span class="rs-muted">выше на</span><input class="rs-inp num" id="lift" type="number" min="1" max="100" value="10"><span class="rs-muted">мм</span>
+        <span class="rs-muted">выше на</span><input class="rs-inp num" id="lift" type="number" min="1" max="100" step="any" value="10" required><span class="rs-muted">мм</span>
         <span style="flex:1"></span>
         <button class="rs-b primary big" id="b-start" title="резка по программе: перед M3 рука остановится и попросит включить шпиндель">▶ Старт</button>
         <button class="rs-b warn big" data-cmd="pause" id="b-pause">❚❚ Пауза</button>
@@ -78,7 +78,7 @@
       </div>
       <div class="rs-row runrow" id="from-row">
         <button class="rs-b" id="b-from" title="после СТОП или ошибки: подъём над деталью, подход к началу этой строки (последний спуск -- на подаче), дальше по программе. Перед спуском попросит включить шпиндель">⟲ Продолжить со строки</button>
-        <input class="rs-inp num" id="from-line" type="number" min="1" step="1" value="">
+        <input class="rs-inp num" id="from-line" type="number" min="1" step="1" value="" required>
         <span class="rs-muted" id="from-note"></span>
       </div>
       <div id="run"></div>
@@ -290,6 +290,6 @@
   </div>
 </div>
 
-<script src="/mill/static/mill.js?v=zero2"></script>
+<script src="/mill/static/mill.js?v=cycle3"></script>
 </body>
 </html>

@@ -205,6 +205,51 @@ class MillServiceTest(unittest.TestCase):
             self.assertEqual(client.post("/mill/api/cmd/run", json={"lift": 10}).status_code, 200)
             self.assertEqual(commands, [(("run",), {"lift": 10})])
 
+    def test_duplicate_run_does_not_confirm_a_long_move(self):
+        import threading
+        self.connect()
+        started, release = threading.Event(), threading.Event()
+        entries = []
+
+        def run(**args):
+            entries.append(args)
+            started.set()
+            release.wait(2)
+
+        self.svc.machine.run = run
+        try:
+            self.assertTrue(self.svc.command("run", lift=10))
+            self.assertTrue(started.wait(1))
+            self.assertFalse(self.svc.command("run", lift=10))
+        finally:
+            release.set()
+        self.assertTrue(self.wait(lambda _: not self.svc._pending))
+        self.assertEqual(len(entries), 1)
+
+    def test_old_tab_cannot_run_another_mode(self):
+        self.connect()
+        m = self.svc.machine
+        m.program = "sq.nc"
+        called = []
+        m.run = lambda **kw: called.append(kw)
+        self.svc.command("run", lift=0, expected=dict(program="sq.nc", mode="servo", digest="old"))
+        self.assertTrue(self.wait(lambda s: self.said(s, "режим или проверка изменились")))
+        self.assertFalse(called)
+
+    def test_incomplete_jog_and_invalid_command_never_queued(self):
+        from fastapi.testclient import TestClient
+        from apps.mill.server import create_app
+        commands = []
+        self.svc.command = lambda *a, **kw: commands.append(a)
+        with TestClient(create_app(service=self.svc, pendant=False)) as client:
+            for cmd, body in (("jog", dict(dir="x+", speed=10)),
+                              ("jog_step", dict(dir="x+", speed=10, frame=2, dist=1)),
+                              ("ucs_goto", dict(n=1)), ("run", dict(lift=0, force=1)),
+                              ("run", dict(lift=10, expected={"program": "stale.nc"})),
+                              ("zero_here", dict(x=0, y=0)), ("speed", dict(pct=True))):
+                self.assertEqual(client.post("/mill/api/cmd/" + cmd, json=body).status_code, 400)
+            self.assertFalse(commands)
+
     def test_shutdown_stops_arm(self):
         self.connect()
         called = []
