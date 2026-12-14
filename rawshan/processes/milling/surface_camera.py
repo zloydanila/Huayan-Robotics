@@ -1,0 +1,125 @@
+"""Stationary Ferret shots. This module has no arm or motion interface."""
+import math
+import time
+
+import numpy as np
+
+from rawshan.processes.milling import ucs as U
+from rawshan.processes.milling.surface import MAX_Z
+
+
+class Shot:
+    def __init__(self, depth, intr, transform, jpeg):
+        self.depth, self.intr, self.jpeg = depth, intr, jpeg
+        self.R, self.t = transform[:3, :3], transform[:3, 3]
+
+    def _project(self, u, v, d):
+        k = self.intr
+        xyz = np.stack(((u-k.cx)*d/k.fx, (v-k.cy)*d/k.fy, d), axis=-1)
+        return xyz @ self.R.T + self.t
+
+    def point(self, u, v):
+        h, w = self.depth.shape
+        if not (0 <= u < w and 0 <= v < h):
+            raise RuntimeError("Укажите метку в кадре")
+        i, j = int(u), int(v)
+        patch = self.depth[max(0, j-3):j+4, max(0, i-3):i+4]
+        d = patch[patch > 0]
+        if len(d) < 12 or np.ptp(np.percentile(d, [10, 90])) > 1.2:
+            raise RuntimeError("У метки нет устойчивой глубины. Нужна точка внутри поверхности, вдали от кромки")
+        return self._project(u, v, float(np.median(d)))
+
+    def sample(self, xs, ys, offset):
+        # The unknown tool translation is constant at the locked flange orientation.
+        # Point and offset are in the same frame and include the same hand-eye translation.
+        v, u = np.nonzero(self.depth > 0)
+        x, y, z = (self._project(u, v, self.depth[v, u]) - offset).T
+        nx, ny = len(xs), len(ys)
+        dx, dy = xs[1]-xs[0], ys[1]-ys[0]
+        i, j = np.rint((x-xs[0])/dx).astype(int), np.rint((y-ys[0])/dy).astype(int)
+        r = min(2.5, .45*dx, .45*dy)
+        dist2 = (x-xs[0]-i*dx)**2 + (y-ys[0]-j*dy)**2
+        ok = (i >= 0) & (j >= 0) & (i < nx) & (j < ny) & (dist2 < r*r)
+        ids, heights = (j*nx+i)[ok], z[ok]
+        order = np.argsort(ids)
+        keys, pos, counts = np.unique(ids[order], return_index=True, return_counts=True)
+        result = np.full(nx*ny, np.nan)
+        for key, start, count in zip(keys, pos, counts):
+            if count < 10:
+                continue
+            idx = order[start:start+count]
+            lo, med, hi = np.percentile(heights[idx], [10, 50, 90])
+            if abs(med) <= MAX_Z and hi-lo <= 1.2:
+                result[key] = med
+        return result.reshape(ny, nx)
+
+
+def transform_for(ucs, pose, calibration):
+    if calibration is None:
+        raise RuntimeError("Нет калибровки Ferret. Нужны hand_eye.json и color_depth.json")
+    t = np.eye(4)
+    t[:3, :3] = U.rot(*pose[3:6])
+    t[:3, 3] = np.subtract(pose[:3], ucs[:3])
+    t[:3] = U.rot(*ucs[3:6]).T @ t[:3]
+    he, cd = calibration
+    result = t @ he @ cd
+    if (result.shape != (4, 4) or not np.isfinite(result).all() or
+            not np.allclose(result[:3, :3].T @ result[:3, :3], np.eye(3), atol=1e-4) or
+            np.linalg.det(result[:3, :3]) < .999 or result[2, 2] > -math.cos(math.radians(35))):
+        raise RuntimeError("Проверьте калибровку и направление камеры относительно детали")
+    return result
+
+
+def average(cam, cancel, frames=24, warmup=3.0):
+    """Bounded wait, drop unstable/rare pixels and retain sub-mm depth."""
+    start = time.monotonic()
+    count = total = squares = ir = None
+    n = 0
+    while n < frames:
+        if cancel.is_set():
+            raise RuntimeError("Съёмка отменена")
+        if time.monotonic()-start > warmup + 10:
+            raise RuntimeError("Нет устойчивого потока Ferret")
+        f = cam.read(timeout_ms=200)
+        if f is None or time.monotonic()-start < warmup:
+            continue
+        d = np.asarray(f.depth_mm, dtype=float)
+        if count is None:
+            count, total, squares, ir = [np.zeros_like(d) for _ in range(4)]
+        valid = (d > 100) & (d < 700)
+        d = np.where(valid, d, 0)
+        count += valid
+        total += d
+        squares += d*d
+        ir += f.ir_gray
+        n += 1
+    denom = np.maximum(1, count)
+    mean = total/denom
+    good = (count >= .75*n) & (squares/denom - mean**2 <= 1.0)
+    if not good.any() or not ir.any():
+        raise RuntimeError("Нет стабильной глубины или ИК-изображения. Проверьте обзор и расстояние")
+    return np.where(good, mean, 0).astype(np.float32), ir/n
+
+
+def capture(ucs, pose, cancel):
+    import cv2
+    from rawshan.calib.to_base import calibration
+    from rawshan.hw.camera.depth_pattern import apply_pattern
+    transform = transform_for(ucs, pose, calibration())
+    try:
+        from pyorbbecsdk import OBDepthPrecisionLevel
+        from rawshan.hw.camera.ferret_camera import FerretCamera
+    except ImportError as e:
+        raise RuntimeError(f"Не установлен драйвер камеры или зависимость Ferret ({e})") from e
+    with FerretCamera(enable_imu=False, depth_precision=OBDepthPrecisionLevel.ZERO_POINT_ZERO_FIVE_MM) as cam:
+        depth, ir = average(cam, cancel)
+        intr = cam.intrinsics
+    depth = apply_pattern(depth)
+    # IR and depth share an optical frame. RGB would require another reprojection.
+    gray = cv2.normalize(ir, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
+    preview = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    preview[depth <= 0, 2] = 180
+    ok, jpeg = cv2.imencode(".jpg", preview)
+    if not ok:
+        raise RuntimeError("Не удалось собрать превью Ferret")
+    return Shot(depth, intr, transform, jpeg.tobytes())

@@ -150,3 +150,60 @@ table.wz-res td b { color: #fff; font-variant-numeric: tabular-nums; }
 .wz-steps button.hide { display: none; }
 details.rs-more { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 6px; }
 details.rs-more > summary { cursor: pointer; color: var(--text2); font-size: 13px; }
+
+/* Карта поверхности в осях детали */
+[hidden] { display:none !important; }
+#col-surface, body.tab-surface #col-left, body.tab-surface #col-mid { display:none; }
+body.tab-surface #col-surface { display: flex; grid-column: span 2; }
+#sf-file { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#sf-modes { display:grid; grid-template-columns: repeat(3, 1fr); gap:8px; }
+#sf-modes button { border:1px solid var(--border); border-radius:6px; background:var(--surface2);
+  color:var(--text); font: 500 16px var(--font); padding:12px; text-align:left; cursor:pointer; }
+#sf-modes button.on { border-color:var(--blue-h); background:#294c74; cursor:default; }
+#sf-modes button:disabled:not(.on) { opacity:.5; cursor:default; }
+#sf-modes button:hover:enabled { border-color:var(--blue); }
+#sf-modes small { display:block; font-size:12px; color:#c7d4e4; margin-top:5px; }
+#sf-guide { margin:12px 0; color:var(--text2); }
+.sf-split { display:grid; grid-template-columns: minmax(0, 1.4fr) minmax(242px, 1fr); gap:14px; margin:14px 0; }
+.sf-panel { padding:14px; background:var(--bg); border-radius:6px; }
+#sf-title { font-size:17px; }
+#sf-info, #sf-errors { white-space:pre-line; font-variant-numeric:tabular-nums; line-height:1.75; }
+#sf-errors { color:var(--text2); font-size:13px; }
+#sf-warning { color:var(--orange); }
+#sf-canvas, #sf-frame { display:block; width:100%; background:var(--bg); border-radius:5px; cursor:crosshair; }
+.sf-scale { display:flex; align-items:center; gap:10px; font-size:12px; margin:5px 0; }
+.sf-scale i { flex:1; height:7px; background:linear-gradient(to right,#1685e9,#575757,#e97b16); border-radius:5px; }
+#sf-photo { position:relative; }
+#sf-photo i { position:absolute; pointer-events:none; width:18px; height:18px; transform:translate(-50%,-50%);
+  border:2px solid #6ffacc; border-radius:50%; box-shadow:0 0 0 1px #222; }
+#log3 { max-height:130px; }
+@media (max-width:1200px) {
+  body.tab-surface #col-surface { grid-column:auto; }
+  .rs-top #host, .rs-top .t { display:none; }
+  .rs-tabs button { padding:0 8px; }
+}
+@media (max-width:1040px) {
+  .sf-split { grid-template-columns:1fr; }
+  .rs-top { height:auto; flex-wrap:wrap; padding:6px 10px; }
+  .rs-tabs, .rs-tabs button { height:36px; }
+  #sf-modes { grid-template-columns:1fr; }
+  #sf-modes button { font-size:14px; padding:7px; }
+  #sf-modes small { display:inline; margin-left:8px; }
+}
+
+#sf-frame-choice { max-width:100%; height:auto; min-height:32px; white-space:normal; }
+#sf-loupe { display:block; margin-top:10px; max-width:100%; cursor:crosshair; border-radius:4px; }
+
+#walk-plan, #walk-preview { margin:10px 0; border-top:1px solid var(--border); padding-top:4px; }
+#walk-list { max-height:155px; overflow:auto; margin:10px 0; padding:6px; background:var(--bg); border-radius:5px; font-size:13px; font-variant-numeric:tabular-nums; }
+#walk-list div { display:grid; grid-template-columns:24px 1.4fr 1fr 1fr 1fr; gap:4px; padding:3px; }
+#walk-list .now { color:#82f0c2; background:#244642; }
+#walk-stage { display:block; min-height:24px; color:var(--green); }
+#walk-z { font-size:18px; font-variant-numeric:tabular-nums; margin:8px 0; }
+.walk-steps { display:grid; grid-template-columns:1.6fr repeat(3,1fr); align-items:center; gap:6px; margin:10px 0; }
+.walk-steps button { height:42px; padding:0; font-size:16px; }
+#walk-next { width:100%; margin-top:12px; }
+#walk-control .danger { width:100%; margin-bottom:12px; }
+#walk-control { border-color:var(--blue-h); }
+@media (min-width:801px) { body.walking #col-right { position:sticky; top:68px; } }
+@media (max-width:800px) { body.walking #col-right { order:-1; } }

@@ -18,12 +18,13 @@ def silence(cam):
 
 def start_dry_run(svc, arm):
     x = arm.p[0]
-    arm.p[:3] = [x, 0.0, 0.0]
-    svc.command("corner", n=1)
-    time.sleep(0.3)
-    arm.p[:3] = [x, -200.0, 100.0]
-    svc.command("corner", n=2)
-    time.sleep(0.3)
+    # Do not move the fake arm to the next corner until the worker has recorded this one.
+    for n, pos in enumerate(([x, 0.0, 0.0], [x, -200.0, 100.0]), 1):
+        arm.p[:3] = pos
+        svc.command("corner", n=n)
+        if not fakes.wait_for(lambda: svc.snapshot().get("corners", [None, None])[n - 1] == pos,
+                              3, svc, step=0.02):
+            return False
     arm.p[:3] = [x, -30.0, 20.0]
     svc.heartbeat()
     svc.command("dry_run")
@@ -61,7 +62,10 @@ class CameraStall(unittest.TestCase):
         self.assertTrue(stopped, "the move went on with the camera quiet")
         self.assertLess(time.monotonic() - t0, S.CAMERA_STALL_S + 1.0)
         self.assertIsNone(arm.target, "the MoveL must be stopped on the arm too")
-        self.assertTrue(any("камера не присылает кадры" in t for t in fakes.last_messages(self.svc, 5)))
+        # The worker publishes the log after stopping the arm. Keep the movement deadline above.
+        self.assertTrue(fakes.wait_for(
+            lambda: any("камера не присылает кадры" in t for t in fakes.last_messages(self.svc, 5)),
+            1, self.svc, step=0.02))
 
     def test_a_running_demo_is_stopped(self):
         self.svc, arm = fakes.make_service(calibrated=True)
