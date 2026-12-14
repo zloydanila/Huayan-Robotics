@@ -89,7 +89,8 @@ rawshan/                      ← корень репозитория
 │   │                         live_scanner (ICP/TSDF)
 │   ├── elfin/                пробы руки, QuickLink, IK, ql.py
 │   ├── sim/                  run_cycle.py — цикл станции, plaster_cycle.py — сканы и коррекция,
-│   │                         plaster_motion.py — кадры IK, plaster_preview.py — слой и объём
+│   │                         plaster_motion.py — кадры IK, plaster_preview.py — слой и объём,
+│   │                         plaster_physics.py — смесь и правило, plaster_whole.py — стена и позиции
 │   ├── paint/                audit_scan.py — контроль скана, orientation.py — подбор поз,
 │   │                         playback.py — кадры и слой для веб-просмотра, fixtures/ — демоданные
 │   ├── object_scan/          coverage.py — покрытие скана детали в симуляторе по граням (верх, стенки, низ у стола)

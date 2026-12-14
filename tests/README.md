@@ -2,6 +2,8 @@
 
 ## Как выбрать тесты
 
+- [Запуск с ПК](../docs/pc_start.md) — `test_launch` проверяет профили и разделение процессов.
+
 В окружении проекта из корня выполните `python -m unittest discover -s tests -p "test_paint*.py" -v`.
 Подставьте нужную маску из таблицы. Для работы в связанном дереве на Mac укажите
 `PYTHONPATH="$PWD:$PWD/tests"` перед вызовом Python из основного окружения.
@@ -10,6 +12,7 @@
 |---|---|
 | Покраска, карта, запись движений, проверки корпуса | `test_paint*.py`, `test_spray_path.py`, `test_elfin_kinematics.py` |
 | Штукатурка, сканы, автоподбор, кадры руки и коррекция | `test_plaster_cycle.py`, `test_material_sim.py` |
+| Раствор, правило, стыки, проёмы и перестановка базы | `test_plaster_physics.py` |
 | Скан детали и сетка | `test_object_scan.py` |
 | UCS, подход к стене, касания, остановка | `test_mill*.py`, `test_stops.py` |
 | Панель, режим симуляции, связи слоёв | `test_server_api.py`, `test_sim.py`, `test_layers.py` |

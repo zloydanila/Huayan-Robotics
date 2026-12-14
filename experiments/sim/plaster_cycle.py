@@ -4,6 +4,7 @@ import math
 import cv2
 import numpy as np
 
+from experiments.sim import plaster_physics as phys
 from experiments.sim.plaster_preview import CELL, HEIGHT, WIDTH, encode, sample_wall, simulate
 from rawshan.processes.plaster import trajectory as tr
 from rawshan.processes.plaster.fill_plan import compute_fill_plan
@@ -84,7 +85,7 @@ def run(target, route, speed, constant, repair=False):
     return simulate(target, route, samples=samples)
 
 
-def choose(target, width, limit, speed, constant, auto):
+def choose(target, width, limit, speed, constant, auto, predict=None):
     """Fastest predicted path within 0.35 percentage points of best coverage."""
     scores = []
     best = {}
@@ -92,6 +93,8 @@ def choose(target, width, limit, speed, constant, auto):
         route = route_for(target, w, limit)
         for v in SPEEDS if auto else (speed,):
             events, laid = run(target, route, v, constant)
+            if predict:
+                laid = predict(events, route["pitch_mm"])
             stat = metrics(target-laid, laid)
             scores.append(dict(width=int(w), speed=v, seconds=round(events[-1][0], 2),
                                wait=route["wait_s"], **stat))
@@ -139,10 +142,11 @@ def correction(measured_delta, predicted_delta, noise, limit, constant):
 
 
 def cycle(layer=5, width=60, limit=10, opening=False, constant=False, speed=100,
-          noise=.4, auto=False):
+          noise=.4, auto=False, mix="ideal", rest=45, rule=True):
     from experiments.sim.plaster_motion import playback
     if (layer not in (2, 5, 10) or width not in tr.WIDTHS_MM or limit not in tr.PASSES_MM
-            or speed not in SPEEDS or noise not in NOISE):
+            or speed not in SPEEDS or noise not in NOISE or rest not in phys.REST
+            or mix not in (*phys.MIXES, "ideal")):
         raise ValueError("Недопустимые параметры стены")
     wall = sample_wall()[0].astype(float)
     if opening:
@@ -151,19 +155,33 @@ def cycle(layer=5, width=60, limit=10, opening=False, constant=False, speed=100,
     plan = compute_fill_plan(first, CELL, layer)
     target = plan["thickness_mm"]
     plane = plan["target_offset_mm"]
-    picked, scores, (events, laid, route) = choose(target, width, limit, speed, constant, auto)
+    physics = mix != "ideal"
+    valid = np.isfinite(target)
+    def predict(rows, pitch):
+        return phys.treat(np.where(valid, first, np.nan), rows, plane, pitch, mix, rest, rule)[0]
+    picked, scores, (events, expected, route) = choose(
+        target, width, limit, speed, constant, auto, predict if physics else None)
+    if physics:
+        laid, main = phys.treat(np.where(valid, wall, np.nan), events, plane, route["pitch_mm"],
+                                mix, rest, rule, save=True)
+    else:
+        laid = expected
     actual = wall + laid
     second = scan(actual, noise, 43)
     measured_delta = plane-second
-    fixes, extra, repair = correction(measured_delta, plane-first-laid, noise, limit, constant)
+    fixes, extra, repair = correction(measured_delta, plane-first-expected, noise, limit, constant)
     timing = playback(events, fixes, TILES)
+    if physics:
+        extra, patches = phys.treat(actual, fixes, plane, repair["pitch_mm"], mix, rest, rule, save=True)
+        records = {(stage, rec["k"]): rec for stage, group in ((1, main), (3, patches)) for rec in group}
+        phys.animate(timing, records, rest, rule)
     residual = plane-actual
     before = metrics(residual, laid)
     after = metrics(residual-extra, laid+extra)
 
     def error(measured, truth):
         return round(float(np.nanpercentile(abs(measured-truth), 95)), 3)
-    return dict(nx=wall.shape[1], ny=wall.shape[0], cell=CELL, tiles=TILES, **timing,
+    return dict(nx=wall.shape[1], ny=wall.shape[0], cell=CELL, mix=mix, tiles=TILES, **timing,
                 target=encode(target), relief=encode(first), truth=encode(wall),
                 check=encode(measured_delta), plane=plane, noise=noise,
                 scanError=error(first, wall), rescanError=error(second, actual),
