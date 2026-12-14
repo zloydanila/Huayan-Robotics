@@ -401,6 +401,8 @@ class MillingProcess(Process):
             if c.get("approach"):
                 s["await_pose"] = True
                 return False
+            if c.get("post_dwell_s"):
+                return False
         return s["sent"] >= n and idle and now - s["t_last"] > 0.5
 
     _speed_pct = 30

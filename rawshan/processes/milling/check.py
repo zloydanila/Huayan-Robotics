@@ -185,7 +185,7 @@ def approach(prog, ucs, zero, current_tip, zcorr=None, from_line=0):
     safe = max(cur[2], max(0.0, top) + peak + SAFE_ABOVE_MM)
     targets = [("отход", (*cur[:2], safe)), ("переход", (*start[:2], safe))]
     # A CAM prologue G0 Z5 starts at an implicit Z0. Never touch that fictitious zero first.
-    if first.kind == "rapid" and first.pts[-1][2] > 0 and not from_line:
+    if first.kind == "rapid" and first.pts[-1][2] > 0 and first is prog.moves[0]:
         x, y = np.add(zero[:2], first.pts[-1][:2])
         targets.append(("над первым G0", (x, y, safe)))
     else:

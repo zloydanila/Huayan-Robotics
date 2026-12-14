@@ -53,19 +53,31 @@ def servo_esj_points(first, joints_list):
     return flat
 
 
-def servo_esj_ready(result, sent, size):
-    """Older controllers expose only the permission flag. Check counters when present."""
+def _servo_esj_status(result, sent, size):
+    """Parse the documented [nState,nIndex,nCount] or legacy [nState] reply."""
+    if not 1 <= size <= 500:
+        raise ElfinError("ReadServoEsJState: неверный размер пакета")
+    if len(result) not in (1, 3):
+        raise ElfinError(f"ReadServoEsJState: неверный ответ {result}")
     try:
-        if not result or float(result[0]) != 0:
-            return False
+        state = float(result[0])
+        if state not in (0, 1):
+            raise ValueError
         if len(result) == 1:
-            return True
+            return state == 0, None
         index, count = map(int, result[1:3])
+        if index != float(result[1]) or count != float(result[2]):
+            raise ValueError
     except (ValueError, TypeError, OverflowError) as exc:
         raise ElfinError(f"ReadServoEsJState: неверный ответ {result}") from exc
-    if not 0 <= index <= count or count != sent:
+    if not 0 <= index <= count or count != sent or count - index > 5000:
         raise ElfinError(f"ReadServoEsJState: индекс {index}, принято {count}, отправлено {sent}")
-    return count - index + size <= 5000
+    return state == 0 and count - index + size <= 5000, index
+
+
+def servo_esj_ready(result, sent, size):
+    """Older controllers expose only the permission flag. Check counters when present."""
+    return _servo_esj_status(result, sent, size)[0]
 
 
 @dataclass
@@ -212,6 +224,7 @@ class ElfinArm:
                           f"(FSM={self._read_fsm()}) -- last state: {self.read_state()}")
 
     def close(self):
+        self._servo_phase = None
         if self._connected:
             try:
                 self.cps.HRIF_DisConnect(self.box_id)
@@ -463,28 +476,59 @@ class ElfinArm:
     # not the controller's MoveL planner) -- milling of dense CAM G-code (rawshan/processes/milling/servo.py).
     # GrpStop ends it (stop()).
 
-    def servo_start(self, dt_s: float, lookahead_s: float):
+    _servo_phase = None
+
+    def servo_prepare(self):
+        """Clear the controller buffer once. Push a checked batch before servo_begin."""
+        self._servo_phase = None
         self._check(self.cps.HRIF_InitServoEsJ(self.box_id, self.rbt_id), "InitServoEsJ")
-        self._check(self.cps.HRIF_StartServoEsJ(self.box_id, self.rbt_id, float(dt_s), float(lookahead_s)),
-                    "StartServoEsJ")
         self._servo_sent = 0
+        self._servo_index = None
         self.servo_state_before = None
         self.servo_count_verified = False
+        self._servo_phase = "prefill"
+
+    def _servo_launch(self, dt_s, lookahead_s):
+        if not 0 < dt_s <= 1 or not 0 <= lookahead_s <= 1:
+            raise ElfinError("StartServoEsJ: неверный период или время упреждения")
+        # A failed Start has an uncertain outcome. Do not retry without a fresh Init.
+        self._servo_phase = None
+        self._check(self.cps.HRIF_StartServoEsJ(self.box_id, self.rbt_id, float(dt_s), float(lookahead_s)),
+                    "StartServoEsJ")
+        self._servo_phase = "running"
+
+    def servo_begin(self, dt_s: float, lookahead_s: float):
+        """Start the preloaded session, preserving the next point index."""
+        if self._servo_phase != "prefill" or not self._servo_sent:
+            raise ElfinError("StartServoEsJ: нет подготовленного пакета точек")
+        self._servo_launch(dt_s, lookahead_s)
+
+    def servo_start(self, dt_s: float, lookahead_s: float):
+        """Compatibility entry point. Milling uses servo_prepare, prefill, servo_begin."""
+        self.servo_prepare()
+        self._servo_launch(dt_s, lookahead_s)
 
     def servo_can_push(self, size=1) -> bool:
-        """The controller takes more points now (ReadServoEsJState; call no more often than every 20 ms)."""
+        """Call ReadServoEsJState at intervals strictly greater than 20 ms."""
+        if self._servo_phase is None or not 1 <= size <= 500:
+            raise ElfinError("ReadServoEsJState: нет сеанса или неверный размер пакета")
         result = []
         self._check(self.cps.HRIF_ReadServoEsJState(self.box_id, self.rbt_id, result), "ReadServoEsJState")
-        ready = servo_esj_ready(result, self._servo_sent, size)
-        if ready and self.servo_count_verified and len(result) < 3:
+        allowed, index = _servo_esj_status(result, self._servo_sent, size)
+        if index is None and self.servo_count_verified:
             raise ElfinError("ReadServoEsJState: контроллер перестал возвращать счётчики")
-        if ready:
-            self.servo_state_before = list(result[:3])
-            self.servo_count_verified = len(result) >= 3
-        return ready
+        if index is not None:
+            if self._servo_index is not None and index < self._servo_index:
+                raise ElfinError(f"ReadServoEsJState: индекс уменьшился с {self._servo_index} до {index}")
+            self._servo_index = index
+            self.servo_count_verified = True
+        self.servo_state_before = list(result)
+        return allowed
 
     def servo_push(self, joints_list):
         """Up to 500 joint points [J1..J6] (deg), dServoTime apart."""
+        if self._servo_phase is None:
+            raise ElfinError("PushServoEsJ: сеанс не подготовлен")
         flat = servo_esj_points(self._servo_sent, joints_list)
         self._check(self.cps.HRIF_PushServoEsJ(self.box_id, self.rbt_id, len(joints_list), flat), "PushServoEsJ")
         self._servo_sent += len(joints_list)
@@ -629,4 +673,5 @@ class ElfinArm:
 
     def stop(self):
         """Hard stop (HRIF_GrpStop) -- call on any safety violation."""
+        self._servo_phase = None
         self.cps.HRIF_GrpStop(self.box_id, self.rbt_id)  # best-effort; don't raise from a stop() call

@@ -6,8 +6,8 @@
 Пульту нужны порты контроллера 7001/9999/9977 -- общий сервер (apps/web/server.py) в это время не запускать."""
 import asyncio
 import contextlib
+import hashlib
 import logging
-import math
 import os
 import sys
  
@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles  # noqa: E402
  
 from apps.web.server import _SKIP_HEADERS, CONTROLLER_HOST, _RevalidatedStatic, FORWARD_PORTS, start_forwarders  # noqa: E402
-from apps.mill.service import JOG_DIRS, SERVICE_COMMANDS, MillService  # noqa: E402
+from apps.mill.service import JOG_DIRS, JOG_SPEED, JOG_STEP, SERVICE_COMMANDS, MillService  # noqa: E402
 from rawshan.processes.milling import programs as P  # noqa: E402
 from rawshan.processes.milling.machine import COMMANDS  # noqa: E402
  
@@ -62,11 +62,17 @@ def command_args(name, body):
             if isinstance(v, str) and v in JOG_DIRS:
                 args[k] = v
         elif k in NAME_ARGS:
-            if isinstance(v, str) and len(v) <= 120 and not any(c in v for c in "/\\\0"):
+            if isinstance(v, str) and v.strip() and len(v) <= 120 and not any(c in v for c in "/\\\0"):
                 args[k] = v.strip()
-        elif isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+        elif type(v) in (int, float) and -sys.float_info.max <= v <= sys.float_info.max:
             args[k] = v
     return args
+
+
+def _preview(name):
+    # Дайджест именно того текста, который видит оператор, как в P.parse_saved.
+    text = P.load_text(name)
+    return dict(P.preview(name, text), digest=hashlib.sha256(text.encode("utf-8")).hexdigest())
  
  
 def tile_tag():
@@ -141,16 +147,45 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
             return JSONResponse({"ok": False, "error": f"unknown command {name}"}, status_code=404)
         body = await _json(request)
         svc = request.app.state.svc
+        expected = None
+        if name in ("run", "check", "ucs_goto") and "expected" in body:
+            expected = body.pop("expected")
+            fields = {"program", "mode", "digest"} if name == "run" else {"program", "digest"}
+            if not isinstance(expected, dict) or set(expected) != fields or not all(
+                    isinstance(v, str) and 0 < len(v) <= 120 for v in expected.values()):
+                return _err("Проверьте выбранную программу и режим")
         args = command_args(name, body)
         if name in ("surface_plan", "surface_start", "surface_step", "surface_next") and (
                 set(body) != ALL_COMMANDS[name] or set(args) != ALL_COMMANDS[name]):
             return _err("Неполная команда обхода поверхности")
-        if name == "run" and ("lift" not in args or set(args) != set(body)):
-            return _err("Укажите числовое смещение прогона. Для резки нужен явный ноль")
-        if name == "ucs_point" and args.get("n") not in (1, 2, 3, 4):
+        # Не подставлять значения по умолчанию вместо испорченных полей.
+        # Например, потерянный frame=1 иначе дал бы джог в осях базы.
+        if name in ("run", "limits", "program", "ucs_point", "ucs_point_clear", "ucs_goto",
+                    "zero_here", "tool_axis", "speed", "mode", "jog", "jog_step"):
+            required = {"run": {"lift"}, "limits": set()}.get(name, ALL_COMMANDS[name])
+            if not args or set(body) != set(args) or not required.issubset(args):
+                return _err(f"Неполные или некорректные параметры команды «{name}»")
+        if name == "run":
+            line = args.get("from_line", 0)
+            force = args.get("force", 0)
+            if not 0 <= args["lift"] <= 100 or force not in (0, 1) or force and not args["lift"]:
+                return _err("Укажите подъём от 0 до 100 мм. Для резки нужен явный ноль без force")
+            if not float(line).is_integer() or line < 0:
+                return _err("Номер строки должен быть целым числом от нуля")
+        if name in ("ucs_point", "ucs_point_clear") and args["n"] not in (1, 2, 3, 4):
             return _err("Укажите номер точки от 1 до 4")
+        if name == "ucs_goto" and args["n"] not in (2, 3, 4):
+            return _err("Укажите номер точки от 2 до 4")
+        if name in ("jog", "jog_step"):
+            if args["frame"] not in (0, 1) or not JOG_SPEED[0] <= args["speed"] <= JOG_SPEED[1]:
+                return _err("Проверьте оси и скорость джога")
+            if name == "jog_step" and not JOG_STEP[0] <= args["dist"] <= JOG_STEP[1]:
+                return _err("Проверьте шаг джога")
+        if expected is not None:
+            args["expected"] = expected
         svc.heartbeat()
-        svc.command(name, **args)
+        if svc.command(name, **args) is False:
+            return _err("Команда уже обрабатывается или идёт остановка", 409)
         return {"ok": True}
  
     # --- программы G-code (без робота) -----------------------------------------
@@ -167,7 +202,7 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
             return _err("нет текста программы")
         try:
             name = await asyncio.to_thread(P.save, name, text)
-            out = await asyncio.to_thread(P.preview, name, text)
+            out = await asyncio.to_thread(_preview, name)
         except P.ProgramError as e:
             return _err(e)
         except Exception as e:
@@ -178,7 +213,7 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
     @app.get("/mill/api/program")
     async def api_program(name: str):
         try:
-            out = await asyncio.to_thread(P.preview, name)
+            out = await asyncio.to_thread(_preview, name)
         except P.ProgramError as e:
             return _err(e, 404)
         except Exception as e:

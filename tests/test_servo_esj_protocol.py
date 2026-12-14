@@ -63,3 +63,97 @@ class ServoProtocol(unittest.TestCase):
         self.assertFalse(servo_esj_ready(['0','199','5000'], 5000, 200))
         with self.assertRaises(ElfinError):
             servo_esj_ready(['0','0','100'], 200, 200)
+
+    def test_prefill_before_start_on_the_wire(self):
+        state = ["0", "0", "0"]
+
+        def reply(cmd, result):
+            if cmd.startswith("ReadServoEsJState"):
+                result.extend(state)
+            return 0
+
+        self.wire.reset_mock()
+        self.wire.sendAndRecv.side_effect = reply
+        self.arm.servo_prepare()
+        with self.assertRaises(ElfinError):
+            self.arm.servo_begin(.01, .05)
+        self.assertTrue(self.arm.servo_can_push(2))
+        self.arm.servo_push([[0]*6, [1]*6])
+        self.arm.servo_begin(.01, .05)
+        with self.assertRaises(ElfinError):
+            self.arm.servo_begin(.01, .05)
+        state[:] = ["0", "1", "2"]
+        self.assertTrue(self.arm.servo_can_push(1))
+        self.arm.servo_push([[2]*6])
+        cmds = [call.args[0] for call in self.wire.sendAndRecv.call_args_list]
+        self.assertEqual([cmd.split(",")[0] for cmd in cmds], [
+            "InitServoEsJ", "ReadServoEsJState", "PushServoEsJ",
+            "StartServoEsJ", "ReadServoEsJState", "PushServoEsJ"])
+        self.assertEqual(cmds[3], "StartServoEsJ,0,0.01,0.05,;")
+        self.assertTrue(cmds[5].startswith("PushServoEsJ,0,1,2,"))
+        self.arm.stop()
+        self.wire.reset_mock()
+        with self.assertRaises(ElfinError):
+            self.arm.servo_push([[1]*6])
+        self.wire.sendAndRecv.assert_not_called()
+
+    def test_rejected_prefill_never_starts(self):
+        self.arm.cps.HRIF_GetErrorCodeStr = Mock()
+        for code in (40072, 20007):
+            self.wire.sendAndRecv.return_value = 0
+            self.arm.servo_prepare()
+            self.wire.reset_mock()
+            self.wire.sendAndRecv.return_value = code
+            with self.assertRaisesRegex(ElfinError, str(code)):
+                self.arm.servo_push([[1]*6])
+            with self.assertRaises(ElfinError):
+                self.arm.servo_begin(.01, .05)
+            self.assertEqual(self.arm._servo_sent, 0)
+            self.assertEqual(self.wire.sendAndRecv.call_count, 1)
+
+    def test_invalid_start_and_faulted_start_cannot_replay(self):
+        self.arm.servo_prepare()
+        self.arm.servo_push([[1]*6])
+        self.wire.reset_mock()
+        for dt, look in [(0, .05), (.01, float("nan")), (2, .05), (.01, -1)]:
+            with self.assertRaises(ElfinError):
+                self.arm.servo_begin(dt, look)
+        self.wire.sendAndRecv.assert_not_called()
+        self.arm.cps.HRIF_GetErrorCodeStr = Mock()
+        self.wire.sendAndRecv.return_value = 20018
+        with self.assertRaisesRegex(ElfinError, "20018"):
+            self.arm.servo_begin(.01, .05)
+        with self.assertRaises(ElfinError):
+            self.arm.servo_begin(.01, .05)
+        self.assertEqual(self.wire.sendAndRecv.call_count, 1)
+
+    def test_busy_replies_cannot_hide_counter_changes(self):
+        self.arm.servo_push([[0]*6, [1]*6])
+        replies = iter([["1", "1", "2"], ["1"], ["1", "0", "2"], ["1", "1", "3"]])
+
+        def status(_box, _robot, result):
+            result.extend(next(replies))
+            return 0
+
+        self.arm.cps.HRIF_ReadServoEsJState = status
+        self.assertFalse(self.arm.servo_can_push())
+        self.assertTrue(self.arm.servo_count_verified)
+        for _ in range(3):
+            with self.assertRaises(ElfinError):
+                self.arm.servo_can_push()
+
+    def test_bad_status_does_not_wait_forever_or_authorize_packets(self):
+        for state in ([], ["0", "0"], ["1", "0"], ["2"], ["NaN"], ["0", 0.1, 0],
+                      ["0", "1", "0"], ["0", "0", "0", "1"], ["-1"]):
+            with self.subTest(state=state), self.assertRaises(ElfinError):
+                servo_esj_ready(state, 0, 25)
+        with self.assertRaises(ElfinError):
+            servo_esj_ready(["1", "0", "5001"], 5001, 25)
+
+    def test_indices_continue_after_five_thousand_points(self):
+        for start in range(0, 5500, 500):
+            state = ["0", str(max(0, start-4500)), str(start)]
+            self.assertTrue(servo_esj_ready(state, start, 500))
+            self.arm.servo_push([[0]*6]*500)
+            fields = self.wire.sendAndRecv.call_args.args[0].split(',')
+            self.assertEqual(fields[3:-1:7], list(map(str, range(start, start+500))))

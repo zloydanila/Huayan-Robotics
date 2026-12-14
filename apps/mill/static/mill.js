@@ -15,7 +15,8 @@
     if (p && p.guide && p.guide.active && walkMine)
       fetch(API + "/cmd/stop", {method:"POST", keepalive:true})["catch"](function () {});
   }
-  var view = null, viewLoading = null, shown = "", marksKey = "", resyncAt = 0, runLine = 0;
+  var view = null, viewLoading = null, shown = "", marksKey = "", runLine = 0;
+  var preview = null, opening = false, initialProgram = true;
   var ucsKey = null, logKey = "";
   var frame = 0, jmode = "hold", jspeed = 10, jstep = 1;
   try {
@@ -24,6 +25,10 @@
     jspeed = +localStorage.getItem("mill.jspeed") || 10;
     jstep = +localStorage.getItem("mill.jstep") || 1;
   } catch (e) { /* без хранилища -- значения по умолчанию */ }
+  if (frame !== 1) frame = 0;
+  if (jmode !== "step") jmode = "hold";
+  if ([2, 10, 30].indexOf(jspeed) < 0) jspeed = 10;
+  if ([0.1, 1, 10].indexOf(jstep) < 0) jstep = 1;
   function save(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* ничего */ } }
 
   function $(id) { return document.getElementById(id); }
@@ -45,16 +50,62 @@
     if (body !== undefined) { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
     return fetch(API + path, opt).then(function (r) { return r.json(); });
   }
+  var pollSeq = 0, renderedSeq = 0, pending = {};
+  function cmdError(text) {
+    $("cmd-error").textContent = text;
+    $("cmd-error").hidden = !text;
+  }
   function send(cmd, args) {
-    return api("POST", "/cmd/" + cmd, args || {}).then(poll)["catch"](function () {});
+    if (cmd === "stop") stopJog(true);
+    if (!lastRendered && ["run", "check", "ucs_goto", "resume", "jog_step", "surface_start", "surface_next", "surface_step"].indexOf(cmd) >= 0) {
+      cmdError("Нет актуального состояния робота. Дождитесь восстановления связи.");
+      return;
+    }
+    var single = ["run", "check", "ucs_goto", "resume", "pause", "ucs_point"].indexOf(cmd) >= 0;
+    if (single && pending[cmd]) return;
+    if (single) pending[cmd] = true;
+    args = args || {};
+    var m = state.machine || {};
+    if (cmd === "run" || cmd === "check" || cmd === "ucs_goto") {
+      args.expected = {program:m.program, digest:preview && preview.digest};
+      if (cmd === "run") {
+        args.expected.mode = m.mode;
+      }
+    }
+    if (cmd !== "jog_stop") cmdError("");
+    return api("POST", "/cmd/" + cmd, args).then(function (r) {
+      if (!r || !r.ok) cmdError(r && r.error || "Команда не принята");
+      return poll();
+    })["catch"](function () {
+      cmdError("Нет подтверждения команды «" + cmd + "». Проверьте состояние робота.");
+    }).then(function () {
+      if (single) setTimeout(function () { delete pending[cmd]; }, 450);
+    });
   }
   function poll() {
-    return api("GET", "/state").then(function (s) { state = s || {}; render(state); lastRendered = Date.now(); })["catch"](function () {
+    var seq = ++pollSeq;
+    return api("GET", "/state").then(function (s) {
+      if (seq <= renderedSeq) return;
+      if (!s || !s.machine) throw new Error("нет состояния");
+      renderedSeq = seq;
+      state = s;
+      if (initialProgram) {
+        initialProgram = false;
+        if (s.machine.program) openSaved(s.machine.program, true);
+      }
+      render(state);
+      lastRendered = Date.now();
+    })["catch"](function () {
+      if (seq < renderedSeq) return;
+      renderedSeq = seq;
+      lastRendered = 0;
+      stopJog();
       tag($("conn"), "err", "нет связи с сервером");
     });
   }
   setInterval(poll, POLL_MS);
   setInterval(function () {
+    if (Date.now() - lastRendered > 1200) return;
     api("POST", "/heartbeat", walkVisible() ? {owner:owner} : {})["catch"](function () {});
   }, HEARTBEAT_MS);
   window.addEventListener("pagehide", stopWalk);
@@ -98,13 +149,28 @@
       if (select) $("prog-list").value = select;
     })["catch"](function () {});
   }
-  function showProgram(d) {
+  function beginOpen(name) {
+    initialProgram = false;
+    opening = true;
+    preview = null;
+    shown = "";
+    if (view) { view.dispose(); view = null; }
+    $("view-ctl").style.display = "none";
+    $("view").textContent = "";
+    setHtml($("prog-probs"), "");
+    setHtml($("prog-sum"), '<span class="rs-muted">Открываю ' + esc(name) + "…</span>");
+    tag($("prog-tag"), "", "");
+    render(state);
+  }
+  function showProgram(d, readOnly) {
+    opening = false;
     if (!d || d.error) {
       setHtml($("prog-sum"), '<span class="rs-err">' + esc(d ? d.error : "нет ответа") + "</span>");
       tag($("prog-tag"), "err", "ошибка");
       return;
     }
-    send("program", { program: d.name });
+    preview = d;
+    if (!readOnly) send("program", { program: d.name });
     var st = d.stats || {}, b = d.cut_bounds || d.bounds;
     tag($("prog-tag"), d.ok ? "ok" : "err", d.ok ? "программа годится" : "есть ошибки");
     setHtml($("prog-sum"), "<div><b style=\"color:#fff\">" + esc(d.name) + "</b> · строк " + d.lines + " · перемещений " + st.moves + "</div>" +
@@ -118,18 +184,19 @@
       return '<div style="color:' + C.orange + '">строка ' + w[0] + ": " + esc(w[1]) + "</div>";
     }).join(""));
     loadViewer().then(function () {
+      if (preview !== d) return;
       if (view) view.dispose();
       view = RawshanGcode3D.mount($("view"), d, { height: 420, background: 0xf4f6f8 });
-      shown = d.name; marksKey = "";
+      shown = d.name; marksKey = ""; runLine = 0;
       view.showRapids($("rapids").checked);
       $("view-ctl").style.display = "";
-    })["catch"](function () { setHtml($("view"), '<div class="rs-err" style="padding:12px">Не удалось открыть 3D</div>'); });
+    })["catch"](function () { if (preview === d) $("view").textContent = "Не удалось открыть 3D"; });
   }
   $("file").addEventListener("change", function (e) {
     var f = e.target.files && e.target.files[0];
     e.target.value = "";
     if (!f) return;
-    setHtml($("prog-sum"), '<span class="rs-muted">Читаю ' + esc(f.name) + "…</span>");
+    beginOpen(f.name);
     var rd = new FileReader();
     rd.onload = function () {
       api("POST", "/program", { name: f.name, text: String(rd.result) }).then(function (d) {
@@ -140,11 +207,14 @@
     rd.onerror = function () { showProgram({ error: "не удалось прочитать файл" }); };
     rd.readAsText(f);
   });
+  function openSaved(n, readOnly) {
+    beginOpen(n);
+    api("GET", "/program?name=" + encodeURIComponent(n)).then(function (d) {
+      showProgram(d, readOnly);
+    })["catch"](function () { showProgram(null); });
+  }
   $("prog-list").addEventListener("change", function (e) {
-    var n = e.target.value;
-    if (!n) return;
-    setHtml($("prog-sum"), '<span class="rs-muted">Открываю ' + esc(n) + "…</span>");
-    api("GET", "/program?name=" + encodeURIComponent(n)).then(showProgram)["catch"](function () { showProgram(null); });
+    if (e.target.value) openSaved(e.target.value, false);
   });
   $("rapids").addEventListener("change", function (e) { if (view) view.showRapids(e.target.checked); });
   $("hl-line").addEventListener("input", function (e) { if (view) view.highlightLine(+e.target.value); });
@@ -170,7 +240,12 @@
   }
 
   $("b-air").addEventListener("click", function () {
-    var c = (state.machine || {}).check, lift = Math.max(1, +$("lift").value || 10);
+    if (!$("lift").reportValidity()) return;
+    var c = (state.machine || {}).check, lift = +$("lift").value;
+    if (c && c.min_z != null && c.min_z + lift <= 0) {
+      cmdError("Прогон достигает поверхности. Увеличьте подъём или проверьте ноль Z.");
+      return;
+    }
     if (c && c.worst === "bad") {
       if (window.confirm("Проверка нашла красные точки (" + c.counts.bad + ").\nПрогон в воздухе всё равно, на " + lift +
           " мм по +Z детали? Увеличение зазора не гарантирует досягаемость.")) send("run", { lift: lift, force: 1 });
@@ -183,20 +258,19 @@
         "Держите руку на «СТОП». Начать?")) send("run", { lift: 0 });
   });
 
-  var fromEdited = false, fromKey = "";
-  $("from-line").addEventListener("input", function () { fromEdited = true; });
+  var fromKey = "";
   $("b-from").addEventListener("click", function () {
-    var m = state.machine || {}, r = m.resume_at, n = Math.floor(+$("from-line").value || 0);
-    if (n < 1) { window.alert("Укажите номер строки программы"); return; }
+    if (!$("from-line").reportValidity()) return;
+    var m = state.machine || {}, r = m.resume_at, n = +$("from-line").value;
     var lift = r && r.program === m.program ? +r.lift || 0 : 0, c = m.check;
     var txt = lift ? "Прогон в воздухе (+" + lift + " мм) со строки " + n : "Резка со строки " + n;
-    if (!window.confirm(txt + " программы «" + m.program + "».\nРука отойдёт по +Z детали и перейдёт к началу строки " + n +
+    var warning = lift && c && c.worst === "bad" ? "Проверка нашла красные точки (" + c.counts.bad + ").\n" : "";
+    if (!window.confirm(warning + txt + " программы «" + m.program + "».\nРука отойдёт по +Z детали и перейдёт к началу строки " + n +
         " и спустится на подаче" + (lift ? "" : " (перед спуском попросит включить шпиндель)") +
         ", дальше — по программе.\nДержите руку на «СТОП». Начать?")) return;
     var kw = { lift: lift, from_line: n };
     if (lift && c && c.worst === "bad") kw.force = 1;
     send("run", kw);
-    fromEdited = false;
   });
 
   // --- скорость и ограничения ---------------------------------------------------------------------
@@ -237,19 +311,23 @@
   var jogTimer = null, jogBtn = null;
   function startJog(btn) {
     stopJog();
+    if (Date.now() - lastRendered > 1200) return;
     var dir = btn.getAttribute("data-jog");
     if (jmode === "step") { send("jog_step", { dir: dir, dist: jstep, speed: jspeed, frame: frame }); return; }
     jogBtn = btn; btn.classList.add("held");
-    var tick = function () { api("POST", "/cmd/jog", { dir: dir, speed: jspeed, frame: frame })["catch"](function () {}); };
+    var tick = function () {
+      if (Date.now() - lastRendered > 1200) { stopJog(); return; }
+      api("POST", "/cmd/jog", { dir: dir, speed: jspeed, frame: frame })["catch"](function () { stopJog(); });
+    };
     tick();
     jogTimer = setInterval(tick, JOG_REPEAT_MS);
   }
-  function stopJog() {
+  function stopJog(stopping) {
     if (!jogTimer) return;
     clearInterval(jogTimer); jogTimer = null;
     if (jogBtn) jogBtn.classList.remove("held");
     jogBtn = null;
-    send("jog_stop");
+    if (stopping !== true) send("jog_stop");
   }
   document.addEventListener("pointerdown", function (e) {
     var b = e.target.closest("[data-jog]");
@@ -342,16 +420,20 @@
       frame === 1 && !m.ucs ? "Оси детали по фрезе: X, Y — вдоль детали, Z− — к детали, Z+ — от неё." :
       jmode === "step" ? "Каждое нажатие — шаг " + jstep + " мм." : "Держите кнопку — рука едет; отпустили — стоит.";
 
-    // программа: сервер мог забыть (перезапуск) -- напомнить
-    if (!walking && shown && m.program !== shown && Date.now() - resyncAt > 3000) { resyncAt = Date.now(); send("program", { program: shown }); }
+    var same = preview && preview.ok && preview.name === m.program;
+    $("file").disabled = $("prog-list").disabled = opening || busy || !!chk;
+    $("mode-seg").querySelectorAll("button").forEach(function (b) { b.disabled = busy; });
 
     // проверка
     var why = !ready ? "подключите робота" : !m.ucs ? "задайте UCS" : !m.program ? "откройте программу" : busy ? "идёт программа" : "";
+    if (!why && same && m.ucs_targets && m.ucs_targets.digest && preview.digest !== m.ucs_targets.digest) why = "файл заменён, откройте его заново";
+    if (!why && !same) why = "откройте актуальный файл программы";
     if (!why && m.surface && !m.surface.ready) why = "завершите настройку поверхности Z";
     $("b-check").disabled = !!why || !!chk;
     $("why").textContent = chk ? "" : why;
     $("b-ccancel").style.display = chk ? "" : "none";
-    var c = m.check, h = "";
+    var stale = m.check && (!same || m.check.digest !== preview.digest);
+    var c = stale ? null : m.check, h = stale ? "Файл и проверка различаются. Откройте актуальную программу и проверьте заново." : "";
     if (chk) h = '<div class="rs-muted">Проверяю «' + esc(chk.program) + "»… " + chk.pct + "%</div>" + bar(chk.pct);
     else if (c && c.program === m.program) {
       var col = c.worst === "ok" ? C.green : c.worst === "warn" ? C.orange : C.red;
@@ -376,8 +458,8 @@
     $("b-resume").disabled = !run || !run.paused;
     $("b-stop").disabled = !ready;
     var ra = m.resume_at && m.resume_at.program === m.program ? m.resume_at : null;
-    var rk = ra ? ra.program + "/" + ra.line : "";
-    if (rk !== fromKey) { fromKey = rk; if (ra && !fromEdited) $("from-line").value = ra.line; }
+    var rk = [m.program, c && c.digest, ra && ra.line, ra && ra.lift].join("/");
+    if (rk !== fromKey) { fromKey = rk; $("from-line").value = ra ? ra.line : ""; }
     $("b-from").disabled = !!why || !!run || !!chk || !(c && c.program === m.program) ||
       (!(ra && ra.lift) && c.worst === "bad");
     $("from-note").textContent = ra ? "остановка на строке " + ra.line + (ra.lift ? " (прогон в воздухе +" + ra.lift + " мм)" : "") : "";
@@ -390,7 +472,13 @@
           (run.slow && run.slow > 1.3 ? ' <span class="rs-muted">(рука в ' + run.slow + " раза медленнее плана)</span>" : "") : "") +
         (run.paused ? " — <b>пауза</b>" : "") + "</div>" + bar(pct) +
         (run.prompt ? '<div style="color:' + C.orange + '">' + esc(run.prompt) + "</div>" : "");
-      if (view && run.line && run.line !== runLine) {
+      if (run.servo) {
+        var sv = run.servo, phase = {ik:"расчёт углов", prefill:"заполнение буфера", running:"поток", pause:"пауза"};
+        rh += '<div class="rs-muted">ServoEsJ · участок ' + sv.chunk + "/" + sv.chunks + " · " +
+          phase[sv.phase] + " · рассчитано " + sv.solved + ", принято " + sv.accepted + " из " + sv.points +
+          " точек. Прогресс движения оценочный.</div>";
+      }
+      if (view && same && run.line && run.line !== runLine) {
         runLine = run.line;
         if (view.setProgress) view.setProgress(run.line); else view.highlightLine(run.line);
         $("hl-line").value = run.line;
@@ -409,7 +497,7 @@
     if (document.activeElement !== $("ovr") && m.speed_pct) { $("ovr").value = m.speed_pct; $("ovr-v").textContent = m.speed_pct + "%"; }
     segOn("mode-seg", "data-mode", m.mode || "queue");
     $("mode-note").textContent = m.mode === "servo" ? "Поток — проба: первый раз прогоном в воздухе, рука на СТОП. " +
-      "Ползунок — на кусок до остановки (M3/M0), пауза = СТОП с продолжением со строки." : "";
+      "Изменение скорости действует со следующего запуска, пауза = СТОП с продолжением со строки." : "";
     var lim = m.limits || {}, rng = m.limits_range;
     if (rng && JSON.stringify(rng) !== limRangeKey) {          // верх полей -- с учётом скорости контроллера
       limRangeKey = JSON.stringify(rng);
@@ -455,7 +543,8 @@
   $("wz-back").addEventListener("click", function () { wzMove(-1); });
   $("wz-part-frame").addEventListener("click", function () {
     send("part_frame");
-    frame = 1; save("mill.frame", frame);                 // дальше водим в осях детали
+    frame = 1; save("mill.frame", frame);
+    jogUi();
   });
   $("wz-goto").addEventListener("click", function () {
     var t = ((state.machine || {}).ucs_targets || {}), p = (t.pts || {})[wz];
@@ -467,6 +556,7 @@
     send("ucs_goto", { n: wz });
     frame = 1; save("mill.frame", frame);                 // касание -- Z− в осях детали
     jmode = "step"; save("mill.jmode", jmode);
+    jogUi();
   });
   $("wz-p4clear").addEventListener("click", function () { send("ucs_point_clear", { n: 4 }); });
   $("wz-recalc").addEventListener("click", function () { send("tool_axis_from_points"); });
@@ -577,8 +667,8 @@
     var tg = m.ucs_targets || {}, tp = (tg.pts || {})[wz];
     $("wz-goto-row").style.display = wz >= 2 && wz <= 4 && (tg.ok || m.program) ? "" : "none";
     $("wz-goto").textContent = "Подвезти к точке " + wz;
-    $("wz-goto").disabled = !free || !m.ucs_retract || !tg.ok || !pts[0] || !m.part_axes || !m.tool_axis_verified || !!(m.run);
-    setHtml($("wz-goto-info"), !tg.ok ? esc(tg.reason || "") :
+    $("wz-goto").disabled = !free || !tp || !preview || preview.digest !== tg.digest || preview.name !== m.program || !m.ucs_retract || !tg.ok || !pts[0] || !m.part_axes || !m.tool_axis_verified || !!(m.run);
+    setHtml($("wz-goto-info"), !tp && tg.ok ? "" : !tg.ok ? esc(tg.reason || "") :
       !pts[0] ? "сначала точка 1 (ноль программы)" : !m.part_axes ? "нажмите «Фреза перпендикулярно детали»" :
       !m.tool_axis_verified ? "ось фрезы не взята по касаниям: первый раз снимите точки вручную и «Посчитать UCS»" :
       "угол программы X " + tp[0] + ", Y " + tp[1] + " мм (программа " + tg.size[0] + " × " + tg.size[1] + " мм с запасом)");

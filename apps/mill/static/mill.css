@@ -37,6 +37,7 @@ label.rs-b { position: relative; }
 .rs-tag.hd { color: #fff; background: rgba(255,255,255,.18); border-color: rgba(255,255,255,.35); }
 .rs-muted { color: var(--text3); font-size: 12px; }
 .rs-err { color: var(--red); }
+#cmd-error { position: sticky; top: 54px; z-index: 9; background: #291a20; padding: 8px 16px; }
 .rs-row { display: flex; align-items: center; gap: 8px; margin: 8px 0; flex-wrap: wrap; }
 .rs-bar { height: 6px; border-radius: 3px; background: var(--surface2); overflow: hidden; margin: 6px 0; }
 .rs-bar i { display: block; height: 100%; background: var(--blue); width: 0; transition: width .25s; }
