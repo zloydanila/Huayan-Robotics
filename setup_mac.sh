@@ -14,6 +14,9 @@
 #   5. Check: pyorbbecsdk loads our SDK, lists cameras.
 #
 # Usage:   ./setup_mac.sh            (again after `git pull` if vendor/orbbec-sdk changed: --rebuild)
+#          PYTHON=/path/to/python3.12 ./setup_mac.sh   (your own Python 3.12, e.g. from uv -- then
+#          Homebrew python@3.12 is not installed; the system python3 is never touched):
+#          PYTHON="$(~/.local/bin/uv python find 3.12)" ./setup_mac.sh
 #          ./setup_mac.sh --rebuild  (build the SDK again)
 #          ./setup_mac.sh --sdk-only (only steps 3-5)
 # Runs on Linux too (system python3.12, no Homebrew) -- handy for a test bench.
@@ -53,17 +56,22 @@ if [ "$OS" = "Darwin" ]; then
     fi
     command -v brew >/dev/null 2>&1 || die "Homebrew not found. Install it from https://brew.sh (one command in Terminal), then run ./setup_mac.sh again."
     if [ "$SDK_ONLY" = 0 ]; then
-        for p in python@3.12 cmake libusb; do
-            brew list --versions "$p" >/dev/null 2>&1 || brew install "$p"
+        PKGS="cmake libusb"
+        [ -n "${PYTHON:-}" ] || PKGS="python@3.12 $PKGS"
+        for p in $PKGS; do
+            # only this package: no auto-update, no upgrades of what is already installed
+            brew list --versions "$p" >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 \
+                HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install "$p"
         done
     fi
-    PY="$(brew --prefix python@3.12)/bin/python3.12"
+    PY="${PYTHON:-$(brew --prefix python@3.12)/bin/python3.12}"
 else
     say "1/5 (Linux) python3.12, cmake, g++ from the system"
-    PY="$(command -v python3.12 || true)"
+    PY="${PYTHON:-$(command -v python3.12 || true)}"
     for t in cmake g++; do command -v "$t" >/dev/null 2>&1 || die "$t not found (apt install cmake g++)"; done
 fi
-[ -x "$PY" ] || die "Python 3.12 not found"
+[ -x "$PY" ] || die "Python 3.12 not found ($PY)"
+"$PY" -c 'import sys; sys.exit(sys.version_info[:2] != (3, 12))' || die "$PY is not Python 3.12 (open3d / pyorbbecsdk2 wheels need 3.12)"
 
 # ---------------------------------------------------------------- 2. .venv-mac
 if [ "$SDK_ONLY" = 0 ]; then
