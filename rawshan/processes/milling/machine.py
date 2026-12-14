@@ -936,7 +936,7 @@ class Machine:
             s["asked"].add(s["pause_k"])
         s.update(paused=False, pause_k=None, prompt="")
 
-    def stop(self, reason=""):
+    def stop(self, reason="", *, remember=True):
         """СТОП: рука встаёт, очередь контроллера очищается (GrpStop), программа снимается."""
         if self.scanning:
             self.scanning[1].set()
@@ -957,7 +957,9 @@ class Machine:
             raise
         was = self.job is not None
         try:
-            if was:
+            if not remember:
+                self.resume_at = None
+            elif was:
                 self._remember_stop(self.job)
         except Exception:
             # the resume line is a convenience; the emergency path must never fail on it
@@ -1069,8 +1071,8 @@ class Machine:
         # отдать контроллеру
         if sv["k_push"] < sv["k_ik"] and now - sv["t_read"] >= SV.READ_EVERY_S:
             sv["t_read"] = now
-            if arm.servo_can_push() and not self.stop_requested():
-                m = min(SV.BATCH, sv["k_ik"] - sv["k_push"])
+            m = min(SV.BATCH, sv["k_ik"] - sv["k_push"])
+            if arm.servo_can_push(m) and not self.stop_requested():
                 arm.servo_push(sv["joints"][sv["k_push"]:sv["k_push"] + m])
                 sv["k_push"] += m
         i = min(int((now - sv["started"]) / SV.DT_S), sv["k_push"] - 1, n - 1)
@@ -1159,7 +1161,11 @@ class Machine:
                     self.msg(self._done_text(self.job))
                     self.job = None
             except RuntimeError as e:
-                self.stop(str(e))
+                # Stream progress is estimated by time. On failure it cannot identify a resume line.
+                if j.get("servo"):
+                    self.stop(f"{e}. Проверьте позицию и траекторию заново", remember=False)
+                else:
+                    self.stop(str(e))
         elif self._check_job is not None:
             self._check_tick()
 

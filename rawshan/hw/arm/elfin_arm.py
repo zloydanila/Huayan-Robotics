@@ -13,6 +13,7 @@ the whole process, including whatever is driving the Ferret scanner in the
 same session, is not an acceptable failure mode here. This module raises
 ElfinError instead so a caller can catch it and decide what to do.
 """
+import math
 import sys
 import time
 from dataclasses import dataclass
@@ -37,6 +38,34 @@ class ElfinError(RuntimeError):
     """Raised on any HRIF_* nonzero return code, or on an unsafe robot state
     noticed while polling -- never os._exit(). Callers get a normal Python
     exception to catch/log/retry."""
+
+
+def servo_esj_points(first, joints_list):
+    """CPS serializes this list verbatim. Each point starts with its session index."""
+    if first < 0 or not 1 <= len(joints_list) <= 500:
+        raise ElfinError("PushServoEsJ: неверный индекс или размер пакета")
+    flat = []
+    for index, joints in enumerate(joints_list, first):
+        if len(joints) != 6 or not all(math.isfinite(v) for v in joints):
+            raise ElfinError(f"PushServoEsJ: точка {index} должна содержать шесть конечных углов")
+        flat.append(index)
+        flat.extend(round(float(v), 4) for v in joints)
+    return flat
+
+
+def servo_esj_ready(result, sent, size):
+    """Older controllers expose only the permission flag. Check counters when present."""
+    try:
+        if not result or float(result[0]) != 0:
+            return False
+        if len(result) == 1:
+            return True
+        index, count = map(int, result[1:3])
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ElfinError(f"ReadServoEsJState: неверный ответ {result}") from exc
+    if not 0 <= index <= count or count != sent:
+        raise ElfinError(f"ReadServoEsJState: индекс {index}, принято {count}, отправлено {sent}")
+    return count - index + size <= 5000
 
 
 @dataclass
@@ -438,17 +467,19 @@ class ElfinArm:
         self._check(self.cps.HRIF_InitServoEsJ(self.box_id, self.rbt_id), "InitServoEsJ")
         self._check(self.cps.HRIF_StartServoEsJ(self.box_id, self.rbt_id, float(dt_s), float(lookahead_s)),
                     "StartServoEsJ")
+        self._servo_sent = 0
 
-    def servo_can_push(self) -> bool:
+    def servo_can_push(self, size=1) -> bool:
         """The controller takes more points now (ReadServoEsJState; call no more often than every 20 ms)."""
         result = []
         self._check(self.cps.HRIF_ReadServoEsJState(self.box_id, self.rbt_id, result), "ReadServoEsJState")
-        return bool(result) and int(float(result[0])) == 0
+        return servo_esj_ready(result, self._servo_sent, size)
 
     def servo_push(self, joints_list):
         """Up to 500 joint points [J1..J6] (deg), dServoTime apart."""
-        flat = [round(float(v), 4) for q in joints_list for v in q]
+        flat = servo_esj_points(self._servo_sent, joints_list)
         self._check(self.cps.HRIF_PushServoEsJ(self.box_id, self.rbt_id, len(joints_list), flat), "PushServoEsJ")
+        self._servo_sent += len(joints_list)
 
     def hold(self):
         """Pause the motion (GrpInterrupt): decelerate on the path, the queue is kept."""

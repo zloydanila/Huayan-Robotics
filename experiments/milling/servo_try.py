@@ -25,6 +25,8 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import path_try as PT  # noqa: E402  (связь, позы, очередь MoveL, окружность -- оттуда)
 
+from rawshan.hw.arm.elfin_arm import servo_esj_points, servo_esj_ready  # noqa: E402
+
 cps, BOX, RBT = PT.cps, PT.BOX, PT.RBT
 OUT = PT.OUT
 ZERO6 = [0.0] * 6               # TCP и UCS для обратной кинематики: поза фланца в базе (как у нас, TCP = 0)
@@ -101,9 +103,9 @@ def servo(title, xy, stop_at=None):
             now = time.monotonic() - t0
             if k < n and not stopped:
                 st = PT.call(cps.HRIF_ReadServoEsJState, BOX, RBT, what="ReadServoEsJState")
-                if st and int(float(st[0])) == 0:
+                if servo_esj_ready(st, k, min(BATCH, n - k)):
                     part = js[k:k + BATCH]
-                    flat = [round(v, 4) for q in part for v in q]
+                    flat = servo_esj_points(k, part)
                     PT.do(cps.HRIF_PushServoEsJ, BOX, RBT, len(part), flat, what="PushServoEsJ")
                     log.append(dict(t=round(now, 3), push=k, n=len(part)))
                     k += len(part)

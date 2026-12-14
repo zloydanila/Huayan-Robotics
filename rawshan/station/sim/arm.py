@@ -416,12 +416,12 @@ class SimArm:
         self._refuse_if_faulted("ServoEsJ")
         self.servo = dict(dt=float(dt_s), pts=[], t0=None)
 
-    def servo_can_push(self):
+    def servo_can_push(self, size=1):
         sv = self.servo
         if sv is None:
             return False
         done = 0 if sv["t0"] is None else int((time.monotonic() - sv["t0"]) / sv["dt"])
-        return len(sv["pts"]) - done < 400                  # a buffer of ~4 s, like a controller's
+        return len(sv["pts"]) - done + size <= 400                  # a buffer of ~4 s, like a controller's
 
     def servo_push(self, joints_list):
         assert self.servo is not None and 1 <= len(joints_list) <= 500
