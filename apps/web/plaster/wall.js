@@ -59,12 +59,26 @@
   };
   canvas.onpointerleave=()=>{probe=null;$("probe").hidden=true;};
 
+  // Scrubbing uses the last completed lift and the current set of strokes.
+  function layerState(t){
+    const phases=data.material||[];
+    const p=phases.findLast(item=>t>=item.start);
+    if(!p){laid.fill(0);return {from:-1};}
+    const flow=t<p.settledAt, blade=!flow&&t<p.end;
+    const frac=flow?(t-p.start)/(p.settledAt-p.start):blade?(t-p.settledAt)/(p.end-p.settledAt):1;
+    const line=Math.floor(frac*data.ny)*data.nx;
+    for(let i=0;i<laid.length;i++){
+      laid[i]=p.final[i]===-32768?0:(flow?p.wet[i]+frac*(p.settled[i]-p.wet[i]):
+        blade&&i>=line?p.settled[i]:p.final[i])/100;
+    }
+    return {from:p.end,flow,blade,frac};
+  }
   // Rebuild from stroke contributions on seek. Dry transfers never add material.
   function draw(t){
     if(!data)return;
     current=Math.min(duration,Math.max(0,t));
     const {events,nx,ny,cell}=data;
-    laid.fill(0);
+    const state=layerState(current);
     let at=0,k=1,active,x,y,startX,startY,stage=0,capture=-1,seen=-1;
     const done=current>=duration;
     for(const [end,x0,y0,x1,y1,mm,pass,phase,tile] of events){
@@ -76,13 +90,13 @@
       y=mm?(y0+y1)/2:y0+(y1-y0)*frac;
       startX=x0; startY=y0;
       k=pass;active=mm>0;
-      if(active){
+      if(active&&end>state.from){
         // Integrate the swept width, including a partially covered column.
         for(let col=Math.min(x0,x1);col<Math.max(x0,x1);col++){
           const amount=mm*Math.max(0,Math.min(col+1,Math.max(x0,x))-Math.max(col,Math.min(x0,x)));
           for(let row=y0;row<y1;row++){
             const i=row*nx+col;
-            if(target[i]!==-32768)laid[i]+=amount;
+            if(target[i]!==-32768)laid[i]+=amount*(data.material?data.ribs.get(y1-y0)[row-y0]:1);
           }
         }
       }
@@ -106,10 +120,13 @@
     ctx.clearRect(0,0,canvas.width,canvas.height);
     ctx.save();ctx.translate(0,canvas.height);ctx.scale(cell,-cell);
     ctx.drawImage(buffer,0,0);
-    if(!done&&capture>=0){
+    if(state.blade){
+      ctx.fillStyle="#a5b7cd";ctx.fillRect(0,ny*state.frac-4,nx,8);
+      ctx.fillStyle="white";ctx.fillRect(0,ny*state.frac+3,nx,1.5);
+    }else if(!done&&capture>=0){
       const [a,b,A,B]=data.tiles[capture];
       ctx.strokeStyle="#acfcff";ctx.lineWidth=2;ctx.strokeRect(a,b,A-a,B-b);
-    }else if(!done&&!scanning&&["laid","left"].includes(mode)){
+    }else if(!done&&!scanning&&!state.flow&&["laid","left"].includes(mode)){
       ctx.strokeStyle="#fff";ctx.lineWidth=1.6;
       ctx.shadowColor="#102335";ctx.shadowBlur=6;
       ctx.beginPath();
@@ -129,7 +146,8 @@
     press($("final"),done&&mode==="left");
     $("volume").textContent=fmt(sum*cell*cell/1e6)+" л · план "+fmt(data.planned)+" л";
     const detail=scanning?(Math.max(0,seen+1)+" / "+data.tiles.length):active?(stage===1?k+" / "+data.passes:"добавление"):"переезд";
-    $("stage").textContent=done?"Итог":labels[stage]+" · "+detail;
+    $("stage").textContent=done?"Итог":state.flow?"Растекание · "+fmt(state.frac*100,0)+"%":
+      state.blade?"Правило · "+fmt(state.frac*100,0)+"%":labels[stage]+" · "+detail;
     $("clock").textContent=time(current)+" / "+time(duration);
     $("timeline").value=current;
     showProbe();
@@ -226,8 +244,22 @@
     $("thick").textContent="Избыток "+fmt(a.excess,3)+" → "+fmt(b.excess,3)+" л";
     $("paramsNote").textContent=(d.scores.length>1?"Выбрано · ":"")+s.width+" мм · "+s.speed+" мм/с · шаг "+d.pitches[0]+" мм · "+d.strokes+" мазков";
     $("errors").textContent="Камера · 2 × "+d.tiles.length+" кадров. Ошибка на 95% площади до "+fmt(d.scanError,3)+" мм при первом и "+fmt(d.rescanError,3)+" мм при повторном скане.";
-    $("result").textContent=fmt(d.area,3)+" м² · план "+fmt(d.planned,3)+" л · нанесено "+fmt(b.deposited,3)+" л. Отклонение на 95% площади до "+fmt(a.p95,3)+" → "+fmt(b.p95,3)+" мм. Движение и снимки "+time(duration)+", выдержка "+fmt(d.wait/60)+" мин. Пик скорости суставов "+fmt(d.jointLoad)+"% лимита.";
+    $("result").textContent=fmt(d.area,3)+" м² · план "+fmt(d.planned,3)+" л · нанесено "+fmt(b.deposited,3)+" л. Отклонение на 95% площади до "+fmt(a.p95,3)+" → "+fmt(b.p95,3)+" мм. Цикл без межслойных пауз "+time(duration)+", выдержка "+fmt(d.wait/60)+" мин. Пик скорости суставов "+fmt(d.jointLoad)+"% лимита.";
     document.querySelector('[data-step="3"]').disabled=d.stages[3]===duration;
+    const phases=d.material||[];
+    $("physics").hidden=!phases.length;
+    $("rest").disabled=$("rule").disabled=!phases.length;
+    if(phases.length){
+      const p=phases.findLast(r=>r.stage===1);
+      $("wet").onclick=()=>jump(p.start,"left");
+      $("sag").onclick=()=>jump(p.settledAt-.00001,"left");
+      $("blade").disabled=p.end===p.settledAt;
+      $("blade").onclick=()=>jump(p.end-.000001,"left");
+      const litres=key=>phases.reduce((v,r)=>v+r.balance[key],0);
+      $("balance").textContent="За весь цикл подано "+fmt(litres("feed"),3)+" л, на стене "+fmt(b.deposited,3)+
+        " л. Стекло "+fmt(litres("lost")*1000,1)+" мл, снято "+fmt(litres("removed")*1000,1)+
+        " мл. Правило перенесло во впадины "+fmt(litres("reused")*1000,1)+" мл.";
+    }
     ranking(d);
   }
   async function load(auto=false,previous=null){
@@ -235,6 +267,7 @@
     request?.abort();request=new AbortController();
     const ticket=++sequence, form=new FormData($("params"));
     form.set("auto",String(auto));
+    form.set("rule",String($("rule").checked));
     const oldStage=data?data.stages.findLastIndex(t=>t<=current):0;
     const fraction=data?(current-data.stages[oldStage])/((data.stages[oldStage+1]??duration)-data.stages[oldStage]||1):.28;
     const msg=$("loading");msg.hidden=false;
@@ -246,6 +279,12 @@
       const d=await response.json();
       if(ticket!==sequence)return;
       if(previous)d.scores=previous;
+      for(const p of d.material||[])for(const field of ["wet","settled","final"])p[field]=decode(p[field]);
+      d.ribs=new Map();
+      for(const pitch of d.pitches){
+        const n=pitch/d.cell;
+        d.ribs.set(n,Array.from({length:n},(_,i)=>1-.105*Math.cos(2*Math.PI*(i+.5)/n)));
+      }
       data=d;
       duration=d.events.at(-1)[0];
       target=decode(d.target);relief=decode(d.relief);truth=decode(d.truth);check=decode(d.check);
@@ -271,7 +310,7 @@
       }
     }finally{if(ticket===sequence)$("optimize").disabled=false;}
   }
-  $("params").onchange=()=>load();
+  $("material").onchange=$("params").onchange=()=>load();
   $("optimize").onclick=()=>load(true);
   load();
 })();

@@ -569,6 +569,15 @@
     if (extra && extra.style.display !== "none") extra.style.display = "none";
   }
   function placeTile() {
+    if (document.body && document.body.dataset.station) {
+      if (!autoOpened) {
+        autoOpened = true;
+        page.style.top = "0";
+        page.querySelector(".rs-top .t").textContent = document.body.dataset.station;
+        setOpen(true);
+      }
+      return;
+    }
     var nav = navBar();
     if (!nav) {
       if (tile && tile.parentNode) tile.parentNode.removeChild(tile);
@@ -1175,7 +1184,7 @@
     guard($("rs-proc")).innerHTML = list.map(function (p) {
       var on = p.name === s.process;
       return '<button data-proc-pick="' + esc(p.name) + '"' + (on ? ' class="on"' : "") + (busy && !on ? " disabled" : "") +
-        ' title="' + esc(p.summary) + '">' + esc(p.title) + (p.ready ? "" : '<span class="dev">скоро</span>') + "</button>";
+        ' title="' + esc(p.summary) + '">' + esc(p.title) + (p.ready ? "" : '<span class="dev">опытный</span>') + "</button>";
     }).join("");
     var wall = !cur || cur.uses_wall_scan;           // no state yet (server without robot): everything as before
     var obj = !!(cur && cur.uses_object_scan);

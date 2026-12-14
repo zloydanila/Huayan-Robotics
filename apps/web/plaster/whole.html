@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Вся стена · Rawshan</title><link rel="icon" href="data:,">
+  <link rel="stylesheet" href="../paint/studio.css?v=2"><link rel="stylesheet" href="wall.css?v=6">
+  <script defer src="/rawshan/static/vendor/three/three.min.js"></script>
+  <script defer src="/rawshan/static/vendor/three/OrbitControls.js"></script>
+  <script defer src="../paint/viewer.js"></script><script defer src="scene.js?v=7"></script>
+  <script defer src="whole.js?v=2"></script>
+</head>
+<body class="whole">
+<header>
+  <div class="brand"><strong>Rawshan</strong><span>Вся стена</span></div>
+  <a class="peer" href="./">← Участок и контрольный скан</a>
+  <span class="badge"><i></i> Симулятор E10-L</span>
+</header>
+<main>
+<section class="workspace" aria-label="Полная стена">
+  <div class="row spread bar">
+    <div class="group"><button id="robot" aria-pressed="true">Робот 3D</button><button id="flat">Карта</button></div>
+    <div class="group"><button data-mode="positions">Позиции</button><button data-mode="target">План</button>
+      <button data-mode="laid" aria-pressed="true">Слой</button><button data-mode="left">Остаток</button></div>
+  </div>
+  <div class="map" id="map">
+    <div id="scene"></div><button id="home">Сбросить ракурс</button>
+    <canvas hidden id="wall" width="1400" height="840" aria-label="Карта стены и границы позиций"></canvas>
+    <span id="probe" hidden></span><div id="loading" role="status">Строю маршрут по стене…</div>
+  </div>
+  <div class="row key"><span id="min"></span><div class="ramp" id="gradient"></div><span id="max"></span></div>
+  <div class="transport">
+    <div class="row spread"><b id="stage">Расчёт</b><span id="volume"></span></div>
+    <input id="timeline" type="range" min="0" max="1" step=".001" value="0" aria-label="Время цикла">
+    <div class="row controls">
+      <button id="reset" title="В начало" aria-label="В начало">↤</button><button id="play" class="primary">▶ Пуск</button>
+      <button id="next">Перестановка</button><button id="finish">Итог</button>
+      <select id="rate" aria-label="Скорость просмотра"><option value="1">1×</option><option value="8">8×</option><option value="30" selected>30×</option><option value="90">90×</option></select>
+      <span class="time" id="clock"></span>
+    </div>
+  </div>
+</section>
+<aside>
+  <section>
+    <h2>Стена 4,2 × 2,52 м</h2>
+    <form id="params">
+      <label>Проёмы <select name="layout"><option value="both">Дверь и два окна</option><option value="windows">Два окна</option><option value="door">Дверь</option><option value="blank">Без проёмов</option></select></label>
+      <label>Смесь <select name="mix"><option value="stiff">Густая</option><option value="normal" selected>Обычная</option><option value="soft">Текучая</option></select></label>
+      <label>После нанесения <select name="rest"><option value="15">15 с</option><option value="45" selected>45 с</option><option value="90">90 с</option></select></label>
+      <label>Шум, σ <select name="noise"><option value="0">Без шума</option><option value="0.4" selected>0,4 мм</option><option value="1">1 мм</option></select></label>
+      <label>Провести правилом <input type="checkbox" checked id="rule"></label>
+      <label>Компенсация стыков <input type="checkbox" checked id="seams"></label>
+    </form>
+    <p id="geometry" class="micro"></p>
+  </section>
+  <section>
+    <div class="row spread"><h2>Маршрут</h2><span id="moves" class="micro"></span></div>
+    <div id="route" aria-label="Выбор позиции робота"></div>
+    <div class="micro" id="station"></div>
+  </section>
+  <section>
+    <h2>Итог всей стены</h2>
+    <div class="metrics">
+      <div><small>Площадь, м²</small><strong id="area">—</strong></div>
+      <div><small>Слой, л</small><strong id="actual">—</strong></div>
+      <div><small>В ±0,5 мм</small><strong id="percent">—</strong></div>
+    </div>
+    <p id="joint"></p><p id="balance" class="micro"></p>
+    <details class="info"><summary>Условия расчёта</summary>
+      <p>Шаг сетки 6 мм. Общая плоскость рассчитана по виртуальным замерам с перекрытием. Область каждой позиции 840 × 630 мм. Края проёмов совпадают с границами полос. Толщина рассчитана за один проход с минимумом 5 мм по 99,9-му процентилю.</p>
+      <p>Расход ограничен 48 мл/с, скорость до 100 мм/с. Шаг 42 мм. Смесь в каждом участке растекается отдельно. Нижний готовый участок служит опорой. Компенсация добавляет до 1,25 мм на верхней полосе перед стыком по прогнозу сползания. Доступна с правилом. Правило движется снизу вверх, избыток снимается у проёмов и в конце участка.</p>
+      <p>Перестановка на условном подъёмнике начинается после парковки руки. Учитываются время переезда и 4 с на фиксацию. Нет проверки устойчивости, столкновений или реального крепления. Контрольный скан и коррекция доступны в режиме участка.</p>
+    </details>
+  </section>
+</aside>
+</main>
+</body></html>

@@ -31,7 +31,7 @@ class WallScene extends PaintViewer {
     this.texture=new T.CanvasTexture(canvas);
     this.texture.minFilter=T.LinearFilter;
     this.texture.generateMipmaps=false;
-    const geo=new T.PlaneGeometry(1000,840,100,84);
+    const geo=new T.PlaneGeometry(this.width||1000,this.height||840,this.width?210:100,this.height?126:84);
     this.wall=new T.Mesh(geo,new T.MeshBasicMaterial({map:this.texture,side:T.DoubleSide,alphaTest:.5}));
     this.wall.quaternion.setFromRotationMatrix(new T.Matrix4().makeBasis(
       new T.Vector3(0,1,0),new T.Vector3(0,0,1),new T.Vector3(1,0,0)));
@@ -63,11 +63,12 @@ class WallScene extends PaintViewer {
     this.beam.visible=scan;
     this.nozzle.visible=wet;
     this.nozzle.scale.set(6,pitch/2,98);
-    this.wall.position.set(1000,0,data.wallZ+420);
+    const w=data.cell*data.nx/2,h=data.cell*data.ny/2;
+    this.wall.position.set(1000,0,data.wallZ+h);
     const p=this.wall.geometry.attributes.position;
     for(let i=0;i<p.count;i++){
-      const x=Math.min(data.nx-1,Math.round((p.getX(i)+500)/data.cell));
-      const y=Math.min(data.ny-1,Math.round((p.getY(i)+420)/data.cell));
+      const x=Math.min(data.nx-1,Math.round((p.getX(i)+w)/data.cell));
+      const y=Math.min(data.ny-1,Math.round((p.getY(i)+h)/data.cell));
       const j=y*data.nx+x;
       p.setZ(i,truth[j]===-32768?0:-truth[j]/100-laid[j]);
     }
@@ -75,5 +76,49 @@ class WallScene extends PaintViewer {
     this.texture.needsUpdate=true;
     this.dirty=true;
     this.render();
+  }
+}
+
+class WholeScene extends WallScene {
+  buildCell(){
+    const T=THREE;
+    this.width=4200;this.height=2520;
+    this.lift=new T.Group();
+    this.table.add(this.lift);
+    const box=(parent,x,y,z,w,d,h,color)=>{
+      const m=new T.Mesh(new T.BoxGeometry(w,d,h),new T.MeshStandardMaterial({color}));
+      m.position.set(x,y,z);
+      parent.add(m);return m;
+    };
+    const grid=new T.GridHelper(7600,38,0x597c93,0x344656);
+    grid.rotation.x=Math.PI/2;grid.position.z=-6;
+    this.table.add(grid);
+    for(const y of [-2120,2120])box(this.table,1040,y,1260,100,40,2520,0x647991);
+    box(this.table,1040,0,2540,100,4280,40,0x647991);
+    for(const x of [-200,200])box(this.table,x,0,8,52,4600,16,0x556b82);
+    box(this.lift,0,0,34,518,560,42,0x25394a);
+    this.deck=box(this.lift,0,0,0,430,440,36,0x249c98);
+    this.mast=box(this.lift,0,0,0,225,230,1,0x607a93);
+  }
+  home(){
+    this.controls.target.set(600,0,1180);
+    this.camera.position.set(-4500,2250,2650);
+    this.camera.zoom=1;
+    this.fit();this.controls.update();this.dirty=true;this.render();
+  }
+  fit(){
+    const w=this.host.clientWidth,h=this.host.clientHeight;
+    if(!w||!h)return;
+    const size=Math.max(3580,5280*h/w);
+    this.renderer.setSize(w,h,false);
+    Object.assign(this.camera,{left:-size*w/h/2,right:size*w/h/2,top:size/2,bottom:-size/2});
+    this.camera.updateProjectionMatrix();this.dirty=true;
+  }
+  place(x,y){
+    this.wall.scale.x=-1;this.arm.position.set(0,-x,y);
+    this.lift.position.y=-x;
+    this.deck.position.z=y-18;
+    this.mast.scale.z=y-36;
+    this.mast.position.z=(y-36)/2;
   }
 }
