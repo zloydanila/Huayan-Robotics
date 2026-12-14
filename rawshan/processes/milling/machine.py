@@ -865,6 +865,8 @@ class Machine:
         if self.survey.shot is None:
             raise RuntimeError("Сначала снимите кадр Ferret")
         s = self.survey
+        if s.shot.blocked:
+            raise RuntimeError(s.shot.blocked)
         if s.mark_mode:
             from rawshan.processes.milling import surface_camera as cam
             if (not isinstance(pixels, list) or len(pixels) != 3 or
@@ -891,13 +893,21 @@ class Machine:
 
         def worker():
             try:
+                fallback = ""
                 if local:
                     shot = surface_camera.capture(ucs, pose, cancel, raw=True)
                     if survey.registration is not None:
                         shot = surface_camera.registered(shot, survey.registration, U.to_ucs(ucs, pose[:3]))
                 else:
-                    shot = surface_camera.capture(ucs, pose, cancel)
-                result.set_result(shot)
+                    try:
+                        shot = surface_camera.capture(ucs, pose, cancel)
+                    except surface_camera.CalibrationError as exc:
+                        if survey.views or cancel.is_set():
+                            raise
+                        # Only a new survey may change registration method. No new motion.
+                        fallback = f"Привязка по одной точке недоступна. {exc}"
+                        shot = surface_camera.capture(ucs, pose, cancel, raw=True)
+                result.set_result((shot, fallback))
             except Exception as exc:
                 result.set_exception(exc)
 
@@ -916,12 +926,17 @@ class Machine:
                 return
             self._working_pose()
             try:
-                shot = result.result()
+                shot, fallback = result.result()
             except Exception as exc:
-                raise RuntimeError(f"Ferret недоступна или кадр отклонён. {exc}") from exc
+                raise RuntimeError(f"Ferret. {exc}") from exc
             if self.survey.views:
                 self.survey.add_view(shot)
             else:
+                if fallback:
+                    self.survey.mark_mode = True
+                self.surface_notice = shot.blocked or fallback
+                if self.surface_notice:
+                    self.msg(self.surface_notice, "warn")
                 self.survey.shot = shot
                 self.survey.shot_origin = U.to_ucs(self.ucs, pose[:3])
         except RuntimeError as exc:
