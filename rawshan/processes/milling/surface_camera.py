@@ -8,8 +8,13 @@ from rawshan.processes.milling import ucs as U
 from rawshan.processes.milling.surface import MAX_Z
 
 
+class CalibrationError(RuntimeError):
+    """Only this failure permits trying local registration on a first frame."""
+
+
 class Shot:
-    def __init__(self, depth, intr, transform, jpeg):
+    def __init__(self, depth, intr, transform, jpeg, *, info="", blocked=""):
+        self.info, self.blocked = info, blocked
         self.depth, self.intr, self.jpeg = depth, intr, jpeg
         self.R, self.t = transform[:3, :3], transform[:3, 3]
 
@@ -19,6 +24,8 @@ class Shot:
         return xyz @ self.R.T + self.t
 
     def point(self, u, v):
+        if self.blocked:
+            raise RuntimeError(self.blocked)
         h, w = self.depth.shape
         if not (0 <= u < w and 0 <= v < h):
             raise RuntimeError("Укажите метку в кадре")
@@ -30,6 +37,8 @@ class Shot:
         return self._project(u, v, float(np.median(d)))
 
     def sample(self, xs, ys, offset):
+        if self.blocked:
+            raise RuntimeError(self.blocked)
         # The unknown tool translation is constant at the locked flange orientation.
         # Point and offset are in the same frame and include the same hand-eye translation.
         v, u = np.nonzero(self.depth > 0)
@@ -110,59 +119,107 @@ def registered(shot, registration, origin):
     transform = np.eye(4)
     transform[:3, :3] = rot
     transform[:3, 3] = offset + np.asarray(origin)
-    return Shot(shot.depth, shot.intr, transform, shot.jpeg)
+    return Shot(shot.depth, shot.intr, transform, shot.jpeg, info=shot.info, blocked=shot.blocked)
 
 
-def average(cam, cancel, frames=24, warmup=3.0):
-    """Bounded wait, drop unstable/rare pixels and retain sub-mm depth."""
+def average(cam, cancel, frames=24, warmup=3.0, *, stats=None):
+    """Accumulate independent streams while the arm is stationary. Never invent depth."""
     start = time.monotonic()
     count = total = squares = ir = None
-    n = 0
-    while n < frames:
+    n = ni = 0
+    while n < frames or ni < frames:
         if cancel.is_set():
             raise RuntimeError("Съёмка отменена")
         if time.monotonic()-start > warmup + 10:
-            raise RuntimeError("Нет устойчивого потока Ferret")
+            break
         f = cam.read(timeout_ms=200)
         if f is None or time.monotonic()-start < warmup:
             continue
+        if ni < frames and f.ir_gray is not None:
+            image = np.asarray(f.ir_gray)
+            if ir is None:
+                ir = np.zeros_like(image, dtype=float)
+            ir += image
+            ni += 1
+        if n >= frames or f.depth_mm is None:
+            continue
         d = np.asarray(f.depth_mm, dtype=float)
         if count is None:
-            count, total, squares, ir = [np.zeros_like(d) for _ in range(4)]
+            count, total, squares = [np.zeros_like(d) for _ in range(3)]
         valid = (d > 100) & (d < 700)
         d = np.where(valid, d, 0)
         count += valid
         total += d
         squares += d*d
-        ir += f.ir_gray
         n += 1
-    denom = np.maximum(1, count)
-    mean = total/denom
-    good = (count >= .75*n) & (squares/denom - mean**2 <= 1.0)
-    if not good.any() or not ir.any():
-        raise RuntimeError("Нет стабильной глубины или ИК-изображения. Проверьте обзор и расстояние")
-    return np.where(good, mean, 0).astype(np.float32), ir/n
+    if cancel.is_set():
+        raise RuntimeError("Съёмка отменена")
+    if not ni and not n:
+        raise RuntimeError("За 10 с нет кадров ИК и глубины. Закройте другие программы съёмки и проверьте USB")
+    if ni and n and ir.shape != count.shape:
+        raise RuntimeError("Размеры ИК и глубины различаются. Проверьте профили Ferret")
+    depth = np.zeros_like(count if n else ir, dtype=np.float32)
+    if n == frames:
+        denom = np.maximum(1, count)
+        mean = total/denom
+        good = (count >= .75*n) & (squares/denom - mean**2 <= 1.0)
+        depth[good] = mean[good]
+    image = ir/ni if ni else np.zeros_like(depth)
+    info = f"ИК {ni}/{frames} · глубина {n}/{frames} · стабильных пикселей {100*np.count_nonzero(depth)/depth.size:.1f}%"
+    if ni < frames or not image.any():
+        reason = "Нет полноценного ИК-изображения. Проверьте поток Y8"
+    elif n < frames:
+        reason = "Недостаточно кадров глубины Y16. Проверьте USB и закройте другие программы съёмки"
+    elif not depth.any():
+        reason = "Нет устойчивой глубины в диапазоне 100–700 мм. Проверьте расстояние и неподвижность"
+    else:
+        reason = ""
+    if stats is not None:
+        stats.update(info=info, blocked=reason)
+    elif reason:
+        raise RuntimeError(f"{reason}. {info}")
+    return depth, image
+
+
+def _preview(depth, ir):
+    import cv2
+    if not ir.any():
+        # A depth-only visualization is diagnostic. It cannot be used to select marks.
+        ir = depth
+    gray = cv2.normalize(ir, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
+    preview = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    if depth.any():
+        preview[depth <= 0, 2] = 180
+    ok, jpeg = cv2.imencode(".jpg", preview)
+    if not ok:
+        raise RuntimeError("Не удалось собрать превью Ferret")
+    return jpeg.tobytes()
 
 
 def capture(ucs, pose, cancel, *, raw=False):
-    import cv2
-    from rawshan.calib.to_base import calibration
     from rawshan.hw.camera.depth_pattern import apply_pattern
-    transform = np.eye(4) if raw else transform_for(ucs, pose, calibration())
+    transform = np.eye(4)
+    if not raw:
+        try:
+            from rawshan.calib.to_base import calibration
+            transform = transform_for(ucs, pose, calibration())
+        except (RuntimeError, ValueError, OSError, KeyError, TypeError, ImportError) as exc:
+            raise CalibrationError(str(exc)) from exc
     try:
         from pyorbbecsdk import OBDepthPrecisionLevel
         from rawshan.hw.camera.ferret_camera import FerretCamera
     except ImportError as e:
         raise RuntimeError(f"Не установлен драйвер камеры или зависимость Ferret ({e})") from e
-    with FerretCamera(enable_imu=False, depth_precision=OBDepthPrecisionLevel.ZERO_POINT_ZERO_FIVE_MM) as cam:
-        depth, ir = average(cam, cancel)
+    stats = {}
+    if cancel.is_set():
+        raise RuntimeError("Съёмка отменена")
+    try:
+        camera = FerretCamera(surface_only=True, enable_imu=False,
+                              depth_precision=OBDepthPrecisionLevel.ZERO_POINT_ZERO_FIVE_MM)
+    except Exception as exc:
+        raise RuntimeError(f"Не удалось открыть потоки Ferret (ИК + глубина). {exc}") from exc
+    with camera as cam:
+        depth, ir = average(cam, cancel, stats=stats)
         intr = cam.intrinsics
     depth = apply_pattern(depth)
-    # IR and depth share an optical frame. RGB would require another reprojection.
-    gray = cv2.normalize(ir, None, 0, 255, cv2.NORM_MINMAX, dtype=cv2.CV_8U)
-    preview = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-    preview[depth <= 0, 2] = 180
-    ok, jpeg = cv2.imencode(".jpg", preview)
-    if not ok:
-        raise RuntimeError("Не удалось собрать превью Ferret")
-    return Shot(depth, intr, transform, jpeg.tobytes())
+    return Shot(depth, intr, transform, _preview(depth, ir), **stats)

@@ -949,9 +949,13 @@
     if (z && !window.confirm("Заменить смещение Z " + fx(z, 3) + " мм нулём по карте? X и Y сохранятся.")) return;
     sfSend("apply", {reset_z: z ? 1 : 0});
   };
-  ["scan", "touch", "undo"].forEach(function (cmd) {
+  ["touch", "undo"].forEach(function (cmd) {
     $("sf-" + cmd).onclick = function () { sfSend(cmd); };
   });
+  $("sf-scan").onclick = function () {
+    var p = state.machine.surface;
+    sfSend("scan", p.image && p.mark_mode ? {marks:true} : {});
+  };
   $("sf-three").onclick = function () { sfSend("scan", {marks:true}); };
   function sfClearPixel() {
     sfPixel = null; $("sf-photo").querySelector("i").hidden = true; render(state);
@@ -983,8 +987,19 @@
     sfMark(sfPixel[0]+Math.floor(51*e.offsetX/this.clientWidth)-25,
            sfPixel[1]+Math.floor(31*e.offsetY/this.clientHeight)-15);
   };
+  var sfLoad = "";
+  function loadSurfacePhoto(rev) {
+    sfLoad = "loading";
+    $("sf-frame").src = API + "/surface/" + rev + ".jpg";
+  }
+  $("sf-frame").onerror = function () { sfLoad = "error"; render(state); };
+  $("sf-frame").onload = function () { sfLoad = "ready"; render(state); };
+  $("sf-reload").onclick = function () {
+    if (sfImageRev === state.machine.surface.rev) loadSurfacePhoto(sfImageRev);
+    render(state);
+  };
   $("sf-frame").onclick = function (e) {
-    if (!this.complete || !this.naturalWidth || sfImageRev !== state.machine.surface.rev) return;
+    if (state.machine.surface.preview_only || sfLoad !== "ready" || !this.complete || !this.naturalWidth || sfImageRev !== state.machine.surface.rev) return;
     var box = this.getBoundingClientRect(), x = (e.clientX-box.left)/box.width, y = (e.clientY-box.top)/box.height;
     sfMark(Math.floor(x*this.naturalWidth), Math.floor(y*this.naturalHeight));
   };
@@ -1073,11 +1088,14 @@
       if (sfImageRev !== p.rev) {
         sfMarks = []; sfPixel = null; sfImageRev = p.rev;
         $("sf-photo").querySelector("i").hidden = true;
-        $("sf-frame").src = API + "/surface/" + p.rev + ".jpg";
+        loadSurfacePhoto(p.rev);
         $("sf-corner").innerHTML = m.ucs_points.map(function (q,i) {
           return q ? '<option value="'+(i+1)+'">Точка UCS '+(i+1)+'</option>' : "";
         }).join("");
       }
+      $("sf-streams").textContent = p.frame_info || "";
+      $("sf-reload").hidden = sfLoad !== "error";
+      $("sf-anchors").hidden = !!p.preview_only || sfLoad !== "ready";
       $("sf-corner").hidden = !!p.mark_mode;
       $("sf-back").hidden = !p.mark_mode || !sfMarks.length;
       $("sf-anchor").textContent = p.mark_mode && sfMarks.length < 2 ? "Запомнить метку " + (sfMarks.length+1) : "Привязать кадр";
@@ -1085,7 +1103,7 @@
     } else sfMap(p, lv);
     $("sf-detail").hidden = !photo || !sfPixel;
     if (p.scanning) {
-      title = "Идёт съёмка…"; hint = "Не двигайте руку. Для отмены нажмите СТОП.";
+      title = "Идёт съёмка Ferret…"; hint = "Прогрев 3 с, затем сбор 24 кадров ИК и глубины. Не двигайте руку. Для отмены нажмите СТОП.";
     } else if (photo) {
       title = "Привязка Ferret"; hint = "Выберите номер касания UCS. На снимке нажмите точно на ту же метку и подтвердите. Красным отмечены пропуски глубины.";
     } else if (auto && p.missing) {
@@ -1122,6 +1140,14 @@
       title = "Метка UCS " + (sfMarks.length+1) + " из 3";
       hint = "На одном снимке укажите центры касаний 1, 2, 3 по порядку. Уточните центр в увеличении. Если метки не видны, переснимите кадр.";
     }
+    if (photo && p.preview_only) {
+      title = "Только предпросмотр";
+      hint = "Измерение отклонено. Этот снимок нельзя привязать к UCS. Устраните причину и переснимите.";
+    }
+    if (photo && sfLoad === "error") {
+      title = "Сервер получил кадр";
+      hint = "Браузер не загрузил изображение. Нажмите «Загрузить снимок снова». Повторная съёмка не нужна.";
+    }
     if (auto && p.fit_mm != null) hint += "\nПо 3 меткам · невязка " + fx(p.fit_mm, 2) + " мм";
     $("sf-title").textContent = title;
     $("sf-info").textContent = hint;
@@ -1130,9 +1156,9 @@
       "Джойстик в осях базы. Цель и смещения указаны в осях детали." : "");
     $("sf-errors").textContent = auto && p.count ? "Сдвиг Z "+fx(p.bias,2)+" мм (до 1 мм)\nОтклонения "+(p.errors.map(function(e){return fx(e,2);}).join(" / ") || "—")+" мм (до ±0,50)" : "";
     $("sf-scan").hidden = active || !auto || !p.missing || p.scanning;
-    $("sf-three").hidden = $("sf-scan").hidden || !!p.views || p.mark_mode === undefined;
+    $("sf-three").hidden = $("sf-scan").hidden || !!p.views || (photo && p.mark_mode) || p.mark_mode === undefined;
     $("sf-three").disabled = !free;
-    $("sf-scan").textContent = photo ? "Переснять" : p.views ? "Добавить кадр" : "Снять кадр";
+    $("sf-scan").textContent = photo ? (p.mark_mode ? "Переснять по 3 меткам" : "Переснять") : p.views ? "Добавить кадр" : "Снять кадр";
     $("sf-touch").hidden = active || !t;
     $("sf-undo").hidden = active || !p.count;
     $("sf-apply").hidden = active || !p.applicable || p.ready;

@@ -1,6 +1,7 @@
 """Thin wrapper around pyorbbecsdk for the CR-Scan Ferret: synchronized
 depth+color frames, aligned to the depth frame, as numpy arrays plus intrinsics.
 """
+from dataclasses import dataclass
 import math
 import threading
 import time
@@ -13,6 +14,10 @@ from pyorbbecsdk import (
 from ahrs.filters import Madgwick
 
 from rawshan.hw.camera.intrinsics import Intrinsics, ImuSample, RGBDFrame  # noqa: F401  (they used to live here)
+
+
+class ProfileMissing(RuntimeError):
+    pass
 
 
 def _find_profile(sensor, fmt=None, width=None, height=None, fps=None):
@@ -28,7 +33,26 @@ def _find_profile(sensor, fmt=None, width=None, height=None, fps=None):
         if fps is not None and p.get_fps() != fps:
             continue
         return profiles.get_stream_profile_by_index(i)
-    raise RuntimeError(f"No matching stream profile (fmt={fmt}, {width}x{height}@{fps})")
+    raise ProfileMissing(f"No matching stream profile (fmt={fmt}, {width}x{height}@{fps})")
+
+
+@dataclass
+class DepthIRFrame:
+    """Stationary capture can accumulate depth and IR independently."""
+    depth_mm: np.ndarray | None
+    ir_gray: np.ndarray | None
+
+
+def _surface_profiles(depth, ir):
+    if ir is None:
+        raise RuntimeError("SDK не видит ИК-сенсор Ferret. Проверьте драйвер и режим устройства")
+    for fps in (20, 30, 15, 10, 5):
+        try:
+            return (_find_profile(depth, OBFormat.Y16, 1280, 800, fps),
+                    _find_profile(ir, OBFormat.Y8, 1280, 800, fps))
+        except ProfileMissing:
+            continue
+    raise RuntimeError("У Ferret нет общего режима глубины Y16 и ИК Y8 1280×800")
 
 
 class FerretCamera:
@@ -37,8 +61,11 @@ class FerretCamera:
     def __init__(self, depth_width=1280, depth_height=800, depth_fps=30,
                  color_width=1280, color_height=800, color_fps=30,
                  ir_width=1280, ir_height=800, ir_fps=30, enable_imu=True,
-                 depth_precision=None):
-        """depth_precision=None leaves the firmware default (ONE_MM) in
+                 depth_precision=None, surface_only=False):
+        """surface_only=True selects a common 1280x800 Y16/Y8 profile.
+        It omits color and IMU and read() can return partial DepthIRFrame data.
+
+        depth_precision=None leaves the firmware default (ONE_MM) in
         place, which is what scanner_app.py/scan_engine.py are built around
         (uint16-ish mm values, saved as 16-bit PNG between scan frames).
         Pass an OBDepthPrecisionLevel (e.g. ZERO_POINT_ZERO_FIVE_MM) to get
@@ -46,6 +73,7 @@ class FerretCamera:
         makes depth_mm carry sub-mm fractions, so downstream code reading it
         should treat it as float32 mm rather than assuming integer mm.
         """
+        self.surface_only = surface_only
         self.ctx = Context()
         dev_list = self.ctx.query_devices()
         if dev_list.get_count() == 0:
@@ -81,17 +109,25 @@ class FerretCamera:
                 accel_sensor = s
             elif s.get_type() == OBSensorType.GYRO_SENSOR:
                 gyro_sensor = s
-        if depth_sensor is None or color_sensor is None:
-            raise RuntimeError("Depth or color sensor missing")
-
-        depth_profile = _find_profile(depth_sensor, OBFormat.Y16, depth_width, depth_height, depth_fps)
-        color_profile = _find_profile(color_sensor, OBFormat.MJPG, color_width, color_height, color_fps)
-        ir_profile = _find_profile(ir_sensor, OBFormat.Y8, ir_width, ir_height, ir_fps) if ir_sensor else None
+        if depth_sensor is None:
+            raise RuntimeError("SDK не видит датчик глубины Ferret")
+        if surface_only:
+            depth_profile, ir_profile = _surface_profiles(depth_sensor, ir_sensor)
+        else:
+            if color_sensor is None:
+                raise RuntimeError("Color sensor missing")
+            depth_profile = _find_profile(depth_sensor, OBFormat.Y16, depth_width, depth_height, depth_fps)
+            color_profile = _find_profile(color_sensor, OBFormat.MJPG, color_width, color_height, color_fps)
+            ir_profile = _find_profile(ir_sensor, OBFormat.Y8, ir_width, ir_height, ir_fps) if ir_sensor else None
 
         self.pipeline = Pipeline(self.device)
         config = Config()
         config.enable_stream(depth_profile)
-        config.enable_stream(color_profile)
+        if surface_only:
+            from pyorbbecsdk import OBFrameAggregateOutputMode
+            config.set_frame_aggregate_output_mode(OBFrameAggregateOutputMode.ANY_SITUATION)
+        else:
+            config.enable_stream(color_profile)
         if ir_profile is not None:
             config.enable_stream(ir_profile)
         self._has_ir = ir_profile is not None
@@ -117,7 +153,7 @@ class FerretCamera:
         self._imu_pipeline = None
         self._imu_stop = threading.Event()
         self._imu_thread = None
-        if enable_imu and accel_sensor is not None and gyro_sensor is not None:
+        if enable_imu and not surface_only and accel_sensor is not None and gyro_sensor is not None:
             self._imu_thread = threading.Thread(target=self._imu_loop, args=(accel_sensor, gyro_sensor), daemon=True)
             self._imu_thread.start()
 
@@ -194,7 +230,7 @@ class FerretCamera:
         return f"{self.info.get_name()} FW:{self.info.get_firmware_version()} SN:{self.info.get_serial_number()}"
 
     def read(self, timeout_ms=200):
-        """Returns an RGBDFrame, or None if no frame arrived within timeout.
+        """Return RGBDFrame (DepthIRFrame for surface_only), or None on timeout.
 
         Does NOT use the SDK's AlignFilter: the Ferret's firmware does not
         expose a full distortion model for hardware D2C, which makes
@@ -210,10 +246,45 @@ class FerretCamera:
             return None
 
         depth_frame = frames.get_depth_frame()
+        if self.surface_only:
+            return DepthIRFrame(self._depth_mm(depth_frame) if depth_frame is not None else None,
+                                self._ir_gray(frames))
         color_frame = frames.get_color_frame()
         if depth_frame is None or color_frame is None:
             return None
+        depth_mm = self._depth_mm(depth_frame)
+        if depth_mm is None:
+            return None
+        h, w = depth_mm.shape
+        cw, ch = color_frame.get_width(), color_frame.get_height()
+        jpg = np.frombuffer(color_frame.get_data(), dtype=np.uint8)
+        color_bgr = cv2.imdecode(jpg, cv2.IMREAD_COLOR)
+        if color_bgr is None:
+            return None
+        if color_bgr.shape[0] != h or color_bgr.shape[1] != w:
+            color_bgr = cv2.resize(color_bgr, (w, h))
 
+        ir_gray = self._ir_gray(frames) if self._has_ir else None
+        if ir_gray is None:
+            ir_gray = np.zeros((h, w), dtype=np.uint8)
+        elif ir_gray.shape != (h, w):
+            ir_gray = cv2.resize(ir_gray, (w, h))
+        return RGBDFrame(depth_mm=depth_mm, color_bgr=color_bgr, ir_gray=ir_gray,
+                          timestamp_us=depth_frame.get_timestamp_us(), imu=self.latest_imu())
+
+    @staticmethod
+    def _ir_gray(frames):
+        frame = frames.get_ir_frame()
+        if frame is None:
+            return None
+        w, h = frame.get_width(), frame.get_height()
+        raw = np.frombuffer(frame.get_data(), dtype=np.uint8)
+        if raw.size < w*h:
+            return None
+        return cv2.flip(raw[:w*h].reshape(h, w), 1)
+
+    @staticmethod
+    def _depth_mm(depth_frame):
         w, h = depth_frame.get_width(), depth_frame.get_height()
         depth_raw = np.frombuffer(depth_frame.get_data(), dtype=np.uint16)
         if depth_raw.size < w * h:
@@ -241,30 +312,7 @@ class FerretCamera:
         # instead of its usual clean self -- a camera restart fixed the
         # noise independently of this flip, confirming the mirroring and the
         # noise were two unrelated things. The flip is correct; restore it.)
-        depth_mm = cv2.flip(depth_mm, 1)
-
-        cw, ch = color_frame.get_width(), color_frame.get_height()
-        jpg = np.frombuffer(color_frame.get_data(), dtype=np.uint8)
-        color_bgr = cv2.imdecode(jpg, cv2.IMREAD_COLOR)
-        if color_bgr is None:
-            return None
-        if color_bgr.shape[0] != h or color_bgr.shape[1] != w:
-            color_bgr = cv2.resize(color_bgr, (w, h))
-
-        ir_gray = np.zeros((h, w), dtype=np.uint8)
-        if self._has_ir:
-            ir_frame = frames.get_ir_frame()
-            if ir_frame is not None:
-                iw, ih = ir_frame.get_width(), ir_frame.get_height()
-                ir_raw = np.frombuffer(ir_frame.get_data(), dtype=np.uint8)
-                if ir_raw.size >= iw * ih:
-                    ir_gray = ir_raw[: iw * ih].reshape((ih, iw)).copy()
-                    if ir_gray.shape[0] != h or ir_gray.shape[1] != w:
-                        ir_gray = cv2.resize(ir_gray, (w, h))
-                    ir_gray = cv2.flip(ir_gray, 1)  # same physical sensor as depth
-
-        return RGBDFrame(depth_mm=depth_mm, color_bgr=color_bgr, ir_gray=ir_gray,
-                          timestamp_us=depth_frame.get_timestamp_us(), imu=self.latest_imu())
+        return cv2.flip(depth_mm, 1)
 
     def stop(self):
         if getattr(self, "_started", False):
