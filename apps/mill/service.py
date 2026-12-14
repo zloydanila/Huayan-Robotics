@@ -337,7 +337,7 @@ class MillService:
         if self._jog_until and time.monotonic() > self._jog_until:
             self._jog_until = 0.0             # кнопку отпустили или связь пропала: SpeedL уже остановил руку
             self._orient_arm()
-        if self._orient_fix and not self._jog_until and time.monotonic() >= self._orient_at:
+        if getattr(self, "_orient_fix", False) and not self._jog_until and time.monotonic() >= self._orient_at:
             self._orient_restore()
 
     def _update_snapshot(self):
