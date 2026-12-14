@@ -24,6 +24,9 @@ JOG_SPEED = (1.0, 50.0)     # мм/с
 JOG_STEP = (0.01, 50.0)     # мм за одно нажатие
 ORIENT_FIX_MIN_DEG = 0.02   # после «держать» фланец уплыл больше -- довернуть к углам точки 1 / «перпендикулярно детали»
 ORIENT_FIX_MAX_DEG = 3.0    # больше -- повернули нарочно, сам не доворачиваю
+ORIENT_FIX_DELAY_S = 0.5    # доворот не раньше, чем через столько после отпускания: контроллер ещё тормозит
+                            # (RobotStopping, MoveL -> 20018); 20018 -- повтор, до ORIENT_FIX_TRIES раз
+ORIENT_FIX_TRIES = 10
 JOG_DIRS = {"x+": (0, 1), "x-": (0, -1), "y+": (1, 1), "y-": (1, -1), "z+": (2, 1), "z-": (2, -1)}
 # команды самого сервиса (не станка): имя -> аргументы (сервер пропускает только их)
 SERVICE_COMMANDS = {"connect": set(), "disconnect": set(),
@@ -49,6 +52,8 @@ class MillService:
         self._last_heartbeat = time.monotonic()
         self._jog_until = 0.0                 # непрерывный джог жив до этого момента
         self._orient_fix = False              # после «держать» -- довернуть фланец к углам джойстика (jog_rpy)
+        self._orient_at = 0.0                 # не раньше этого момента
+        self._orient_tries = 0
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -233,6 +238,10 @@ class MillService:
                                "Снимите точки заново")
         return list(ref)
 
+    def _orient_arm(self):
+        self._orient_fix, self._orient_tries = True, 0
+        self._orient_at = time.monotonic() + ORIENT_FIX_DELAY_S
+
     def _orient_restore(self):
         """После отпускания «держать»: SpeedL понемногу уводит углы -- рука на месте доворачивается обратно."""
         if self.machine.job is not None or self.machine._check_job is not None or self.machine.guiding \
@@ -241,19 +250,27 @@ class MillService:
             return
         if not self.arm.is_motion_done():
             return
-        self._orient_fix = False
         p = list(self.arm.read_tcp_pose().as_tuple())
         try:
             ref = self._orient_ref(p)
         except RuntimeError as e:
+            self._orient_fix = False
             self.msg(str(e), "warn")
             return
-        if ref is None:
-            return
         from rawshan.scan.scan_region import rotation_diff_deg
-        if rotation_diff_deg((0, 0, 0, *p[3:6]), (0, 0, 0, *ref)) <= ORIENT_FIX_MIN_DEG:
+        if ref is None or rotation_diff_deg((0, 0, 0, *p[3:6]), (0, 0, 0, *ref)) <= ORIENT_FIX_MIN_DEG:
+            self._orient_fix = False
             return
-        self.arm.move_to_pose([*p[:3], *ref], speed_mm_s=5.0, acc_mm_s2=100.0)
+        try:
+            self.arm.move_to_pose([*p[:3], *ref], speed_mm_s=5.0, acc_mm_s2=100.0)
+            self._orient_fix = False
+        except ElfinError as e:
+            self._orient_tries += 1
+            if "code=20018" in str(e) and self._orient_tries < ORIENT_FIX_TRIES:
+                self._orient_at = time.monotonic() + 0.2          # ещё тормозит -- чуть позже
+                return
+            self._orient_fix = False
+            self.msg(f"Не удалось довернуть фрезу к углам точки 1: {e}. Перед касанием сделайте шаг джойстиком", "warn")
 
     def _jog_stop(self):
         self._jog_halt()
@@ -264,7 +281,7 @@ class MillService:
                 self.arm.stop()
             except Exception:
                 pass
-            self._orient_fix = True
+            self._orient_arm()
         self._jog_until = 0.0
 
     def _connect(self):
@@ -317,8 +334,8 @@ class MillService:
             self.machine.stop("страница пропала (нет связи с браузером)")
         if self._jog_until and time.monotonic() > self._jog_until:
             self._jog_until = 0.0             # кнопку отпустили или связь пропала: SpeedL уже остановил руку
-            self._orient_fix = True
-        if self._orient_fix and not self._jog_until:
+            self._orient_arm()
+        if self._orient_fix and not self._jog_until and time.monotonic() >= self._orient_at:
             self._orient_restore()
 
     def _update_snapshot(self):

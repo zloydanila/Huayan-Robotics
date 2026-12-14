@@ -99,6 +99,28 @@ class MillServiceTest(unittest.TestCase):
         ok = self.wait(lambda s: self.said(s, "сама не доверну"))
         self.assertTrue(ok, [m["text"] for m in self.svc.snapshot()["messages"]][-5:])
 
+    def test_orientation_fix_waits_while_the_robot_is_stopping(self):
+        from apps.mill.service import ElfinError
+        self.connect()
+        self.arm.p[:3] = (900, 0, 900)
+        self.arm.p[3:] = (0.0, 90.0, 0.0)
+        self.svc.command("ucs_point", n=1)
+        self.assertTrue(self.wait(lambda s: s["machine"]["points"][0] is not None))
+        real, calls = self.arm.move_to_pose, []
+
+        def stopping(*a, **kw):                                    # первые два раза контроллер ещё тормозит
+            calls.append(1)
+            if len(calls) <= 2:
+                raise ElfinError("MoveL failed: code=20018 (RobotStopping)")
+            return real(*a, **kw)
+        self.arm.move_to_pose = stopping
+        self.arm.p[3:] = (0.0, 89.8, 0.0)
+        self.svc.command("jog", dir="y-", speed=10, frame=0)
+        self.svc.command("jog_stop")
+        self.assertTrue(self.wait(lambda s: abs(float(self.arm.p[4]) - 90.0) < 1e-3), self.arm.p)
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(self.said(self.svc.snapshot(), "Ошибка робота"))
+
     def test_limits_are_stored(self):
         self.svc.command("limits", feed=12, rapid=40, acc=800)
         self.assertTrue(self.wait(lambda s: s["machine"]["limits"]["feed"] == 12))
