@@ -1,0 +1,17 @@
+.brand strong{color:var(--accent)}
+.bar,.key{padding:10px 16px;gap:12px;flex-wrap:wrap}
+.map{position:relative;flex:1;min-height:0;display:grid;place-items:center;container-type:size;background-color:#101a25;background-image:radial-gradient(#37485b 1px,transparent 1px);background-size:18px 18px}
+#wall{width:min(94cqw,112cqh);aspect-ratio:1000/840;height:auto;border:1px solid #8797ab44;cursor:crosshair;box-shadow:0 6px 25px #0005}
+#probe{position:absolute;background:#0a111def;padding:8px 12px;border:1px solid #435367;border-radius:8px;pointer-events:none;white-space:pre;font-size:12px}
+.key{font-size:12px;color:#cbd9e9;justify-content:center;flex-wrap:nowrap}
+.key .ramp{flex:1;max-width:330px;margin:0}
+#timeline{width:100%;margin:12px 0 0;accent-color:var(--accent);cursor:pointer}
+#stage{color:var(--accent)}
+#volume{font-variant-numeric:tabular-nums}
+.controls{flex-wrap:wrap;font-size:13px}
+.time{margin-left:auto}
+#params label select{min-width:83px}
+#paramsNote,#result{margin:12px 0 0;color:#bdcfe1}
+#result{font-size:13px}
+@media(max-width:980px){.workspace{height:80dvh;min-height:565px}}
+@media(max-width:580px){.bar,.key{padding:9px;gap:5px}.bar .micro{display:none}.group button{font-size:12px;padding:7px}.workspace{min-height:510px}.controls button{font-size:12px}#stage,#volume{font-size:12px}}

@@ -1,13 +1,15 @@
 """Generate paint previews from simulated scans. Never connects to a station or writes a motion plan."""
 import base64
 from dataclasses import replace
+from copy import deepcopy
 import gzip
+import math
 import json
 from pathlib import Path
 
 import numpy as np
 
-from experiments.paint import audit_scan, orientation as opt
+from experiments.paint import arm_clearance, audit_scan, orientation as opt
 from rawshan.hw.arm import elfin_kinematics as kin
 from rawshan.processes.paint import collide, run, spray_path as sp
 from rawshan.processes.paint.process import DEFAULT_STORE
@@ -69,21 +71,47 @@ def _pose(q):
     return np.concatenate([frames[2][:3, 3], frames[4][:3, 3], frames[6][:3, 3], frames[6][:3, 0]]).round(5).tolist()
 
 
-def _timeline(plan, fit, trace, pts, normals):
-    """Map the very IK samples used in route_check to moves. Store wet-film increments in 0.01 µm."""
+def _steps(plan, fit):
+    """Match arm_route.route_check subdivision, including approach and release."""
     from rawshan.scan import scan_region as sr
-    start = audit_scan.START
-    cmds, _ = run.build(plan, fit.X, start, air=True)
-    prev, at, now = start, 1, 0.
-    frames = [[0., *_pose(trace[0])]]
-    moves, wet = [], []
+    prev = audit_scan.START
+    cmds, _ = run.build(plan, fit.X, prev, air=True)
     for c in cmds:
         end = c["to"]
-        distance = float(np.linalg.norm(np.subtract(prev[:3], end[:3])))
-        count = max(1, int(np.ceil(distance / 5.)), int(np.ceil(sr.rotation_diff_deg(prev, end) / sr.REACH_STEP_DEG)))
+        distance = math.dist(prev[:3], end[:3])
+        count = max(1, math.ceil(distance / 5.), math.ceil(sr.rotation_diff_deg(prev, end) / sr.REACH_STEP_DEG))
+        yield c, distance, count
+        prev = end
+
+
+def _joint_budget(plan, fit, trace):
+    """Minimum dwell multipliers from the baseline joint trace, indexed by waypoint."""
+    from rawshan.station.sim.arm import SimArm
+    if not trace or any(q is None for q in trace):
+        return {}
+    turns = np.abs(np.diff(np.asarray(trace), axis=0)) / np.asarray(SimArm.JOINT_VMAX)
+    at, floor = 0, {}
+    for c, distance, count in _steps(plan, fit):
+        i = c["wp"]
+        if i >= 0 and plan.waypoints[i].spray and distance > 0:
+            fraction = float(turns[at:at+count].max()) * count * c["speed"] / distance
+            # Above 85%, prohibit any further speedup. Recheck the new route independently.
+            floor[i] = min(1., fraction/.85)
+        at += count
+    if at != len(turns):
+        raise ValueError("Неполная проверка скоростей суставов")
+    return floor
+
+
+def _timeline(plan, fit, poses, pts, normals):
+    """Map the very IK samples used in route_check to moves. Store wet-film increments in 0.01 µm."""
+    at, now = 1, 0.
+    frames = [[0., *poses[0]]]
+    moves, wet = [], []
+    for c, distance, count in _steps(plan, fit):
         duration = max(.001, distance / c["speed"])
         for j in range(count):
-            frames.append([round(now + duration * (j+1)/count, 6), *_pose(trace[at+j])])
+            frames.append([round(now + duration * (j+1)/count, 6), *poses[at+j]])
         at += count
         index = c["wp"]
         w = plan.waypoints[index] if index >= 0 else None
@@ -95,8 +123,7 @@ def _timeline(plan, fit, trace, pts, normals):
             wet.append(np.clip(np.rint(film * 100), 0, 65535).astype("<u2"))
         now += duration
         moves.append([round(now, 6), row, w.patch if w else -1, w.stripe if w else -1, round(c["speed"], 1)])
-        prev = end
-    if at != len(trace) or len(wet) != sum(bool(w.spray) for w in plan.waypoints):
+    if at != len(poses) or len(wet) != sum(bool(w.spray) for w in plan.waypoints):
         raise ValueError("Неполная последовательность кадров")
     return dict(frames=frames, moves=moves, increments=base64.b64encode(np.array(wet).tobytes()).decode("ascii"))
 
@@ -120,20 +147,33 @@ def compute(name, params, progress=lambda stage: None):
     points, normals, grids = surface(world)
     result = dict(name=name, settings=params, grids=grids, vertices=points.round(3).tolist(),
                   target=settings.wet_film_um(), trials=len(trials), variants={})
-    for key, trial, title in [("best", trials[0], "Автоподбор"), ("fixed", fixed, "На месте"),
+    for key, trial, title in [("best", trials[0], "Перенос детали"),
+                              ("level", trials[0], "Выравнивание слоя"), ("fixed", fixed, "На месте"),
                               ("original", None, "Исходный путь")]:
         progress(f"{title} · проверяю кинематику и зазоры")
         xy = trial[1] if trial else (550, 0)
         shift = np.array([xy[0]-550, xy[1], 0])
-        plan = opt.assemble(original, options, trial, fit) if trial else original
+        if key == "level":
+            plan = deepcopy(baseline)
+            opt.level_film(plan, _joint_budget(baseline, fit, baseline_trace))
+        else:
+            plan = opt.assemble(original, options, trial, fit) if trial else original
+            if key == "best":
+                baseline = plan
         trace = []
         check = audit_scan.check_plan(plan, world, step_mm=5., trace=trace)
+        if key == "best":
+            baseline_trace = trace
         geometry = opt._verify_geometry(plan, fit, scene, shift)
-        blocked = check["ik"]["worst"] == "bad" or not check["body"]["ok"] or not geometry["ok"]
+        links = None
+        if check["ik"]["worst"] != "bad":
+            poses = [_pose(q) for q in trace]
+            links = arm_clearance.check(poses, scene, shift, fit)
+        blocked = not links or not links["ok"] or not check["body"]["ok"] or not geometry["ok"]
         progress(f"{title} · считаю толщину покрытия")
         film = sp.simulate_film(plan, reference + shift, normal) / result["target"]
         layer = sp.simulate_film(plan, points + shift, normals)
-        data = dict(centre=xy, blocked=blocked, clearance=geometry, ik=check["ik"], body=check["body"],
+        data = dict(centre=xy, links=links, blocked=blocked, clearance=geometry, ik=check["ik"], body=check["body"],
                     coverage=round(float(((film > .7) & (film < 1.4)).mean()*100), 2),
                     # Reference surface samples are uniform in area. Counting mesh vertices instead
                     # would give sharp edges and short walls too much weight.
@@ -144,7 +184,7 @@ def compute(name, params, progress=lambda stage: None):
                     film=layer.round(2).tolist(), stats=plan.stats(),
                     path=[[*(w.pos.round(2).tolist()), int(w.spray)] for w in plan.waypoints])
         if not blocked:
-            data.update(_timeline(plan, fit, trace, points + shift, normals))
+            data.update(_timeline(plan, fit, poses, points + shift, normals))
         result["variants"][key] = data
     return gzip.compress(json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode(),
                          compresslevel=5, mtime=0)

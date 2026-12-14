@@ -263,8 +263,12 @@ def create_app(controller: str, with_robot: bool = True, sim: str = "") -> FastA
     from apps.web.routes import milling as _milling_routes
     _milling_routes.register(app, _json)
     if sim:
-        from apps.web.routes import paint_sim
+        from apps.web.routes import paint_sim, plaster_sim
+        for page in ("paint", "plaster"):
+            folder = os.path.join(os.path.dirname(STATIC_DIR), page)
+            app.mount(f"/rawshan/{page}", _RevalidatedStatic(directory=folder, html=True), name=f"{page}-preview")
         paint_sim.register(app)
+        plaster_sim.register(app)
 
     @app.get("/rawshan/api/objects")
     async def api_objects():
@@ -426,6 +430,7 @@ SIM_PAGE = """<!DOCTYPE html>
   <div class="tile"><span>HRApp</span></div>
   <div class="tile"><span>Движение</span></div>
   <a class="tile" href="/rawshan/paint/?scene=__SCENE__" style="color:#67e0ce">Покраска 3D</a>
+  <a class="tile" href="/rawshan/plaster/" style="color:#67e0ce">Штукатурка</a>
 </div><div class="sim-badge">СИМУЛЯЦИЯ: сцена «__SCENE__», робота и камеры нет</div></div>
 __PANEL__
 </body></html>

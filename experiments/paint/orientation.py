@@ -355,3 +355,50 @@ def _plot(path, points, before, after, result):
     with open(path, "xb") as f:
         fig.savefig(f, format="png", dpi=125)
     plt.close(fig)
+
+
+def level_film(plan, dwell_floor=None):
+    """Refine wet speeds using only the scan. Keep the existing route and target film.
+
+    Mixed normals around sharp corners bias the predicted dose on both faces.
+    Downweight these samples by angular spread, then apply one robust reweighting.
+    Project at each iteration so neighbours account for saturated speed bounds.
+    """
+    moves = [(i, a, b) for i, (a, b) in enumerate(zip(plan.waypoints, plan.waypoints[1:])) if b.spray]
+    if not moves or len(moves) > 1200 or not len(plan.points):
+        raise ValueError("Нет подходящей траектории для выравнивания слоя")
+    n = min(len(plan.points), 5000000 // len(moves))
+    idx = np.linspace(0, len(plan.points)-1, n, dtype=int)
+    pts, normals = plan.points[idx], plan.normals[idx]
+    tree = o3d.geometry.KDTreeFlann(o3d.geometry.PointCloud(o3d.utility.Vector3dVector(pts)))
+    near = np.array([tree.search_knn_vector_3d(p, min(16, n))[1] for p in pts])
+    alignment = (normals * normals[near].mean(axis=1)).sum(axis=1).clip(0, 1)
+    confidence = np.maximum(.01, np.exp(-50 * (1-alignment)))
+    s = plan.settings
+    m = np.stack([sp.simulate_film(replace(plan, waypoints=[a, b]), pts, normals)
+                  for _, a, b in moves]) / s.wet_film_um()
+    speeds = np.array([b.speed for _, _, b in moves])
+    lo = np.maximum(.82, speeds/s.max_speed_mm_s)
+    if dwell_floor:
+        lo = np.maximum(lo, [dwell_floor.get(i+1, 0.) for i, _, _ in moves])
+    hi = np.minimum(1.22, speeds/s.min_speed_mm_s)
+    eye = np.eye(len(moves))
+    diff = np.diff(eye, axis=0)[np.diff([i for i, _, _ in moves]) == 1]
+    smooth = .008 * eye + .06 * diff.T @ diff
+    x = np.ones(len(moves))
+    before = m.sum(axis=0)
+    for step in range(2):
+        wt = confidence if step == 0 else confidence / np.maximum(1, np.abs(x @ m - 1)/.08)
+        rhs = m @ wt
+        scale = max(float(np.median(rhs)), 1e-6)
+        H = (m * wt) @ m.T + scale * smooth
+        rhs += scale * .008
+        rate = 1/np.abs(H).sum(axis=1).max()
+        for _ in range(150):
+            x = np.clip(x-rate*(H @ x-rhs), lo, hi)
+    loss = lambda film: float(np.average((film-1)**2, weights=confidence))
+    if loss(x @ m) >= loss(before):
+        return False
+    for (_, _, move), speed in zip(moves, speeds/x):
+        move.speed = float(speed)
+    return True

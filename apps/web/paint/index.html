@@ -4,10 +4,10 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="icon" href="data:,">
   <title>Покраска 3D · Rawshan</title>
-  <link rel="stylesheet" href="studio.css">
+  <link rel="stylesheet" href="studio.css?v=2">
   <script defer src="/rawshan/static/vendor/three/three.min.js"></script>
   <script defer src="/rawshan/static/vendor/three/OrbitControls.js"></script>
-  <script defer src="viewer.js"></script><script defer src="studio.js"></script>
+  <script defer src="viewer.js"></script><script defer src="studio.js?v=2"></script>
 </head>
 <body>
 <header>
@@ -15,6 +15,7 @@
   <div class="group" id="scenes" aria-label="Деталь">
     <button data-scene="hood">Капот</button><button data-scene="box">Коробка 120 мм</button><button data-scene="low">Коробка 50 мм</button>
   </div>
+  <a class="peer" href="/rawshan/plaster/">Штукатурка ↗</a>
   <span class="badge"><i></i> Симулятор E10-L</span>
 </header>
 <main>
@@ -59,6 +60,7 @@
       <button data-plan="original">Исходная <span></span></button>
       <button data-plan="fixed">Подбор на месте <span></span></button>
       <button data-plan="best">С переносом детали <span></span></button>
+      <button data-plan="level">Выровнять слой <span></span></button>
     </div>
     <div class="row spread" id="shift"></div>
     <div class="metrics">
@@ -74,6 +76,7 @@
       </select>
     </div>
     <div id="distribution" class="row spread micro"><span id="thin"></span><span id="thick"></span></div>
+    <div id="gain" class="micro"></div>
     <div id="blocked" hidden></div>
     <details id="issues"><summary id="issueTitle">Проверка</summary><div id="checks"></div></details>
   </section>
@@ -92,7 +95,7 @@
       <p>«В допуске» показывает долю эталонной поверхности выше 2 мм от стола, на которой итоговый слой попадает в выбранный диапазон. Допуск служит для сравнения и не влияет на подбор траектории. Синий — тонко, зелёный — около цели, красный — толсто. Серый — без краски.</p>
       <p>Кнопка на шкале переключает диапазон цветов. ±20% выделяет отклонения вблизи цели. 0–200% показывает весь диапазон до двойной толщины.</p>
       <p>На экране указана скорость фланца. Она меняется вдоль пути для выравнивания слоя. Положение меняется только в виртуальной сцене. Координаты отсчитываются от базы руки. Время оценочное, без разгона и торможения.</p>
-      <p>Геометрия руки и крепление условные. Расчёт не учитывает шланги, затенение, динамику клапана и столкновения звеньев. Управление оборудованием отсутствует.</p>
+      <p>Звенья проверяются по упрощённым объёмам в кадрах движения. В расчёт не входят самостолкновения подвижных звеньев, шланги, затенение и динамика клапана. Геометрия руки и крепление условные. Управление оборудованием отсутствует.</p>
     </details>
   </section>
 </aside>

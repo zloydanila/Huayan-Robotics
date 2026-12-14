@@ -7,7 +7,6 @@ import time
 import uuid
 
 from fastapi import HTTPException, Request, Response
-from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT.parents[1] / "experiments" / "paint" / "fixtures"
@@ -37,7 +36,6 @@ def _result(request, data):
 
 
 def register(app):
-    app.mount("/rawshan/paint", StaticFiles(directory=str(ROOT / "paint"), html=True), name="paint-preview")
     jobs = OrderedDict()
     lock = threading.Lock()
 
