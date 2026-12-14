@@ -152,6 +152,7 @@
     })["catch"](function () {});
   }
   function beginOpen(name) {
+    closeMaterial();
     initialProgram = false;
     opening = true;
     preview = null;
@@ -221,6 +222,30 @@
   $("rapids").addEventListener("change", function (e) { if (view) view.showRapids(e.target.checked); });
   $("hl-line").addEventListener("input", function (e) { if (view) view.highlightLine(+e.target.value); });
   $("view-reset").addEventListener("click", function () { if (view) view.resetView(); });
+  function closeMaterial() {
+    var f = $("material-frame");
+    if (f.hidden) return;
+    f.hidden = true;
+    f.removeAttribute("src");
+    document.querySelector(".rs-body").inert = false;
+    document.body.style.overflow = "";
+    $("material-open").focus({preventScroll:true});
+  }
+  $("material-open").onclick = function () {
+    if (this.disabled || !preview || !preview.ok) return;
+    var f = $("material-frame");
+    f.src = "/mill/static/material.html?" + new URLSearchParams({name:preview.name, digest:preview.digest});
+    f.style.height = "calc(100% - " + document.querySelector(".rs-top").offsetHeight + "px)";
+    document.body.style.overflow = "hidden";
+    document.querySelector(".rs-body").inert = true;
+    f.hidden = false;
+    f.focus();
+  };
+  window.addEventListener("message", function (e) {
+    if (e.source === $("material-frame").contentWindow && e.origin === location.origin && e.data === "close-material")
+      closeMaterial();
+  });
+  document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeMaterial(); });
 
   // --- инструмент, UCS ----------------------------------------------------------------------------
   $("ucs-save").addEventListener("click", function () {
@@ -444,6 +469,9 @@
       jmode === "step" ? "Каждое нажатие — шаг " + jstep + " мм." : "Держите кнопку — рука едет; отпустили — стоит.";
 
     var same = preview && preview.ok && preview.name === m.program;
+    $("material-open").disabled = !!(busy || chk || s.jogging || opening || !same || !preview.stats.moves ||
+      (m.ucs_targets && m.ucs_targets.digest && preview.digest !== m.ucs_targets.digest));
+    if (!$("material-frame").hidden && $("material-open").disabled) closeMaterial();
     $("file").disabled = $("prog-list").disabled = opening || busy || !!chk;
     $("mode-seg").querySelectorAll("button").forEach(function (b) { b.disabled = busy; });
 
@@ -549,6 +577,7 @@
   } catch (e) { /* ничего */ }
   function wzMove(d) { setWz(wz + d); }
   function setTab(t) {
+    closeMaterial();
     if (t !== tab) stopWalk();
     tab = t; save("mill.tab", t);
     document.body.classList.toggle("tab-ucs", t === "ucs");

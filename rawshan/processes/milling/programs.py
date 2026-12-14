@@ -68,6 +68,32 @@ def parse_saved(name):
     return G.parse(text), hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def material_program(name, text, digest):
+    """Full parser polylines. The usual viewer may round or thin arc samples."""
+    name = clean_name(name)
+    if hashlib.sha256(text.encode("utf-8")).hexdigest() != digest:
+        raise ProgramError("Файл изменился. Откройте G-code заново")
+    prog = G.parse(text)
+    if not prog.ok or not prog.moves:
+        raise ProgramError("Для расчёта нужна программа с перемещениями без ошибок")
+    if sum(len(m.pts)-1 for m in prog.moves) > 400_000:
+        raise ProgramError("Больше 400 000 отрезков. Разделите программу для просмотра")
+    if any(e.kind == "tool" and e.line > prog.moves[0].line for e in prog.events):
+        raise ProgramError("Расчёт поддерживает одну фрезу. Разделите программу по сменам инструмента")
+    header = text[:1024].upper()
+    vtool = re.search(r"\(V([\d.]+) INCLUDED ANGLE - ([\d.]+) MM FLAT TIP\)", header)
+    tool = None
+    if vtool and all(re.fullmatch(r"\d+(?:\.\d+)?", v) for v in vtool.groups()):
+        angle, tip = map(float, vtool.groups())
+        if 1 <= angle <= 179 and 0 <= tip <= 50:
+            tool = dict(angle=angle, tip=tip)
+    # One record per segment. Include G0 to flag rapid moves below the stock face.
+    segments = [[m.line, int(m.kind == "rapid"), *a, *b] for m in prog.moves
+                for a, b in zip(m.pts, m.pts[1:])]
+    return dict(name=name, digest=digest, lines=prog.lines, tool=tool, segments=segments,
+                bounds=prog.bounds("cut") or prog.bounds())
+
+
 def listing(limit: int = 30) -> list:
     """Loaded programs, newest first: name, size, when."""
     try:
