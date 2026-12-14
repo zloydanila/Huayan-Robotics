@@ -1,7 +1,12 @@
 # rawshan/hw/camera
 
+[Установка на Mac](../../../docs/mac.md) · [Привязка камеры](../../../docs/handeye.md) ·
+[Статическая точность Ferret](../../../experiments/ferret/precision/PRECISION_FINDINGS.md).
+Обработка кадров для [карты Z](../../../docs/milling_surface.md) находится в
+`rawshan/processes/milling/surface_camera.py`, для [деталей](../../../docs/object_scan.md) в `rawshan/scan/object/`.
+
 Захват и обработка облака точек с камеры **Creality CR-Scan Ferret** (Orbbec Gemini 215),
-патченной под Windows Orbbec SDK v2. Исходники SDK/патча — `../../vendor/orbbec-sdk/`
+патченной под Windows Orbbec SDK v2. Исходники SDK/патча — `../../../vendor/orbbec-sdk/`
 (полный форкнутый репозиторий, для справки — как именно работает PID-патч/vendor XU
 команды активации проектора/бинарный патч `ob_frame_processor.dll`).
 

@@ -1,5 +1,9 @@
 # QuickLink: смена инструмента через RS485 руки Elfin
 
+Код замка находится в `rawshan/hw/tool/quicklink.py`, работа со стойкой в
+`rawshan/hw/tool/tool_station.py`. При `--sim` используется SimQuickLink.
+[Просмотр покраски](simulation.md#покраска-3d) не выполняет смену инструмента.
+
 Код: `rawshan/hw/tool/quicklink.py` (поверх `modbus_bridge.py`).
 Тесты: `tests/test_quicklink.py`.
 Проба без переключения замка: `experiments/elfin/quicklink_probe.py`.

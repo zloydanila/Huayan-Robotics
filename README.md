@@ -2,16 +2,16 @@
 
 # Rawshan
 
-**ПО робота-штукатура: 3D-скан стены коботом, карта неровностей и план штукатурки**
+**3D-сканирование, штукатурка стен, фрезеровка и покраска деталей**
 
-Камера Creality CR-Scan Ferret (Orbbec Gemini 215) на руке Huayan Elfin E12 сканирует
+Камера Creality CR-Scan Ferret (Orbbec Gemini 215) на руке Huayan Elfin E10-L сканирует
 участок стены, сшивает кадры в одно облако точек и считает, сколько штукатурки нужно
 и где, чтобы стена стала ровной. Управление идёт через браузер, поверх штатного пульта Huayan.
 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![Open3D](https://img.shields.io/badge/Open3D-point%20clouds-1F6FEB)
 ![FastAPI](https://img.shields.io/badge/FastAPI-web%20panel-009688?logo=fastapi&logoColor=white)
-![Robot](https://img.shields.io/badge/robot-Elfin%20E12-3790fc)
+![Robot](https://img.shields.io/badge/robot-Elfin%20E10--L-3790fc)
 ![Camera](https://img.shields.io/badge/camera-Orbbec%20Gemini%20215-555)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS-0078D6)
 ![Status](https://img.shields.io/badge/status-R%26D-orange)
@@ -25,6 +25,15 @@
 <p align="center"><sub>Реальный скан участка 28×17 см: слева отклонение от плоскости (красное — бугры, синее — ямы), справа нужная толщина слоя штукатурки.</sub></p>
 
 ---
+
+## Быстрый старт без оборудования
+
+- **[Покраска 3D](docs/simulation.md#покраска-3d)** — на Mac откройте `Paint-sim.command`.
+  На Windows запустите `Rawshan-sim.cmd hood` и нажмите «Покраска 3D». Доступны движение
+  руки, карта мокрого слоя, сравнение положений и пересчёт параметров.
+- **[Штукатурка](rawshan/processes/plaster/README.md)** — сцена `--sim wall`, карта стены, расчёт объёма и сухой прогон.
+- **[Фрезеровка](rawshan/processes/milling/README.md)** — отдельная панель 8100 и [карта Z](docs/milling_surface.md). Эта панель работает с оборудованием.
+- [Состояние и результаты](docs/status.md) · [Карта кода для Codex](AGENTS.md) · [Полное дерево](docs/architecture.md).
 
 ## Что уже работает
 
@@ -49,7 +58,7 @@
 
 | | |
 |---|---|
-| Рука | **Huayan Robotics Elfin E12**, контроллер в сети `192.168.157.x`, SDK `HRIF_*` (`vendor/elfin-sdk`) |
+| Рука | **Huayan Robotics Elfin E10-L**, контроллер в сети `192.168.157.x`, SDK `HRIF_*` (`vendor/elfin-sdk`) |
 | Камера | **Creality CR-Scan Ferret** = Orbbec Gemini 215, структурированный свет, 1280×800 Y16. Нужен **USB 3** |
 | Крепление | Сейчас — шаровая головка на фланце (временно). Жёсткий кронштейн и hand-eye калибровка — в планах |
 | ПК | Windows-ноутбук или Mac (macOS 13+, [docs/mac.md](docs/mac.md)), кабель Ethernet к контроллеру (статический IP `192.168.157.3/24`) |
@@ -71,7 +80,7 @@ git lfs pull                                   # Open3D.dll хранится в 
 Дальше на странице: **Подключить → Автокалибровка → Угол 1 / Угол 2 → Сухой прогон → Скан**.
 
 > `.venv` лежит в репозитории сознательно: внутри пропатченные DLL Orbbec SDK для Ferret
-> (см. [CLAUDE.md](CLAUDE.md)). Нужен **Python 3.12 x64** (`python-3.12.10-amd64.exe` с python.org, не ARM64);
+> (см. [AGENTS.md](AGENTS.md)). Нужен **Python 3.12 x64** (`python-3.12.10-amd64.exe` с python.org, не ARM64);
 > путь к нему `.venv` находит сам: `Rawshan.cmd` при первом запуске вызывает `setup_venv.ps1`.
 > Вручную: `powershell -ExecutionPolicy Bypass -File setup_venv.ps1` (или `-PythonHome <папка>`).
 > `.venv\pyvenv.cfg` у каждого компьютера свой и в git не хранится.
@@ -93,7 +102,7 @@ flowchart LR
     B["Браузер<br/>пульт Huayan + страница Rawshan"] -- "/ui, /rawshan/api" --> S["apps/web/server.py<br/>FastAPI + прокси пульта"]
     S --> R["rawshan/station/service.py<br/>поток ~30 Гц: камера + рука"]
     R --> C["rawshan/hw/camera<br/>камера Ferret"]
-    R --> E["rawshan/hw/arm<br/>рука Elfin E12"]
+    R --> E["rawshan/hw/arm<br/>рука Elfin E10-L"]
     R --> W["rawshan/scan<br/>план → скан → сшивка → карта"]
     R --> SS["rawshan/motion<br/>дистанция, препятствия"]
     S -. "TCP 7001 / 9999 / 9977" .-> K["Контроллер Elfin<br/>192.168.157.2"]
@@ -112,7 +121,7 @@ flowchart LR
 
 Один Python-пакет `rawshan/`, разложенный по слоям. Слой импортирует только слои выше по списку,
 процессы друг друга не импортируют — это проверяет `tests/test_layers.py`. Робот делает несколько
-работ на одной руке и камере (сейчас штукатурка, потом покраска деталей машин), поэтому всё общее
+работ на одной руке и камере (штукатурка, фрезеровка и покраска), поэтому всё общее
 лежит отдельно от процессов. Процесс выбирается на сайте переключателем в синей полосе панели.
 
 ```
@@ -128,9 +137,10 @@ flowchart LR
 │   ├── motion/             безопасность и движение: дистанция, препятствия, проверка маршрута, «где рука уже была»
 │   ├── processes/          base.py (что такое процесс для станции), registry.py (список процессов)
 │   │   ├── plaster/        штукатурка: план слоя, траектория и её прогон, отвес, отчёт, стены из участков
-│   │   ├── milling/        фрезеровка — заготовка
-│   │   └── paint/          покраска деталей машин: скан детали есть, покраска — заготовка
+│   │   ├── milling/        G-code, UCS, карта Z, проверка и выполнение
+│   │   └── paint/          план распыления, кинематика, зазоры, модель слоя
 │   └── station/            сервис робота: владеет камерой и рукой, общее для всех процессов + активный процесс
+├── apps/mill/              отдельный фрезеровщик на 8100
 ├── apps/web/               веб-панель: server.py (FastAPI) + routes/ (API процессов) + static/ (страница поверх пульта)
 ├── experiments/            испытательные проги (точность камеры, скан без веба, офлайн-пересшивка, пробы руки)
 ├── tests/                  автотесты без робота
@@ -140,7 +150,7 @@ flowchart LR
 ├── vendor/                 SDK: Orbbec (патч под Ferret), Elfin CPS
 ├── research/               обзоры рынка, подходы к регистрации, статьи
 ├── PROJECT_LOG.md          журнал решений и замеров — почему сделано так
-└── CLAUDE.md               контекст проекта для разработки
+└── AGENTS.md               контекст проекта для разработки
 ```
 
 Подробности: [веб-панель](apps/web/README.md) · [камера](rawshan/hw/camera/README.md) ·
@@ -166,8 +176,9 @@ flowchart LR
 - [x] Веб-панель поверх пульта Huayan
 - [x] План штукатурки, отвес, подавление швов
 - [ ] Проверка абсолютной точности по эталонной плоскости
-- [ ] Жёсткое крепление камеры + hand-eye калибровка
-- [ ] Скан больших стен: склейка нескольких участков с разных положений робота
+- [x] Калибровка hand-eye для текущего крепления
+- [x] Сборка стены из участков
+- [ ] Проверка точности совмещения после переноса базы
 - [ ] Инструмент и траектории нанесения по плану штукатурки
 
 ---

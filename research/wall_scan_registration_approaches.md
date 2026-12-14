@@ -1,5 +1,9 @@
 # Регистрация сканов стены: к какому классу задач это относится и что можно взять из индустрии
 
+Текущий код — `rawshan/scan/pose_graph_stitch.py`, `seam_adjust.py`, `patch_merge.py`
+и `relocalize.py`. [Скан стены](../rawshan/scan/README.md) · [Сборка участков](../rawshan/processes/plaster/README.md).
+Пути `modules/` ниже относятся к моменту исследования.
+
 Исследование по задаче сшивки серпантинной сетки depth-снимков стены (сейчас —
 `modules/wall_scan_test/wall_scan_checkpoint1.py`, TCP-seeded point-to-plane ICP в Open3D,
 с откатом на translation-only ICP из-за паразитного вращения на почти-плоской
