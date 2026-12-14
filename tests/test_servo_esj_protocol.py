@@ -43,6 +43,19 @@ class ServoProtocol(unittest.TestCase):
         self.assertEqual(self.arm._servo_sent, 0)
         self.assertEqual(self.wire.sendAndRecv.call_count, 1)
 
+    def test_recheck_requires_consistent_counters(self):
+        def status(_box, _robot, result):
+            result.extend(next(replies))
+            return 0
+        replies = iter([["0", "0", "0"], ["0", "0", "1"], ["0"]])
+        self.arm.cps.HRIF_ReadServoEsJState = status
+        self.assertTrue(self.arm.servo_can_push(25))
+        self.assertTrue(self.arm.servo_count_verified)
+        with self.assertRaises(ElfinError):
+            self.arm.servo_can_push(12)
+        with self.assertRaises(ElfinError):
+            self.arm.servo_can_push(12)
+
     def test_buffer(self):
         self.assertTrue(servo_esj_ready(['0'], 200, 200))
         self.assertFalse(servo_esj_ready(['1'], 200, 200))

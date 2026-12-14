@@ -22,6 +22,11 @@ HEARTBEAT_TIMEOUT_S = 2.0   # страница молчит дольше -- СТ
 JOG_WATCHDOG_S = 0.3
 JOG_SPEED = (1.0, 50.0)     # мм/с
 JOG_STEP = (0.01, 50.0)     # мм за одно нажатие
+ORIENT_FIX_MIN_DEG = 0.02   # после «держать» фланец уплыл больше -- довернуть к углам точки 1 / «перпендикулярно детали»
+ORIENT_FIX_MAX_DEG = 3.0    # больше -- повернули нарочно, сам не доворачиваю
+ORIENT_FIX_DELAY_S = 0.5    # доворот не раньше, чем через столько после отпускания: контроллер ещё тормозит
+                            # (RobotStopping, MoveL -> 20018); 20018 -- повтор, до ORIENT_FIX_TRIES раз
+ORIENT_FIX_TRIES = 10
 JOG_DIRS = {"x+": (0, 1), "x-": (0, -1), "y+": (1, 1), "y-": (1, -1), "z+": (2, 1), "z-": (2, -1)}
 # команды самого сервиса (не станка): имя -> аргументы (сервер пропускает только их)
 SERVICE_COMMANDS = {"connect": set(), "disconnect": set(),
@@ -46,6 +51,9 @@ class MillService:
         self._snapshot = {}
         self._last_heartbeat = time.monotonic()
         self._jog_until = 0.0                 # непрерывный джог жив до этого момента
+        self._orient_fix = False              # после «держать» -- довернуть фланец к углам джойстика (jog_rpy)
+        self._orient_at = 0.0                 # не раньше этого момента
+        self._orient_tries = 0
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -128,6 +136,7 @@ class MillService:
             try:
                 if name == "stop":
                     self._jog_until = 0.0
+                    self._orient_fix = False
                     self.machine.stop()
                     with self._command_lock:
                         if self._running and generation == self._generation:
@@ -168,10 +177,8 @@ class MillService:
         if dir not in JOG_DIRS:
             raise RuntimeError(f"направление джога: {', '.join(JOG_DIRS)}")
         axis, sign = JOG_DIRS[dir]
-        if int(frame or 0) == 1:
-            if self.machine.ucs is None:
-                raise RuntimeError("оси детали: сначала задайте UCS")
-            return axis, sign, sign * U.rot(*self.machine.ucs[3:6])[:, axis]
+        if int(frame or 0) == 1:              # UCS, а до неё -- оси «Фреза перпендикулярно детали»
+            return axis, sign, sign * self.machine.jog_axes(self.machine.pose)[:, axis]
         e = np.zeros(3)
         e[axis] = sign
         return axis, sign, e
@@ -187,6 +194,7 @@ class MillService:
     def _jog(self, dir="", speed=10.0, frame=0):
         """Один тик «держу кнопку»: SpeedL на JOG_WATCHDOG_S. Отпустили / связь пропала -- рука встаёт сама."""
         self._jog_ready()
+        self._orient_fix = False
         axis, sign, v = self._jog_vector(dir, frame)
         sp = min(JOG_SPEED[1], max(JOG_SPEED[0], float(speed)))
         self.heartbeat()
@@ -198,13 +206,17 @@ class MillService:
             else:
                 self.arm.set_speed_along_axis(axis, sign * sp, runtime_s=JOG_WATCHDOG_S)
         except ElfinError as e:
-            if "code=20018" in str(e):        # рука ещё тормозит после прошлого отпускания -- следующий тик пройдёт
+            # 20018 -- рука ещё тормозит после прошлого отпускания; 49606 -- ещё едет (шаг или доворот ориентации):
+            # следующий тик пройдёт, когда она встанет
+            if "code=20018" in str(e) or "code=49606" in str(e):
                 return
             raise
 
     def _jog_step(self, dir="", dist=1.0, speed=10.0, frame=0):
-        """Шаг на dist мм (MoveL, ориентация та же)."""
+        """Шаг на dist мм (MoveL). Ориентация -- углы джойстика (точка 1 / «перпендикулярно детали»): шаг заодно
+        убирает уплывший поворот; без них -- текущая."""
         self._jog_ready()
+        self._orient_fix = False
         _axis, _sign, v = self._jog_vector(dir, frame)
         d = min(JOG_STEP[1], max(JOG_STEP[0], float(dist)))
         sp = min(JOG_SPEED[1], max(JOG_SPEED[0], float(speed)))
@@ -213,17 +225,71 @@ class MillService:
         p = list(self.arm.read_tcp_pose().as_tuple())
         for i in range(3):
             p[i] += float(v[i]) * d
+        ref = self._orient_ref(p)
+        if ref is not None:
+            p[3:6] = ref
         self.arm.move_to_pose(p, speed_mm_s=sp, acc_mm_s2=200.0)
 
-    def _jog_stop(self):
-        self._jog_halt()
+    def _orient_ref(self, pose):
+        """Углы, к которым джойстик возвращает фланец, или None. Ушло больше ORIENT_FIX_MAX_DEG -- фрезу повернули
+        нарочно (пульт): не трогаю, говорю."""
+        ref = self.machine.jog_rpy()
+        if ref is None:
+            return None
+        from rawshan.scan.scan_region import rotation_diff_deg
+        turn = rotation_diff_deg((0, 0, 0, *pose[3:6]), (0, 0, 0, *ref))
+        if turn > ORIENT_FIX_MAX_DEG:
+            raise RuntimeError(f"Фреза повёрнута на {turn:.1f}° от точки 1 / «перпендикулярно детали» -- сама не доверну. "
+                               "Снимите точки заново")
+        return list(ref)
 
-    def _jog_halt(self):
+    def _orient_arm(self):
+        self._orient_fix, self._orient_tries = True, 0
+        self._orient_at = time.monotonic() + ORIENT_FIX_DELAY_S
+
+    def _orient_restore(self):
+        """После отпускания «держать»: SpeedL понемногу уводит углы -- рука на месте доворачивается обратно."""
+        if self._stopping.is_set() or time.monotonic() - self._last_heartbeat > HEARTBEAT_TIMEOUT_S \
+                or self.machine.job is not None or self.machine._check_job is not None or self.machine.guiding \
+                or self.machine.scanning:
+            self._orient_fix = False          # пошла программа / обход -- не вмешиваюсь
+            return
+        if not self.arm.is_motion_done():
+            return
+        p = list(self.arm.read_tcp_pose().as_tuple())
+        try:
+            ref = self._orient_ref(p)
+        except RuntimeError as e:
+            self._orient_fix = False
+            self.msg(str(e), "warn")
+            return
+        from rawshan.scan.scan_region import rotation_diff_deg
+        if ref is None or rotation_diff_deg((0, 0, 0, *p[3:6]), (0, 0, 0, *ref)) <= ORIENT_FIX_MIN_DEG:
+            self._orient_fix = False
+            return
+        try:
+            if self._stopping.is_set():
+                self._orient_fix = False
+                return
+            self.arm.move_to_pose([*p[:3], *ref], speed_mm_s=5.0, acc_mm_s2=100.0)
+            self._orient_fix = False
+        except ElfinError as e:
+            self._orient_tries += 1
+            if "code=20018" in str(e) and self._orient_tries < ORIENT_FIX_TRIES:
+                self._orient_at = time.monotonic() + 0.2          # ещё тормозит -- чуть позже
+                return
+            self._orient_fix = False
+            self.msg(f"Не удалось довернуть фрезу к углам точки 1: {e}. Перед касанием сделайте шаг джойстиком", "warn")
+
+    def _jog_stop(self):
+        self._jog_halt(restore=True)
+
+    def _jog_halt(self, restore=False):
+        self._orient_fix = False
         if self._jog_until and self.arm is not None and self.machine.job is None:
-            try:
-                self.arm.stop()
-            except Exception:
-                pass
+            self.arm.stop()
+            if restore and not self._stopping.is_set():
+                self._orient_arm()
         self._jog_until = 0.0
 
     def _connect(self):
@@ -263,6 +329,7 @@ class MillService:
                 pass
             self.msg("Робот отключён")
         self._jog_until = 0.0
+        self._orient_fix = False
         self.machine.on_disconnect()
         self.arm = None
         if not keep_status:
@@ -275,6 +342,9 @@ class MillService:
             self.machine.stop("страница пропала (нет связи с браузером)")
         if self._jog_until and time.monotonic() > self._jog_until:
             self._jog_until = 0.0             # кнопку отпустили или связь пропала: SpeedL уже остановил руку
+            self._orient_fix = False
+        if getattr(self, "_orient_fix", False) and not self._jog_until and time.monotonic() >= self._orient_at:
+            self._orient_restore()
 
     def _update_snapshot(self):
         snap = dict(status=self.status, host=self.host, messages=list(self.messages)[-30:],

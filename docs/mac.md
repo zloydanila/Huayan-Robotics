@@ -27,6 +27,9 @@ Apple Silicon (M1–M4) или Intel, **macOS 13 и новее**. Windows-ноу
    ```
    Скрипт сам:
    - ставит через Homebrew `python@3.12`, `cmake`, `libusb` (просит Xcode Command Line Tools, если их нет);
+     свой Python 3.12 без глобальной установки (например, из [uv](https://docs.astral.sh/uv/): `uv python install 3.12`) —
+     `PYTHON="$(~/.local/bin/uv python find 3.12)" ./setup_mac.sh`: тогда `python@3.12` из Homebrew не ставится,
+     а `cmake` и `libusb` ставятся без обновления остальных пакетов Homebrew;
    - создаёт **`.venv-mac`** (не в git) с пакетами из `requirements-mac.txt` — те же версии, что в
      Windows-`.venv`;
    - **собирает Orbbec SDK из `vendor/orbbec-sdk`** (наш форк 2.10.6 с `FerretDevice`) под этот Mac и

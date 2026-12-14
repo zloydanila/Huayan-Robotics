@@ -66,9 +66,85 @@ class MillServiceTest(unittest.TestCase):
         self.svc.command("jog_step", dir="z+", dist=10, speed=50, frame=0)
         self.assertTrue(self.wait(lambda s: abs(float(self.arm.p[2]) - 10.0) < 0.01))
         self.svc.command("jog_step", dir="x+", dist=5, frame=1)      # оси детали без UCS -- отказ
-        self.assertTrue(self.wait(lambda s: self.said(s, "сначала задайте UCS")))
+        self.assertTrue(self.wait(lambda s: self.said(s, "задайте UCS")))
+        self.arm.p[3:] = (0.0, 90.0, 0.0)                            # фреза в стену по +X базы
+        self.svc.command("part_frame")
+        self.assertTrue(self.wait(lambda s: s["machine"]["part_axes"] is not None))
+        y0, x0 = float(self.arm.p[1]), float(self.arm.p[0])
+        self.svc.command("jog_step", dir="x+", dist=5, speed=50, frame=1)   # X детали -- вдоль стены, вправо (−Y базы)
+        self.assertTrue(self.wait(lambda s: abs(float(self.arm.p[1]) - (y0 - 5.0)) < 0.01))
+        self.assertAlmostEqual(float(self.arm.p[0]), x0, delta=0.01)        # к стене не приблизились
+        self.svc.command("jog_step", dir="z-", dist=2, speed=50, frame=1)   # Z− -- к стене
+        self.assertTrue(self.wait(lambda s: abs(float(self.arm.p[0]) - (x0 + 2.0)) < 0.01))
         self.svc.command("jog", dir="q+", speed=5)                  # неизвестное направление
         self.assertTrue(self.wait(lambda s: self.said(s, "направление джога")))
+
+    def test_stop_cancels_pending_orientation(self):
+        self.connect()
+        self.svc._orient_arm()
+        self.svc.command("stop")
+        self.assertTrue(self.wait(lambda s: not self.svc._stopping.is_set()))
+        self.assertFalse(self.svc._orient_fix)
+
+    def test_jog_keeps_the_orientation_of_point_1(self):
+        self.connect()
+        self.arm.p[:3] = (900, 0, 900)
+        self.arm.p[3:] = (0.0, 90.0, 0.0)
+        self.svc.command("ucs_point", n=1)
+        self.assertTrue(self.wait(lambda s: s["machine"]["points"][0] is not None))
+        self.arm.p[3:] = (0.0, 89.7, 0.0)                         # SpeedL увёл углы на 0,3°
+        self.svc.command("jog_step", dir="y-", dist=5, speed=50, frame=0)
+        self.assertTrue(self.wait(lambda s: abs(float(self.arm.p[1]) + 5.0) < 0.01))
+        self.assertAlmostEqual(float(self.arm.p[4]), 90.0, places=3)        # шаг вернул углы точки 1
+        self.arm.p[3:] = (0.0, 89.8, 0.0)
+        self.svc.command("jog", dir="y-", speed=10, frame=0)                # «держать», потом отпустили
+        self.svc.command("jog_stop")
+        self.assertTrue(self.wait(lambda s: abs(float(self.arm.p[4]) - 90.0) < 1e-3), self.arm.p)
+        self.assertTrue(self.wait(lambda s: self.arm.is_motion_done()))
+        self.arm.p[3:] = (0.0, 80.0, 0.0)                         # повернули нарочно -- сам не доворачивает
+        self.svc.command("jog_step", dir="y-", dist=1, frame=0)
+        ok = self.wait(lambda s: self.said(s, "сама не доверну"))
+        self.assertTrue(ok, [m["text"] for m in self.svc.snapshot()["messages"]][-5:])
+
+    def test_orientation_fix_waits_while_the_robot_is_stopping(self):
+        from apps.mill.service import ElfinError
+        self.connect()
+        self.arm.p[:3] = (900, 0, 900)
+        self.arm.p[3:] = (0.0, 90.0, 0.0)
+        self.svc.command("ucs_point", n=1)
+        self.assertTrue(self.wait(lambda s: s["machine"]["points"][0] is not None))
+        real, calls = self.arm.move_to_pose, []
+
+        def stopping(*a, **kw):                                    # первые два раза контроллер ещё тормозит
+            calls.append(1)
+            if len(calls) <= 2:
+                raise ElfinError("MoveL failed: code=20018 (RobotStopping)")
+            return real(*a, **kw)
+        self.arm.move_to_pose = stopping
+        self.arm.p[3:] = (0.0, 89.8, 0.0)
+        self.svc.command("jog", dir="y-", speed=10, frame=0)
+        self.svc.command("jog_stop")
+        self.assertTrue(self.wait(lambda s: abs(float(self.arm.p[4]) - 90.0) < 1e-3), self.arm.p)
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(self.said(self.svc.snapshot(), "Ошибка робота"))
+
+    def test_hold_jog_while_the_arm_is_still_moving(self):
+        from apps.mill.service import ElfinError
+        self.connect()
+        real, calls = self.arm.set_speed_along_axis, []
+
+        def moving(*a, **kw):                                      # первый тик -- рука ещё доезжает шаг / доворот
+            calls.append(1)
+            if len(calls) == 1:
+                raise ElfinError("SpeedL failed: code=49606 (Command not allowed in Robot Moving state)")
+            return real(*a, **kw)
+        self.arm.set_speed_along_axis = moving
+        self.svc.command("jog", dir="x+", speed=10, frame=0)
+        self.svc.command("jog", dir="x+", speed=10, frame=0)
+        self.assertTrue(self.wait(lambda s: len(calls) >= 2))
+        self.svc.command("jog_stop")
+        time.sleep(0.2)
+        self.assertFalse(self.said(self.svc.snapshot(), "Ошибка робота"))
 
     def test_limits_are_stored(self):
         self.svc.command("limits", feed=12, rapid=40, acc=800)

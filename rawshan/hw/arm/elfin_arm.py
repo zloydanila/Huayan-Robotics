@@ -468,12 +468,18 @@ class ElfinArm:
         self._check(self.cps.HRIF_StartServoEsJ(self.box_id, self.rbt_id, float(dt_s), float(lookahead_s)),
                     "StartServoEsJ")
         self._servo_sent = 0
+        self.servo_count_verified = False
 
     def servo_can_push(self, size=1) -> bool:
         """The controller takes more points now (ReadServoEsJState; call no more often than every 20 ms)."""
         result = []
         self._check(self.cps.HRIF_ReadServoEsJState(self.box_id, self.rbt_id, result), "ReadServoEsJState")
-        return servo_esj_ready(result, self._servo_sent, size)
+        ready = servo_esj_ready(result, self._servo_sent, size)
+        if ready and self.servo_count_verified and len(result) < 3:
+            raise ElfinError("ReadServoEsJState: контроллер перестал возвращать счётчики")
+        if ready:
+            self.servo_count_verified = len(result) >= 3
+        return ready
 
     def servo_push(self, joints_list):
         """Up to 500 joint points [J1..J6] (deg), dServoTime apart."""
