@@ -1035,12 +1035,13 @@ class Machine:
         self.check_cancel(quiet=True)
         self.check = self._confirm = None
         prog, digest = self._parse()
+        correction = self._zcorr(digest)
         self._check_cut_area(prog)
         arm = self.arm
         pose = self._working_pose()
         rpy = self._tool_rpy(pose)
         rapid = self.limits_run["rapid"]
-        route, marks, step = C.checked_route(prog, self.ucs, self.zero, rpy, self._tip(pose), rapid, self._zcorr(digest))
+        route, marks, step = C.checked_route(prog, self.ucs, self.zero, rpy, self._tip(pose), rapid, correction)
         tcp = self._tcp()
         start = (*self._tip(pose), *pose[3:6])
         job = route_check(route, lambda p, seed: arm.inverse_kin(p, seed, tcp), start, arm.read_joint_pose(),
