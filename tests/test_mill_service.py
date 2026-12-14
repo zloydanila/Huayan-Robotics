@@ -66,7 +66,16 @@ class MillServiceTest(unittest.TestCase):
         self.svc.command("jog_step", dir="z+", dist=10, speed=50, frame=0)
         self.assertTrue(self.wait(lambda s: abs(float(self.arm.p[2]) - 10.0) < 0.01))
         self.svc.command("jog_step", dir="x+", dist=5, frame=1)      # оси детали без UCS -- отказ
-        self.assertTrue(self.wait(lambda s: self.said(s, "сначала задайте UCS")))
+        self.assertTrue(self.wait(lambda s: self.said(s, "задайте UCS")))
+        self.arm.p[3:] = (0.0, 90.0, 0.0)                            # фреза в стену по +X базы
+        self.svc.command("part_frame")
+        self.assertTrue(self.wait(lambda s: s["machine"]["part_axes"] is not None))
+        y0, x0 = float(self.arm.p[1]), float(self.arm.p[0])
+        self.svc.command("jog_step", dir="x+", dist=5, speed=50, frame=1)   # X детали -- вдоль стены, вправо (−Y базы)
+        self.assertTrue(self.wait(lambda s: abs(float(self.arm.p[1]) - (y0 - 5.0)) < 0.01))
+        self.assertAlmostEqual(float(self.arm.p[0]), x0, delta=0.01)        # к стене не приблизились
+        self.svc.command("jog_step", dir="z-", dist=2, speed=50, frame=1)   # Z− -- к стене
+        self.assertTrue(self.wait(lambda s: abs(float(self.arm.p[0]) - (x0 + 2.0)) < 0.01))
         self.svc.command("jog", dir="q+", speed=5)                  # неизвестное направление
         self.assertTrue(self.wait(lambda s: self.said(s, "направление джога")))
 

@@ -168,10 +168,8 @@ class MillService:
         if dir not in JOG_DIRS:
             raise RuntimeError(f"направление джога: {', '.join(JOG_DIRS)}")
         axis, sign = JOG_DIRS[dir]
-        if int(frame or 0) == 1:
-            if self.machine.ucs is None:
-                raise RuntimeError("оси детали: сначала задайте UCS")
-            return axis, sign, sign * U.rot(*self.machine.ucs[3:6])[:, axis]
+        if int(frame or 0) == 1:              # UCS, а до неё -- оси «Фреза перпендикулярно детали»
+            return axis, sign, sign * self.machine.jog_axes(self.machine.pose)[:, axis]
         e = np.zeros(3)
         e[axis] = sign
         return axis, sign, e

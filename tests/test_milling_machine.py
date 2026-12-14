@@ -578,6 +578,37 @@ class MachineTest(unittest.TestCase):
             self.m.run()
         self.assertFalse(self.arm.queued)
 
+    def test_part_frame_on_a_wall(self):
+        self.arm.p[:3] = (500, 0, 300)
+        self.arm.p[3:] = (0.0, 90.0, 0.0)                         # фреза (ось фланца) смотрит в стену по +X базы
+        self.m.tick()
+        with self.assertRaises(RuntimeError):
+            self.m.jog_axes()                                     # ни UCS, ни осей по фрезе
+        self.m.command("part_frame")
+        r = self.m.jog_axes(self.m.pose)
+        np.testing.assert_allclose(r[:, 2], [-1, 0, 0], atol=1e-6)    # Z -- от стены
+        np.testing.assert_allclose(r[:, 0], [0, -1, 0], atol=1e-6)    # X -- вправо, если смотреть со стороны робота
+        np.testing.assert_allclose(r[:, 1], [0, 0, 1], atol=1e-6)     # Y -- вверх
+        self.assertAlmostEqual(float(np.linalg.det(r)), 1.0, places=6)
+        self.assertEqual(self.m.snapshot()["part_axes"]["kind"], "wall")
+        self.arm.p[3:] = (0.0, 89.0, 0.0)                         # фрезу повернули
+        self.m.tick()
+        with self.assertRaises(RuntimeError):
+            self.m.jog_axes(self.m.pose)
+        self.m.command("tool_axis", ax=0, ay=0)                   # ось фрезы сменили -- оси по фрезе сброшены
+        self.assertIsNone(self.m.part_axes)
+
+    def test_part_frame_on_a_table(self):
+        self.arm.p[:3] = (500, 0, 100)
+        self.arm.p[3:] = (180.0, 0, 0)                            # фреза вниз
+        self.m.tick()
+        self.m.command("part_frame")
+        r = self.m.jog_axes(self.m.pose)
+        np.testing.assert_allclose(r, np.eye(3), atol=1e-6)
+        self.assertEqual(self.m.part_axes["kind"], "table")
+        self.teach()                                              # UCS задана -- джойстик по ней
+        np.testing.assert_allclose(self.m.jog_axes(), np.eye(3), atol=1e-3)
+
     def test_unknown_command(self):
         with self.assertRaises(RuntimeError):
             self.m.command("format_disk")
