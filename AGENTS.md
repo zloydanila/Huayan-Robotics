@@ -13,7 +13,7 @@
 | Покраска, карта слоя, движение | [Модель](rawshan/processes/paint/README.md) · [Интерфейс](docs/simulation.md#покраска-3d) | `apps/web/paint/`, `experiments/paint/`, `rawshan/processes/paint/` |
 | Скан детали, стол, качество сетки | [Скан объекта](docs/object_scan.md) | `rawshan/scan/object/` |
 | Фрезеровка, UCS, G-code | [Подход](rawshan/processes/milling/README.md) · [Карта Z](docs/milling_surface.md) | `apps/mill/` (8100), `rawshan/processes/milling/` |
-| Штукатурка и стена | [Симулятор](docs/simulation.md#штукатурка) · [План слоя](rawshan/processes/plaster/README.md) · [Скан](rawshan/scan/README.md) | `apps/web/plaster/`, `experiments/sim/plaster_preview.py`, `rawshan/processes/plaster/`, `rawshan/scan/` |
+| Штукатурка и стена | [Симулятор](docs/simulation.md#штукатурка) · [План слоя](rawshan/processes/plaster/README.md) · [Скан](rawshan/scan/README.md) | `apps/web/plaster/`, `experiments/sim/plaster_{cycle,motion,preview}.py`, `tests/test_plaster_cycle.py`, `rawshan/processes/plaster/`, `rawshan/scan/` |
 | Оборудование | [Рука](rawshan/hw/arm/README.md) · [Камера](rawshan/hw/camera/README.md) · [Привязка](docs/handeye.md) · [QuickLink](docs/quicklink.md) | `rawshan/hw/`, `rawshan/calib/`, [движение](rawshan/motion/README.md) |
 | Проверки | [Тесты по задаче](tests/README.md) · [Запуск Mac](docs/mac.md) · [Выезд](docs/robot_test_checklist.md) | `tests/`, `rawshan/station/sim/` |
 

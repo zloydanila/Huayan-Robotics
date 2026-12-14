@@ -36,7 +36,7 @@ def encode(grid):
     return base64.b64encode(values.tobytes()).decode("ascii")
 
 
-def simulate(target, route, constant=False):
+def simulate(target, route, constant=False, samples=None):
     """Integrate actual stroke samples over their effective bands; skip holes and dry transfers.
 
     Each event describes end time, x0, y0, x1, y1, deposited mm and pass number.
@@ -56,6 +56,7 @@ def simulate(target, route, constant=False):
             pts = stroke["pts"]
             sign = 1 if pts[-1][0] >= pts[0][0] else -1
             v = stroke["v"]
+            feed = samples(stroke) if samples else None
             for (u, thickness, _), speed in zip(pts, stroke["speeds"]):
                 x0 = round((u-sign*du/2)/CELL)
                 x1 = round((u+sign*du/2)/CELL)
@@ -65,7 +66,9 @@ def simulate(target, route, constant=False):
                 if previous is not None and previous != start:
                     dt += math.dist(previous, start)*CELL/route["travel_mm_s"]
                     events.append([round(dt, 6), *previous, *start, 0, k])
-                if constant:
+                if feed is not None:
+                    speed, thickness = next(feed)
+                elif constant:
                     thickness = route["pass_mm"] * route["speed_mm_s"] / speed
                 else:
                     speed = route["speed_mm_s"]

@@ -88,7 +88,8 @@ rawshan/                      ← корень репозитория
 │   ├── ferret/               точность камеры (отчёт PDF, рекомендуемая дистанция 260 мм), single_shot UI,
 │   │                         live_scanner (ICP/TSDF)
 │   ├── elfin/                пробы руки, QuickLink, IK, ql.py
-│   ├── sim/                  run_cycle.py — целый цикл (plaster | paint) в симуляции + отчёт
+│   ├── sim/                  run_cycle.py — цикл станции, plaster_cycle.py — сканы и коррекция,
+│   │                         plaster_motion.py — кадры IK, plaster_preview.py — слой и объём
 │   ├── paint/                audit_scan.py — контроль скана, orientation.py — подбор поз,
 │   │                         playback.py — кадры и слой для веб-просмотра, fixtures/ — демоданные
 │   ├── object_scan/          coverage.py — покрытие скана детали в симуляторе по граням (верх, стенки, низ у стола)

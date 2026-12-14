@@ -43,7 +43,11 @@ cd C:\Users\Admin\Desktop\rawshan\rawshan
 В режиме `--sim` сервер монтирует `/rawshan/paint/` и `/rawshan/plaster/` с перепроверкой кеша.
 `routes/plaster_sim.py` обслуживает `GET /rawshan/api/plaster-sim`. Параметры `layer`,
 `width`, `limit` задаются в мм, `opening` и `constant` переключают проём и подачу.
-`plaster/wall.js` воспроизводит отрезки и восстанавливает карты из сотых долей мм.
+Для полного цикла `GET /rawshan/api/plaster-sim/cycle` добавлены `speed` (60, 100, 140),
+`noise` (0, 0.4, 1) и `auto`. Ответ сжат gzip. В кеше четыре последних расчёта.
+`plaster/wall.js` синхронизирует отрезки, карты в сотых долях мм и кадры от
+`plaster_motion.py`. `plaster/scene.js` использует общую модель руки из `paint/viewer.js`.
+При недоступности WebGL остаётся двумерная карта.
 
 В `routes/paint_sim.py` зарегистрированы три маршрута под `/rawshan/api/paint-sim/`.
 `GET demo/{scene}` отдаёт подготовленный результат для `hood`, `box` или `low`.
