@@ -609,6 +609,31 @@ class MachineTest(unittest.TestCase):
         self.teach()                                              # UCS задана -- джойстик по ней
         np.testing.assert_allclose(self.m.jog_axes(), np.eye(3), atol=1e-3)
 
+    def test_tool_axis_from_wall_touches(self):
+        self.m.command("tool_axis", ax=90, ay=0)                  # ось фрезы записана неверно
+        for n, xyz in ((1, (900, 0, 900)), (2, (900, -150, 900)), (3, (900, 0, 1050))):
+            self.arm.p[:3] = xyz                                  # стена X = 900, робот со стороны X < 900
+            self.arm.p[3:] = (0.0, 90.0, 0.0)                     # фланец Z -- в стену (+X базы)
+            self.m.tick()
+            self.m.command("ucs_point", n=n)
+        with self.assertRaises(RuntimeError):
+            self.m.command("ucs_tool")                            # с неверной осью -- отказ
+        self.m.command("tool_axis_from_points")
+        np.testing.assert_allclose(self.m._cutter_dir((0.0, 90.0, 0.0)), [1, 0, 0], atol=1e-3)
+        self.assertIsNotNone(self.m.ucs, self.last())
+        from rawshan.processes.milling import ucs as U
+        np.testing.assert_allclose(U.rot(*self.m.ucs[3:6])[:, 2], [-1, 0, 0], atol=1e-3)   # Z -- от стены
+        self.assertLess(self.m.tool_to_part_deg, 0.1)
+
+    def test_tool_axis_from_table_touches(self):
+        self.m.command("tool_axis", ax=90, ay=0)
+        with self.assertRaises(RuntimeError):
+            self.teach()                                          # с неверной осью UCS не считается
+        self.assertIsNone(self.m.ucs)
+        self.m.command("tool_axis_from_points")
+        np.testing.assert_allclose(self.m._cutter_dir((180.0, 0, 0)), [0, 0, -1], atol=1e-3)
+        self.assertIsNotNone(self.m.ucs)
+
     def test_unknown_command(self):
         with self.assertRaises(RuntimeError):
             self.m.command("format_disk")

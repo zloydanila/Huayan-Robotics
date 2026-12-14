@@ -450,6 +450,10 @@
   });
   $("wz-p4clear").addEventListener("click", function () { send("ucs_point_clear", { n: 4 }); });
   $("wz-recalc").addEventListener("click", function () { send("ucs_tool"); });
+  $("wz-axis-pts").addEventListener("click", function () {
+    if (window.confirm("Взять ось фрезы по касаниям?\nФреза при касаниях должна была стоять перпендикулярно детали. " +
+        "Сохранённая ось фрезы заменится.")) send("tool_axis_from_points");
+  });
   $("wz-next").addEventListener("click", function () {
     if (wz === 5) { setTab("mill"); return; }
     wzMove(1);
@@ -628,6 +632,7 @@
       }
       setHtml($("wz-res"), r);
       $("wz-recalc").disabled = !have3;
+      $("wz-axis-pts").disabled = !have3;
     }
   }
   var sfNames = { fast: "Быстрый", precise: "Точный", auto: "Автоматический" };

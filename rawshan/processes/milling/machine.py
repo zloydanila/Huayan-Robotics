@@ -83,6 +83,7 @@ COMMANDS = {
                                     # скругление углов и допуск слияния почти прямых отрезков (мм)
     "tool_axis": {"ax", "ay"},      # ось фрезы к фланцу: поворот вокруг X, потом Y фланца, градусы (0, 0 = соосно)
     "tool_axis_down": set(),        # фреза сейчас смотрит строго вниз -- посчитать ось фрезы к фланцу
+    "tool_axis_from_points": set(),  # фреза стояла перпендикулярно детали: ось фрезы -- по нормали трёх касаний, потом UCS
     "part_frame": set(),            # фреза сейчас перпендикулярно детали -- предварительные оси детали для джойстика
     "align_down": set(),            # довернуть фрезу строго вертикально вниз
     "ucs_tool": set(),              # UCS «по фрезе»: начало -- точка 1, Z против оси фрезы, X -- к точке 2, +Y -- в сторону точки 3;
@@ -286,6 +287,7 @@ class Machine:
         if self.guiding and name not in ("stop", "surface_step", "surface_next"):
             raise RuntimeError("Идёт обход поверхности. Для отмены нажмите СТОП")
         if self.job is not None and name in ("ucs_tool", "ucs_load", "ucs_point_clear", "tool_axis", "part_frame",
+                                             "tool_axis_from_points",
                                              "tool_axis_down", "zero_reset", "program"):
             raise RuntimeError("Нельзя менять параметры детали во время движения")
         if self.scanning and name != "stop":
@@ -397,6 +399,37 @@ class Machine:
         self.msg(f"Ось фрезы взята: к оси фланца {tilt:.1f}° (X {ax:.1f}°, Y {ay:.1f}°). "
                  + ("UCS «по фрезе» -- «Посчитать заново» (точки снимать не нужно, если фрезу между ними не поворачивали)"
                     if self.fixed_rpy is not None or any(self.points) else "Теперь снимайте точки UCS"))
+
+    def tool_axis_from_points(self):
+        """Ось фрезы без калибровки над столом: фреза при касаниях стояла перпендикулярно детали, значит смотрит
+        против нормали плоскости точек 1, 2, 3. Сторона нормали: деталь почти горизонтальна -- фреза сверху,
+        иначе (стена) -- со стороны робота. Потом UCS как обычно (ucs_tool)."""
+        p1, p2, p3 = self.points[:3]
+        q1 = self.point_poses[0]
+        if p1 is None or p2 is None or p3 is None or q1 is None:
+            raise RuntimeError("нужны точки 1, 2 и 3")
+        n = np.cross(np.subtract(p2, p1), np.subtract(p3, p1))
+        if np.linalg.norm(n) < 1e-6:
+            raise RuntimeError("точки 1, 2, 3 на одной прямой")
+        n = n / np.linalg.norm(n)
+        if abs(float(n[2])) >= math.cos(math.radians(45.0)):
+            wall, sign = False, 1.0 if n[2] > 0 else -1.0                # стол: от детали -- вверх
+        else:
+            wall = True
+            to_robot = -np.array([p1[0], p1[1], 0.0])                     # стена: от детали -- к роботу
+            sign = 1.0 if float(n @ to_robot) > 0 else -1.0
+        n = n * sign                                                      # от детали к фрезе
+        d = U.rot(*q1[3:6]).T @ -n                                        # куда смотрит фреза, в осях фланца
+        ay = math.degrees(math.asin(max(-1.0, min(1.0, float(d[0])))))
+        ax = math.degrees(math.atan2(-float(d[1]), float(d[2])))
+        old = self.tool_axis
+        self._store["tool_axis"] = [round(ax, 2), round(ay, 2)]
+        self._save_store()
+        self.part_axes = None
+        self._invalidate_ucs()
+        self.msg(f"Ось фрезы взята по касаниям ({'стена' if wall else 'стол'}): к фланцу X {ax:.1f}°, Y {ay:.1f}° "
+                 f"(было {old[0]:g}°, {old[1]:g}°). Фреза считается перпендикулярной детали")
+        self.ucs_tool()
 
     def part_frame(self):
         """Фреза сейчас перпендикулярно детали: предварительные оси детали для джойстика, пока нет UCS.
