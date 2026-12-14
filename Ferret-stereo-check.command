@@ -28,7 +28,14 @@ if [[ "${1:-}" == --build ]]; then
     "$python" -IB "$base/setup/mac/ferret_stereo.py" --verify
     exit 0
 fi
-[[ $# == 0 ]] || { echo "Параметр сборки — --build. Для теста запустите без аргументов."; exit 2; }
+mode=--capture
+if [[ $# == 1 && "$1" == --plane ]]; then
+    mode=--plane
+    echo "Проверка плоскости. Держите камеру и плоскую мишень с рисунком неподвижно."
+elif [[ $# != 0 ]]; then
+    echo "Без параметров — тест ИК. --plane — плоскость. --build — сборка."
+    exit 2
+fi
 [[ -f "$pkg/libOrbbecSDK.2.dylib" ]] || { echo "Сначала выполните ./Ferret-stereo-check.command --build"; exit 1; }
 if /usr/bin/pgrep -x CrealityScan >/dev/null; then
     echo "Сохраните проект и завершите Creality Scan через ⌘Q."
@@ -43,4 +50,4 @@ echo "Только две ИК-камеры Ferret, 10 секунд. Без ро
 echo "Пароль Mac введите в Терминале для одного теста через sudo. Отмена Ctrl+C."
 cd /
 trap 'echo "USB после теста — $(link_speed) бит/с (пусто, если камера отсутствует)"' EXIT
-/usr/bin/sudo -k -H -- "$python" -I -B -u "$base/setup/mac/ferret_stereo.py" --capture
+/usr/bin/sudo -k -H -- "$python" -I -B -u "$base/setup/mac/ferret_stereo.py" "$mode"

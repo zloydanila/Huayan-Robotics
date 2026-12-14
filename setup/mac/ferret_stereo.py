@@ -1,4 +1,4 @@
-"""Read-only Ferret stereo transport probe. Does not produce metric depth."""
+"""Read-only Ferret stereo transport probe. Optional plane estimate is diagnostic only."""
 from pathlib import Path
 import os
 import statistics
@@ -16,7 +16,8 @@ def profile(pipe, sensor, fmt):
     raise RuntimeError(f"Нет ИК-профиля 1280×800 Y8 при 20 кадрах/с для {sensor}")
 
 
-def measure(pipe, seconds=10, clock=time.monotonic):
+def measure(pipe, seconds=10, clock=time.monotonic, pairs=None):
+    last_stamp = 0
     end = clock() + seconds
     counts, paired, offsets, distinct = [0, 0], 0, [], 0
     while clock() < end:
@@ -24,7 +25,8 @@ def measure(pipe, seconds=10, clock=time.monotonic):
         if frames is None:
             continue
         stamps, samples = [], []
-        for i, frame in enumerate((frames.get_left_ir_frame(), frames.get_right_ir_frame())):
+        images = (frames.get_left_ir_frame(), frames.get_right_ir_frame())
+        for i, frame in enumerate(images):
             if frame is None or frame.get_data_size() < 1280*800:
                 continue
             sample = bytes(memoryview(frame.get_data()).cast('B')[::509])
@@ -38,6 +40,11 @@ def measure(pipe, seconds=10, clock=time.monotonic):
             distinct += samples[0] != samples[1]
             if min(stamps) > 0:
                 offsets.append(abs(stamps[0]-stamps[1]))
+                if (pairs is not None and len(pairs) < 8 and paired >= 30 and stamps[0] == stamps[1]
+                        and stamps[0] > last_stamp and stamps[0]-last_stamp >= 500_000
+                        and samples[0] != samples[1] and all(im.get_data_size() == 1280*800 for im in images)):
+                    pairs.append(tuple(bytes(memoryview(im.get_data()).cast('B')) for im in images))
+                    last_stamp = stamps[0]
     print(f"За {seconds} с непустых кадров слева {counts[0]}, справа {counts[1]}, "
           f"в одном наборе {paired}, с различающимися отсчётами {distinct}")
     if offsets:
@@ -47,7 +54,7 @@ def measure(pipe, seconds=10, clock=time.monotonic):
     return distinct >= 10 * seconds
 
 
-def capture(ob):
+def capture(ob, plane=None):
     ctx = ob.Context()
     devices = ctx.query_devices()
     if devices.get_count() != 1:
@@ -71,20 +78,25 @@ def capture(ob):
         print("Смещение между ИК-камерами по SDK:", left.get_extrinsic_to(right).transform)
     except Exception as exc:
         print("Параметры стереопары недоступны:", exc)
+    pairs = [] if plane else None
+    if plane:
+        geom = plane.geometry(left, right)
     print("Запускаю два потока Y8 1280×800 при 20 кадрах/с")
     pipe.start(cfg)
     try:
-        ok = measure(pipe)
+        ok = measure(pipe, pairs=pairs)
     finally:
         print("Останавливаю потоки")
         pipe.stop()
     if not ok:
         raise RuntimeError("Мало различных пар ИК")
     print("Ferret STEREO FRAMES OK. Синхронизация и глубина ещё не проверены.")
+    if plane:
+        plane.report(pairs, geom)
 
 
 def main():
-    if sys.argv[1:] not in (["--verify"], ["--capture"]):
+    if sys.argv[1:] not in (["--verify"], ["--capture"], ["--plane"]):
         raise SystemExit("Используйте Ferret-stereo-check.command")
     stage = Path(__file__).resolve().parents[2] / "build" / "ferret-stereo-python"
     sys.path.insert(0, str(stage))
@@ -97,7 +109,11 @@ def main():
             print("Диагностический SDK загружен. Съёмка не запускалась.")
             return
         ob.Context.set_logger_to_file(ob.OBLogLevel.NONE, tmp)
-        capture(ob)
+        plane = None
+        if sys.argv[1] == "--plane":
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import ferret_plane as plane
+        capture(ob, plane)
 
 
 if __name__ == "__main__":
