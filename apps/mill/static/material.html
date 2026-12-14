@@ -5,17 +5,26 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rawshan · Снятие материала</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="material.css?v=1">
+<link rel="stylesheet" href="material.css?v=2">
 </head>
 <body>
 <header>
   <div class="brand"><svg viewBox="0 0 24 24"><path d="m2 8 10-5 10 5-10 5zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>Снятие материала</div>
   <span id="fileName"></span><span class="badge">Симуляция</span>
+  <button id="toggleArm" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M3 20h10M6 20v-4h4v4M8 16l-3-7 9-5 5 5-2 2-4-3-5 3 2 5M18 10l2 3m-3 0 1 3 3-2"/></svg>Робот</button>
   <button id="save" title="Сохранить текущий ракурс" disabled><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>PNG</button>
   <button id="close" title="Вернуться в панель (Esc)" hidden>Закрыть ×</button>
 </header>
 <main>
  <section class="work">
+  <div id="split">
+   <div id="robotViewport">
+    <div id="robotScene"></div>
+    <div class="robotTitle"><strong>Elfin E10-L</strong><small id="install"></small></div>
+    <button id="robotFit" title="Вписать робота целиком">Вписать</button>
+    <div id="armNote" hidden></div>
+    <div class="robotInfo"><div id="motion"></div><div id="toolXYZ"></div></div>
+   </div>
   <div id="viewport">
    <div id="scene"></div>
    <div id="tipMark" hidden></div>
@@ -24,27 +33,38 @@
     <button id="topView"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM8 8h8v8H8z"/></svg>Сверху</button>
    </div>
    <div class="group mode">
-    <button id="wood" class="selected">Дерево</button><button id="heat">Глубина</button>
+    <button id="wood" class="selected">Дерево</button><button id="heat">Глубина</button><button id="relief" hidden>Карта Z</button>
    </div>
    <div class="tools group">
     <button id="plus" aria-label="Приблизить">+</button><button id="minus" aria-label="Отдалить">−</button>
     <button id="fit" title="Вписать целиком" aria-label="Вписать целиком"><svg viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></button>
    </div>
-   <div class="legend" id="legend" hidden><span>0</span><i></i><span id="range"></span></div>
+   <div class="legend" id="legend" hidden><span id="minimum">0</span><i></i><span id="range"></span></div>
    <div id="coords">X — &nbsp; Y — &nbsp; Z —</div>
    <div id="scale"></div>
    <div id="loading" role="status">Строим поверхность…</div>
   </div>
+  </div>
   <div class="timeline">
     <div><button id="play" title="Показать ход обработки по строкам" disabled>▶ Показать ход</button>
+     <select id="pace" aria-label="Шаг показа в миллиметрах" title="Расстояние за кадр">
+       <option value="0.5">0,5 мм</option><option value="5">5 мм</option><option value="30" selected>30 мм</option><option value="120">120 мм</option>
+     </select>
      <input type="range" min="0" max="1" value="1" id="position" aria-label="Ход обработки по строкам">
      <button id="end" title="Показать готовую деталь">Итог</button>
      <label>Строка <input id="line" type="number" min="0" step="1" value="0"> <span id="lines"></span></label>
     </div>
-    <small id="gesture">Левая кнопка — вращение · правая — сдвиг · колесо — масштаб · двойной клик — деталь крупно</small>
+    <small id="gesture">Шаг за кадр · левая кнопка — вращение · правая — сдвиг · колесо — масштаб · двойной клик — деталь крупно</small>
   </div>
  </section>
  <aside>
+  <section class="mapInfo">
+   <h2>Поверхность Z <span id="mapKind"></span></h2>
+   <div id="mapSpan"></div>
+   <small id="mapNote"></small>
+   <label id="followLabel" hidden><input type="checkbox" id="compensate" checked>Учитывать поправку Z</label>
+   <small id="mapTest" hidden>Сравнение без компенсации. Настройки робота не меняются.</small>
+  </section>
   <section class="result">
    <h2>Результат <span id="pct">—</span></h2>
    <div class="stats">
@@ -86,12 +106,14 @@
     <small id="resolution"></small>
    </section>
   </form>
-  <footer>¹ Наибольшая ширина одного следа. Расчёт по G-code для плоской заготовки с Z0 на поверхности. Без карты Z, кинематики, биения и сколов. Проверьте параметры фрезы и размеры.</footer>
+  <footer>¹ Наибольшая ширина одного следа. Показаны ходы G-code. Ветвь локтя и размеры шпинделя условные. Без подвода, проверки столкновений, биения и сколов. Серые поля карты за пределами замеров исключены из объёма.</footer>
  </aside>
 </main>
 <script src="/mill/shared/vendor/three/three.min.js"></script>
 <script src="/mill/shared/vendor/three/OrbitControls.js"></script>
-<script src="material-view.js?v=1"></script>
-<script src="material.js?v=1"></script>
+<script src="material-surface.js?v=2"></script>
+<script src="material-arm.js?v=2"></script>
+<script src="material-view.js?v=2"></script>
+<script src="material.js?v=2"></script>
 </body>
 </html>

@@ -1727,7 +1727,7 @@ class Machine:
                     tool_to_part_deg=None if self.tool_to_part_deg is None else round(self.tool_to_part_deg, 2),
                     ucs_mode=None if self.ucs is None else ("tool" if self.fixed_rpy else "3pt"),
                     points=list(self.points), touch_seq=self.touch_seq, ucs=self.ucs,
-                    ucs_name=self.ucs_name, zero=self.zero,
+                    ucs_name=self.ucs_name, zero=self.zero, fixed_rpy=self.fixed_rpy,
                     ucs_points=[U.to_ucs(self.ucs, p) if (self.ucs and p) else None for p in self.points],
                     twist=None if self.twist is None else dict(z4=round(self.twist.z4, 3),
                                                                deg=round(self.twist.angle_deg, 3)),

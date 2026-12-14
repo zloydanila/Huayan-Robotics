@@ -31,11 +31,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE."""
 
 
-def page(source: Path) -> str:
+def page(source: Path, state: Path | None = None, ucs_zero=False) -> str:
     if source.stat().st_size > P.MAX_BYTES:
         raise P.ProgramError("Программа слишком велика для просмотра")
     text = source.read_text(encoding="utf-8-sig")
-    data = P.material_program(source.name, text, hashlib.sha256(text.encode()).hexdigest())
+    snapshot = json.loads(state.read_text(encoding="utf-8-sig")) if state else {}
+    data = P.material_program(source.name, text, hashlib.sha256(text.encode()).hexdigest(),
+                              snapshot.get("machine", snapshot), archive=bool(state), ucs_zero=ucs_zero)
     payload = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
     html = (STATIC / "material.html").read_text(encoding="utf-8")
     css = (STATIC / "material.css").read_text(encoding="utf-8")
@@ -48,7 +50,8 @@ def page(source: Path) -> str:
         return f"<script>\n{script}\n</script>"
 
     html = re.sub(r'<script src="([^"]+)"></script>', inline, html)
-    worker = (STATIC / "material-worker.js").read_text(encoding="utf-8")
+    worker = (STATIC / "material-surface.js").read_text(encoding="utf-8") + "\n" + (
+        STATIC / "material-worker.js").read_text(encoding="utf-8")
     return html.replace("</head>", f"""<!-- {LICENSE} -->
 <script id="program-data" type="application/json">{payload}</script>
 <script id="worker-source" type="text/plain">{worker}</script>
@@ -59,10 +62,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--state", type=Path, help="Снимок /mill/api/state или его поле machine")
+    parser.add_argument("--ucs-zero", action="store_true", help="Сравнить с нулём в точке 1 для быстрого режима")
     args = parser.parse_args()
     if args.output.suffix.lower() != ".html" or args.source.resolve() == args.output.resolve():
         parser.error("Укажите отдельный выходной файл .html")
-    args.output.write_text(page(args.source), encoding="utf-8")
+    if args.state and args.state.resolve() == args.output.resolve():
+        parser.error("Нельзя заменять снимок установки")
+    args.output.write_text(page(args.source, args.state, args.ucs_zero), encoding="utf-8")
     print(args.output)
 
 

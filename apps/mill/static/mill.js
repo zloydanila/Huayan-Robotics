@@ -222,6 +222,9 @@
   $("rapids").addEventListener("change", function (e) { if (view) view.showRapids(e.target.checked); });
   $("hl-line").addEventListener("input", function (e) { if (view) view.highlightLine(+e.target.value); });
   $("view-reset").addEventListener("click", function () { if (view) view.resetView(); });
+  function materialSetup(m) {
+    return JSON.stringify([m.ucs,m.fixed_rpy,m.zero,m.points,m.surface && m.surface.rev]);
+  }
   function closeMaterial() {
     var f = $("material-frame");
     if (f.hidden) return;
@@ -234,6 +237,7 @@
   $("material-open").onclick = function () {
     if (this.disabled || !preview || !preview.ok) return;
     var f = $("material-frame");
+    f.dataset.setup = materialSetup(state.machine);
     f.src = "/mill/static/material.html?" + new URLSearchParams({name:preview.name, digest:preview.digest});
     f.style.height = "calc(100% - " + document.querySelector(".rs-top").offsetHeight + "px)";
     document.body.style.overflow = "hidden";
@@ -471,7 +475,8 @@
     var same = preview && preview.ok && preview.name === m.program;
     $("material-open").disabled = !!(busy || chk || s.jogging || opening || !same || !preview.stats.moves ||
       (m.ucs_targets && m.ucs_targets.digest && preview.digest !== m.ucs_targets.digest));
-    if (!$("material-frame").hidden && $("material-open").disabled) closeMaterial();
+    if (!$("material-frame").hidden && ($("material-open").disabled ||
+        $("material-frame").dataset.setup !== materialSetup(m))) closeMaterial();
     $("file").disabled = $("prog-list").disabled = opening || busy || !!chk;
     $("mode-seg").querySelectorAll("button").forEach(function (b) { b.disabled = busy; });
 
