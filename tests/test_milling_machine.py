@@ -652,6 +652,54 @@ class MachineTest(unittest.TestCase):
         np.testing.assert_allclose(self.m._cutter_dir((180.0, 0, 0)), [0, 0, -1], atol=1e-3)
         self.assertIsNotNone(self.m.ucs)
 
+    def _wall_point1(self):
+        self.m.command("tool_axis", ax=0, ay=0)                   # фреза = ось фланца
+        self.arm.p[:3] = (900, 0, 900)                            # стена X = 900 перед роботом
+        self.arm.p[3:] = (0.0, 90.0, 0.0)                         # фреза в стену (+X базы)
+        self.m.tick()
+        self.m.command("part_frame")
+        self.m.command("ucs_point", n=1)
+
+    def test_ucs_targets_from_the_program(self):
+        self.m.command("program", program="sq.nc")               # резание X 0..50, Y 0..30
+        t = self.m.ucs_targets()
+        self.assertTrue(t["ok"], t)
+        self.assertEqual(t["pts"], {2: [53.0, 0.0], 3: [0.0, 33.0], 4: [53.0, 33.0]})
+        P.save("mid.nc", "G21 G90\nG0 Z5\nG0 X-20 Y-10\nG1 Z-1 F600\nG1 X20\nG0 Z5\nM30\n")
+        self.m.command("program", program="mid.nc")               # ноль в середине рисунка -- вручную
+        self.assertFalse(self.m.ucs_targets()["ok"])
+
+    def test_ucs_goto_corners_on_a_wall(self):
+        self.m.command("program", program="sq.nc")
+        with self.assertRaises(RuntimeError):
+            self.m.command("ucs_goto", n=2)                       # нет точки 1
+        self._wall_point1()
+        for n, want in ((2, (895, -53, 900)), (3, (895, 0, 933)), (4, (895, -53, 933))):
+            self.m.command("ucs_goto", n=n)
+            self.assertIsNotNone(self.m.job, self.last())
+            self.assertTrue(self.ticks(lambda: self.m.job is None, 60), self.last())
+            np.testing.assert_allclose(self.arm.p[:3], want, atol=0.05)          # в 5 мм от стены, в углу
+            np.testing.assert_allclose(self.arm.p[3:], (0.0, 90.0, 0.0), atol=0.01)   # ориентация точки 1
+            self.assertIn(f"Запомнить точку {n}", self.last(2))
+            self.arm.p[0] = 900.0                                  # «коснулись» Z− до стены
+            self.m.tick()
+            self.m.command("ucs_point", n=n)
+        self.m.command("tool_axis_from_points")
+        self.assertIsNotNone(self.m.ucs, self.last())
+        from rawshan.processes.milling import ucs as U
+        np.testing.assert_allclose(U.rot(*self.m.ucs[3:6])[:, 0], [0, -1, 0], atol=1e-3)   # X детали -- вправо
+        np.testing.assert_allclose(U.rot(*self.m.ucs[3:6])[:, 2], [-1, 0, 0], atol=1e-3)   # Z -- от стены
+
+    def test_ucs_goto_needs_the_part_axes(self):
+        self.m.command("program", program="sq.nc")
+        self.arm.p[:3] = (900, 0, 900)
+        self.arm.p[3:] = (0.0, 90.0, 0.0)
+        self.m.tick()
+        self.m.command("ucs_point", n=1)
+        with self.assertRaises(RuntimeError) as e:
+            self.m.command("ucs_goto", n=2)
+        self.assertIn("перпендикулярно детали", str(e.exception))
+
     def test_unknown_command(self):
         with self.assertRaises(RuntimeError):
             self.m.command("format_disk")

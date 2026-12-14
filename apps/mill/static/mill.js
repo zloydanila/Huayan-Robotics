@@ -271,7 +271,7 @@
     $("b-disconnect").disabled = !ready || busy;
     var rt = $("runtag");
     if (run) { rt.style.display = ""; rt.className = "rs-tag " + (run.paused ? "warn" : "ok");
-      rt.textContent = run.paused ? "пауза" : (run.what === "tilt" || run.what === "align") ? "поворот фрезы" : (run.lift ? "прогон в воздухе" : "работа"); }
+      rt.textContent = run.paused ? "пауза" : (run.what === "tilt" || run.what === "align") ? "поворот фрезы" : run.what === "goto" ? "подвоз к точке" : (run.lift ? "прогон в воздухе" : "работа"); }
     else if (walking) { rt.style.display = ""; rt.className = "rs-tag hd"; rt.textContent = "обход Z"; }
     else if (chk) { rt.style.display = ""; rt.className = "rs-tag hd"; rt.textContent = "проверка " + chk.pct + "%"; }
     else if (s.jogging) { rt.style.display = ""; rt.className = "rs-tag hd"; rt.textContent = "джог"; }
@@ -440,6 +440,14 @@
     send("part_frame");
     frame = 1; save("mill.frame", frame);                 // дальше водим в осях детали
   });
+  $("wz-goto").addEventListener("click", function () {
+    var t = ((state.machine || {}).ucs_targets || {}), p = (t.pts || {})[wz];
+    if (!p || !window.confirm("Подвезти фрезу к точке " + wz + " (угол программы X " + p[0] + ", Y " + p[1] + " мм от точки 1)?\n" +
+        "Рука отойдёт от детали на 10 мм, переедет и остановится в 5 мм над поверхностью. Путь должен быть свободен.")) return;
+    send("ucs_goto", { n: wz });
+    frame = 1; save("mill.frame", frame);                 // касание -- Z− в осях детали
+    jmode = "step"; save("mill.jmode", jmode);
+  });
   $("wz-p4clear").addEventListener("click", function () { send("ucs_point_clear", { n: 4 }); });
   $("wz-recalc").addEventListener("click", function () { send("tool_axis_from_points"); });
   $("wz-next").addEventListener("click", function () {
@@ -497,7 +505,8 @@
       "<p>Для Ferret заранее нанесите видимую метку на месте касания, чуть отступив от кромки.</p>" +
       "<p>Точка 1 задаёт начало координат и ориентацию фрезы: джойстик дальше держит её сам. Запись точки 1 сбросит " +
       "остальные касания. Ось фрезы панель возьмёт по касаниям — калибровка над столом не нужна.</p>"],
-    2: ["Точка 2 — вдоль края, +X", "<p>Отведите фрезу от детали (Z+), переведите " +
+    2: ["Точка 2 — вдоль края, +X", "<p><b>Если G-code уже открыт</b> — «Подвезти к точке 2»: рука сама встанет над правым " +
+      "нижним углом программы, останется подвести Z− шагами до касания. Точки 3 и 4 — так же.</p><p>Вручную: отведите фрезу от детали (Z+), переведите " +
       "<b>вдоль края детали</b> (X+) <b>не поворачивая</b> и подведите до касания. Направление 0 → 2 станет <b>+X</b>, " +
       "+Y — влево от него, если смотреть со стороны фрезы.</p><span class=\"rs-muted\">Касайтесь поверхности так же, как в нуле: " +
       "по высоте трёх касаний панель строит плоскость детали (Z = 0 — во всех трёх точках). Чем дальше точка, тем точнее.</span>"],
@@ -545,6 +554,13 @@
     setHtml($("wz-pf-info"), m.part_axes ? (m.part_axes.kind === "wall" ? "оси по фрезе: стена — X вправо вдоль, Y вверх" :
       "оси по фрезе: стол — X, Y как у базы") + (frame === 1 ? "" : " · переключите джойстик на «оси детали»") :
       "нажмите, когда фреза перпендикулярна детали");
+    var tg = m.ucs_targets || {}, tp = (tg.pts || {})[wz];
+    $("wz-goto-row").style.display = wz >= 2 && wz <= 4 && (tg.ok || m.program) ? "" : "none";
+    $("wz-goto").textContent = "Подвезти к точке " + wz;
+    $("wz-goto").disabled = !free || !tg.ok || !pts[0] || !m.part_axes || !!(m.run);
+    setHtml($("wz-goto-info"), !tg.ok ? esc(tg.reason || "") :
+      !pts[0] ? "сначала точка 1 (ноль программы)" : !m.part_axes ? "нажмите «Фреза перпендикулярно детали»" :
+      "угол программы X " + tp[0] + ", Y " + tp[1] + " мм (программа " + tg.size[0] + " × " + tg.size[1] + " мм с запасом)");
     $("wz-take").style.display = wz >= 1 && wz <= 4 ? "" : "none";
     $("wz-take").textContent = "Запомнить точку " + wz;
     $("wz-take").disabled = !free;
