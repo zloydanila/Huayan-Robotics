@@ -87,7 +87,6 @@
   <div class="rs-col" id="col-wiz">
     <div class="rs-box"><div class="h">Настройка UCS детали — по шагам</div>
       <div class="wz-steps" id="wz-steps">
-        <button data-wz="0"><i>0</i>Фреза</button>
         <button data-wz="1"><i>1</i>Ноль детали</button>
         <button data-wz="2"><i>2</i>Край +X</button>
         <button data-wz="3"><i>3</i>Край +Y</button>
@@ -99,20 +98,7 @@
         <div class="wz-txt">
           <div class="wz-title" id="wz-title"></div>
           <div id="wz-text"></div>
-          <div id="wz-p0t" class="wz-part">
-            <div class="rs-row"><button class="rs-b primary" data-cmd="tool_axis_down" id="wz-axis-down">Фреза смотрит вниз — взять ось</button></div>
-            <div id="wz-axis-info"></div>
-            <details class="rs-more"><summary>Задать угол вручную</summary>
-              <div class="rs-row"><span class="rs-muted">Ось фрезы к фланцу: X</span>
-                <input class="rs-inp num" id="axis-x" type="number" min="-180" max="180" step="0.1">
-                <span class="rs-muted">Y</span><input class="rs-inp num" id="axis-y" type="number" min="-180" max="180" step="0.1">
-                <span class="rs-muted">°</span><button class="rs-b small" id="axis-set">Задать</button></div>
-              <div class="rs-muted">Поворот оси фрезы от оси фланца: сначала вокруг X фланца, потом Y. 0 и 0 — соосно.</div>
-            </details>
-          </div>
           <div id="wz-align" class="wz-part">
-            <div class="rs-row"><b id="wz-down">—</b>
-              <button class="rs-b" id="wz-align-down" title="робот сам доворачивает фрезу точно по вертикали базы (по оси фрезы, взятой на шаге 0)">Выровнять фрезу вниз</button></div>
             <div class="rs-row" id="wz-pf-row"><button class="rs-b primary" id="wz-part-frame"
               title="фреза сейчас перпендикулярно детали: джойстик «оси детали» -- X и Y вдоль детали, Z от неё">Фреза перпендикулярно детали</button>
               <span class="rs-muted" id="wz-pf-info"></span></div>
@@ -122,8 +108,8 @@
               <span class="rs-muted">— UCS по трём точкам, без поправки</span></div></div>
           <div id="wz-p4" class="wz-part">
             <div id="wz-res"></div>
-            <div class="rs-row"><button class="rs-b small" id="wz-recalc">Посчитать заново</button>
-              <button class="rs-b small" id="wz-axis-pts" title="фреза при касаниях стояла перпендикулярно детали: ось фрезы -- по плоскости трёх точек, калибровка над столом не нужна">Ось фрезы по касаниям и посчитать</button></div>
+            <div class="rs-row"><button class="rs-b small" id="wz-recalc"
+              title="ось фрезы -- по плоскости трёх касаний (фреза стояла перпендикулярно детали), затем UCS">Посчитать UCS</button></div>
             <div class="rs-row"><input class="rs-inp" id="ucs-name" placeholder="Имя, напр. «Стол 1»">
               <button class="rs-b small primary" id="ucs-save">Сохранить</button></div>
           </div>
