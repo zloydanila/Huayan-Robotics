@@ -368,6 +368,7 @@
     '    <div id="rs-obj-hist"></div></div></div>' +
     '   <div class="rs-step" id="rs-paint-card" style="display:none"><div class="h"><span class="n">2</span>' +
     '    <span class="t">Покраска — траектория и запуск</span><span id="rs-paint-tag"></span></div><div class="in">' +
+    '    <div id="rs-p-simulator" style="display:none;margin-bottom:12px"><a class="rs-b primary" target="_blank" rel="noopener" id="rs-p-preview" style="display:inline-block;text-decoration:none">Покраска 3D · автоподбор и карта слоя ↗</a></div>' +
     '    <div class="rs-row" style="margin-top:0"><span class="rs-muted">Дистанция</span><input class="rs-inp" id="rs-p-standoff" type="number" min="80" max="400" style="width:64px">' +
     '     <span class="rs-muted">факел</span><input class="rs-inp" id="rs-p-fan" type="number" min="30" max="500" style="width:64px">' +
     '     <span class="rs-muted">перекр. %</span><input class="rs-inp" id="rs-p-ov" type="number" min="0" max="90" style="width:52px">' +
@@ -1473,6 +1474,8 @@
   // painting: spray path over the last object scan, IK check, air run, paint (state.paint, scan.kind "paint")
   function setIf(id, v) { var n = $(id); if (document.activeElement !== n && v != null) n.value = v; }
   function renderPaint(s, busy) {
+    $("rs-p-simulator").style.display = s.sim ? "" : "none";
+    if (s.sim) $("rs-p-preview").href = "/rawshan/paint/?scene=" + encodeURIComponent(s.sim);
     var m = s.paint || {}, rd = ready_(s), st = m.settings || {}, g = m.gun_tcp || [];
     setIf("rs-p-standoff", st.standoff); setIf("rs-p-fan", st.fan); setIf("rs-p-ov", st.overlap != null ? Math.round(st.overlap * 100) : null);
     setIf("rs-p-speed", st.speed); setIf("rs-p-gx", g[0]); setIf("rs-p-gy", g[1]); setIf("rs-p-gz", g[2]);

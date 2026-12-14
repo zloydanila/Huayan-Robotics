@@ -31,7 +31,10 @@ def coverage(world, surface):
     return out
 
 
-def check_plan(plan, world, step_mm=20.):
+START = (550., 0., 600., 180., 0., 0.)
+
+
+def check_plan(plan, world, step_mm=20., trace=None):
     from rawshan.calib.collect import pose_to_T
     from rawshan.hw.arm import elfin_kinematics
     from rawshan.motion.arm_route import route_check
@@ -41,13 +44,20 @@ def check_plan(plan, world, step_mm=20.):
     from rawshan.station.sim.arm import SimArm
 
     report = {}
-    start = (550., 0., 600., 180., 0., 0.)
+    start = START
     cmds, _ = run.build(plan, pose_to_T(DEFAULT_STORE["gun_tcp"]), start, air=True)
     checker = collide.Checker(collide.flange_segments(DEFAULT_STORE, SIM_T_FLANGE_DEPTH), plan.points, world.table)
     report["body"] = checker.check_route(start, [c["to"] for c in cmds])
     arm = SimArm(start_pose=start)
     arm.use_kinematics(elfin_kinematics)
-    job = route_check(run.route(cmds), lambda p, seed: arm.inverse_kin(p, seed, (0.,) * 6), start,
+
+    def inverse(p, seed):
+        q = arm.inverse_kin(p, seed, (0.,) * 6)
+        if trace is not None:
+            trace.append(q)
+        return q
+
+    job = route_check(run.route(cmds), inverse, start,
                       arm.read_joint_pose(), arm.read_joint_limits(), arm.read_joint_max_vel(),
                       arm.read_safety_space(), step_mm=step_mm)
     try:

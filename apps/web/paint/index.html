@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>Покраска 3D · Rawshan</title>
+  <link rel="stylesheet" href="studio.css">
+  <script defer src="/rawshan/static/vendor/three/three.min.js"></script>
+  <script defer src="/rawshan/static/vendor/three/OrbitControls.js"></script>
+  <script defer src="viewer.js"></script><script defer src="studio.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand"><svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M4 23V10L16 3l12 7v12l-12 7-7-4V13l7-4 7 4v6l-7 4-2-1v-6l3-2"/></svg><strong>Rawshan</strong><span>Покраска 3D</span></div>
+  <div class="group" id="scenes" aria-label="Деталь">
+    <button data-scene="hood">Капот</button><button data-scene="box">Коробка 120 мм</button><button data-scene="low">Коробка 50 мм</button>
+  </div>
+  <span class="badge"><i></i> Симулятор E10-L</span>
+</header>
+<main>
+<section class="workspace" aria-label="Просмотр траектории">
+  <div id="viewport">
+    <div id="canvas"></div>
+    <div class="tools">
+      <div class="group" id="modes">
+        <button data-view="robot" aria-pressed="true">Движение</button><button data-view="layer">Карта покрытия</button>
+      </div>
+      <div class="group icons">
+        <button id="path" title="Показать или скрыть траекторию" aria-label="Траектория" aria-pressed="true"><svg><path d="M5 18C17 18 2 6 19 6"/><circle cx="4" cy="18" r="2"/><circle cx="20" cy="6" r="2"/></svg></button>
+        <button id="home" title="Вернуть ракурс" aria-label="Вернуть ракурс"><svg><path d="M3 9V3h6M3 3l6 6M21 15v6h-6M21 21l-6-6M21 9V3h-6M21 3l-6 6M3 15v6h6M3 21l6-6"/></svg></button>
+        <button id="expand" title="Развернуть или свернуть" aria-label="Развернуть"><svg><path d="M3 9V3h6M21 15v6h-6M21 9V3h-6M3 15v6h6"/></svg></button>
+      </div>
+    </div>
+    <div class="hud"><span id="phase">Загрузка</span><span id="stripe"></span></div>
+    <span id="tip" hidden></span>
+    <div class="bottom">
+      <div class="group cameras"><button data-cam="iso" aria-pressed="true">3D</button><button data-cam="top">Сверху</button><button data-cam="front">Спереди</button><button data-cam="side">Сбоку</button></div>
+      <div id="legend"><div>Слой, мкм <button id="detail" title="Сменить диапазон шкалы относительно цели" aria-pressed="true">±20%</button></div><div class="ramp"></div><div id="scale"></div></div>
+    </div>
+    <div id="loading" role="status">Загружаю модель…</div>
+  </div>
+  <div class="transport">
+    <div id="track"><canvas id="bands"></canvas><input id="seek" type="range" min="0" max="1" value="0" step="0.001" aria-label="Время воспроизведения"></div>
+    <div class="row controls">
+      <button id="reset" title="В начало" aria-label="В начало"><svg><path d="M4 5v14M19 6L8 12l11 6Z"/></svg></button>
+      <button id="play" class="primary" aria-label="Пуск или пауза"><svg><path id="playIcon" d="M6 4v16l13-8Z"/></svg></button>
+      <button id="next" title="Следующая полоса" aria-label="Следующая полоса"><svg><path d="M20 5v14M5 6l11 6-11 6Z"/></svg></button>
+      <span class="time"><b id="now">00:00</b> / <span id="duration">00:00</span></span>
+      <select id="rate" aria-label="Скорость просмотра"><option value=".25">0,25×</option><option value=".5">0,5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
+      <label id="finalLabel"><input type="checkbox" id="final"> Итоговый слой</label>
+    </div>
+    <div class="help" id="help">Вращайте сцену мышью, приближайте колесом. Пробел — пуск или пауза.</div>
+  </div>
+</section>
+<aside>
+  <section class="summary">
+    <div class="row spread"><h2>Траектория</h2><span class="micro" id="trials"></span></div>
+    <div id="choices" aria-label="Варианты расчёта">
+      <button data-plan="original">Исходная <span></span></button>
+      <button data-plan="fixed">Подбор на месте <span></span></button>
+      <button data-plan="best">С переносом детали <span></span></button>
+    </div>
+    <div class="row spread" id="shift"></div>
+    <div class="metrics">
+      <div><small>В допуске</small><strong id="percent">—</strong></div>
+      <div><small>Цель, мкм</small><strong id="target">—</strong></div>
+      <div><small>Полосы</small><strong id="stripes">—</strong></div>
+    </div>
+    <div class="row spread tolerance">
+      <label for="width">Допуск по слою</label>
+      <select id="width">
+        <option value="5">±5%</option><option value="10" selected>±10%</option>
+        <option value="20">±20%</option><option value="0">70–140% цели</option>
+      </select>
+    </div>
+    <div id="distribution" class="row spread micro"><span id="thin"></span><span id="thick"></span></div>
+    <div id="blocked" hidden></div>
+    <details id="issues"><summary id="issueTitle">Проверка</summary><div id="checks"></div></details>
+  </section>
+  <section>
+    <div class="row spread"><h2>Распыление</h2><button class="text" id="defaults">Сбросить</button></div>
+    <form id="form">
+      <label>Дистанция, мм <input name="standoff" type="number" value="180" min="140" max="240" required></label>
+      <label>Ширина факела, мм <input name="fan" type="number" value="180" min="120" max="260" required></label>
+      <label>Перекрытие, % <input name="overlap" type="number" value="50" min="25" max="70" required></label>
+      <label>Базовая скорость, мм/с <input name="speed" type="number" value="250" min="100" max="450" required></label>
+      <label>Расход, мл/мин <input name="flow" type="number" value="150" min="80" max="300" required></label>
+      <button class="primary" id="calculate">Автоподбор</button>
+    </form>
+    <div id="notice" role="status"></div>
+    <details class="info"><summary>Как читать результат</summary>
+      <p>«В допуске» показывает долю эталонной поверхности выше 2 мм от стола, на которой итоговый слой попадает в выбранный диапазон. Допуск служит для сравнения и не влияет на подбор траектории. Синий — тонко, зелёный — около цели, красный — толсто. Серый — без краски.</p>
+      <p>Кнопка на шкале переключает диапазон цветов. ±20% выделяет отклонения вблизи цели. 0–200% показывает весь диапазон до двойной толщины.</p>
+      <p>На экране указана скорость фланца. Она меняется вдоль пути для выравнивания слоя. Положение меняется только в виртуальной сцене. Координаты отсчитываются от базы руки. Время оценочное, без разгона и торможения.</p>
+      <p>Геометрия руки и крепление условные. Расчёт не учитывает шланги, затенение, динамику клапана и столкновения звеньев. Управление оборудованием отсутствует.</p>
+    </details>
+  </section>
+</aside>
+</main>
+</body></html>
