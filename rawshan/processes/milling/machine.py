@@ -170,6 +170,8 @@ class Machine:
         self.msg = msg
         self.store_file = store_file
         self.guide = self.survey = self.scanning = None
+        self._capture_thread = None
+        self._scan_deadline = 0.
         self.surface_method = "fast"
         self.surface_rev = time.time_ns() // 1000
         self.surface_notice = ""
@@ -258,7 +260,10 @@ class Machine:
         return [float(v) for v in pose[:3]]
 
     def _read_pose(self):
-        return self.arm.read_tcp_pose().as_tuple()
+        pose = self.arm.read_tcp_pose().as_tuple()
+        if len(pose) != 6 or not all(math.isfinite(v) for v in pose):
+            raise RuntimeError("Контроллер вернул некорректную позу фланца")
+        return pose
 
     def _need_arm(self):
         if self.arm is None:
@@ -312,6 +317,8 @@ class Machine:
                 raise RuntimeError("Дождитесь конца проверки или остановки")
             if kw.pop("rev", None) != self.surface_rev:
                 raise RuntimeError("Карта уже изменилась. Проверьте текущий шаг")
+            if name not in ("surface_mode", "surface_setup") and self._discard_stale_program_state():
+                raise RuntimeError(self.surface_notice)
             if name in ("surface_step", "surface_next", "surface_start", "surface_setup_start"):
                 if not self.guide:
                     raise RuntimeError("Сначала рассчитайте маршрут")
@@ -647,7 +654,10 @@ class Machine:
                 for i, r in enumerate(steps)]
         arm.stop()
         arm.wait_until_ready()
-        self._set_override(self._speed_pct)
+        if self.stop_requested():
+            return
+        S.verify_target(arm, dict(to=pose, approach="исходная поза поворота"))
+        self._require_queue_speed()
         seed = list(arm.read_joint_pose()) if hasattr(arm, "read_joint_pose") else [0.0] * 6
         self.job = dict(acc=200.0, cmds=cmds, pauses={}, asked=set(), sent=0, cur=0, start_pose=tuple(pose), seed=seed,
                         t0=time.monotonic(), t_last=0.0, rej_since=None, paused=False, held=False, pause_k=None,
@@ -778,7 +788,7 @@ class Machine:
         if self.stop_requested():
             return
         S.verify_target(arm, dict(to=pose, approach="исходная поза UCS"))
-        self._set_override(self._speed_pct)
+        self._require_queue_speed()
         seed = list(arm.read_joint_pose()) if hasattr(arm, "read_joint_pose") else [0.0] * 6
         self.job = dict(acc=200.0, cmds=cmds, pauses={}, asked=set(), sent=0, cur=0, start_pose=tuple(pose), seed=seed,
                         t0=time.monotonic(), t_last=0.0, rej_since=None, paused=False, held=False, pause_k=None,
@@ -824,6 +834,23 @@ class Machine:
 
     def surface_next(self, owner=None):
         self.guide.manual(self, owner)
+
+    def _discard_stale_program_state(self):
+        # Replacing a file during a check or exposure must invalidate its results
+        # even if the filename in the panel did not change.
+        check = self._check_job or self.check
+        expected = self.survey.digest if self.survey is not None else check and check.get("digest")
+        if not expected or self.ucs_targets().get("digest") == expected:
+            return False
+        action = "соберите карту Z" if self.survey is not None else "повторите проверку пути"
+        reason = f"Программа изменилась или недоступна. Снова откройте G-code и {action}"
+        if self.guiding:
+            self.stop(reason)
+        self._drop_map()
+        self._changed()
+        self.surface_notice = reason
+        self.msg(reason, "warn")
+        return True
 
     def _drop_map(self):
         self.guide = None
@@ -882,6 +909,10 @@ class Machine:
     def surface_scan(self, marks=False):
         from rawshan.processes.milling import surface_camera
         survey = self.survey
+        if self._capture_thread is not None:
+            self._capture_thread.join(timeout=.01)
+            if self._capture_thread.is_alive():
+                raise RuntimeError("Предыдущая съёмка Ferret ещё завершается. Дождитесь освобождения камеры")
         if survey.mode != "auto" or not survey.missing:
             raise RuntimeError("Для новой съёмки начните автоматический режим заново")
         pose, ucs = tuple(self._working_pose()), list(self.ucs)
@@ -911,8 +942,11 @@ class Machine:
             except Exception as exc:
                 result.set_exception(exc)
 
-        threading.Thread(target=worker, daemon=True, name="mill-ferret").start()
+        thread = threading.Thread(target=worker, daemon=True, name="mill-ferret")
+        thread.start()
+        self._capture_thread = thread
         self.scanning = pose, cancel, result
+        self._scan_deadline = time.monotonic() + 30
         survey.shot = None
 
     def _scan_tick(self):
@@ -922,6 +956,8 @@ class Machine:
             if (self.stop_requested() or not self.arm.is_motion_done() or
                     math.dist(pose[:3], self.pose[:3]) > .1):
                 raise RuntimeError("Рука сместилась во время съёмки")
+            if time.monotonic() > self._scan_deadline:
+                raise RuntimeError("Ferret не завершила съёмку за 30 с. Кадр отменён, проверьте соединение и SDK")
             if not result.done():
                 return
             self._working_pose()
@@ -995,7 +1031,7 @@ class Machine:
         self.fixed_rpy = list(d["fixed_rpy"])
         self.point_poses = list(d.get("point_poses", [None] * 4))
         self.twist = twist
-        if d.get("surface_method") in ("precise", "auto"):
+        if d.get("surface_method") in ("fast", "precise", "auto"):
             self.surface_method = d["surface_method"]
         self._changed()
         self.msg(f"UCS «{name}» загружен (от {d.get('created', '?')}). Проверьте: поводите руку -- "
@@ -1241,7 +1277,7 @@ class Machine:
                 raise RuntimeError("Не удалось выставить скорость потока. Запуск отменён")
             self.last_servo_error = None
         else:
-            self._set_override(self._speed_pct)
+            self._require_queue_speed()
         seed = list(arm.read_joint_pose()) if hasattr(arm, "read_joint_pose") else [0.0] * 6
         self.job = dict(acc=lim["acc"], cmds=cmds, pauses=pauses, asked=set(), sent=0, cur=0, start_pose=tuple(pose), seed=seed,
                         t0=time.monotonic(), t_last=0.0, rej_since=None, paused=False, held=False, pause_k=None,
@@ -1283,12 +1319,18 @@ class Machine:
             self.arm.resume()                     # GrpContinue: дальше по той же очереди
             s.update(held=False)
         if s["paused"] and s["pause_k"] is not None:
+            if not s.get("servo"):
+                try:
+                    S.verify_queue_position(s, self.arm, "перед продолжением")
+                except RuntimeError as exc:
+                    self.abort(str(exc))
+                    raise
             s["asked"].add(s["pause_k"])
         s.update(paused=False, pause_k=None, prompt="")
 
     def abort(self, reason):
-        """On a stream fault, an elapsed-time estimate is not a valid resume line."""
-        if self.job and self.job.get("servo"):
+        """A fault leaves the last reached command uncertain, regardless of motion mode."""
+        if self.job:
             self._changed()
             self.stop(reason, remember=False)
         else:
@@ -1344,6 +1386,10 @@ class Machine:
             return                                  # nothing of the program has been reached yet
         self.resume_at = dict(program=job.get("program", ""), line=int(line), lift=job.get("lift", 0.0))
 
+    def _require_queue_speed(self):
+        if not self._set_override(self._speed_pct):
+            raise RuntimeError(f"Контроллер не подтвердил скорость {self._speed_pct}%. Движение отменено")
+
     def _stream_tick(self, s: dict) -> bool:
         """Подкладывает команды в очередь контроллера (до STREAM_AHEAD после текущей), у паузы (M3 / M0)
         ждёт «Продолжить»; True -- всё отправлено и рука стоит."""
@@ -1361,7 +1407,7 @@ class Machine:
         if self.stop_requested() or not S.queue_ready(s, arm, idle, now):
             return False
         if self._ovr_pending is not None and idle:
-            self._set_override(self._ovr_pending)
+            self._require_queue_speed()
         limit = next((k for k in sorted(s["pauses"]) if k >= s["sent"] and k not in s["asked"]), n)
         if s["sent"] == limit < n and idle and now - s["t_last"] > 0.5:
             s.update(paused=True, pause_k=limit, prompt=s["pauses"][limit])
@@ -1605,9 +1651,13 @@ class Machine:
         try:
             self.pose = self._read_pose()
         except Exception:
-            if self.job and self.job.get("servo"):
-                self.abort("Потеряно чтение позы ServoEsJ")
+            self.pose = None
+            self._changed()
+            if self.job or self.guiding or self.scanning:
+                self.abort("Потеряно чтение позы фланца")
             raise
+        if self.job is None and self._discard_stale_program_state():
+            return
         if self.scanning:
             self._scan_tick()
         if self.guiding:
@@ -1627,11 +1677,7 @@ class Machine:
                     self.msg(self._done_text(self.job))
                     self.job = None
             except RuntimeError as e:
-                # Stream progress is estimated by time. On failure it cannot identify a resume line.
-                if j.get("servo"):
-                    self.abort(f"{e}. Проверьте позицию и траекторию заново")
-                else:
-                    self.stop(str(e))
+                self.abort(f"{e}. Проверьте позицию и траекторию заново")
         elif self._check_job is not None:
             self._check_tick()
         elif self._ovr_pending is not None and self.arm.is_motion_done():

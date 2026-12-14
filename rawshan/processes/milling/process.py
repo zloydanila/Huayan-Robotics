@@ -322,7 +322,8 @@ class MillingProcess(Process):
         if self.st._stop.is_set():
             return
         S.verify_target(arm, dict(to=pose, approach="исходная поза"))
-        self._set_override(self._speed_pct)
+        if not self._set_override(self._speed_pct):
+            raise RuntimeError(f"Контроллер не подтвердил скорость {self._speed_pct}%. Запуск отменён")
         seed = list(arm.read_joint_pose()) if hasattr(arm, "read_joint_pose") else [0.0] * 6
         self.st._scan = dict(kind="mill", phase="stream", cmds=cmds, pauses=pauses, asked=set(), sent=0, cur=0,
                              start_pose=tuple(pose), seed=seed, t0=time.monotonic(), t_last=0.0, rej_since=None,
@@ -352,6 +353,12 @@ class MillingProcess(Process):
             self.st.arm.resume()                  # GrpContinue: дальше по той же очереди
             s.update(held=False)
         if s["paused"] and s["pause_k"] is not None:
+            try:
+                S.verify_queue_position(s, self.st.arm, "перед продолжением")
+            except RuntimeError as exc:
+                self._changed()
+                self.st._abort_scan(str(exc))
+                raise
             s["asked"].add(s["pause_k"])
         s.update(paused=False, pause_k=None, prompt="")
 
@@ -373,8 +380,8 @@ class MillingProcess(Process):
             return False
         if not S.queue_ready(s, arm, idle, now):
             return False
-        if self._ovr_pending is not None and idle:
-            self._set_override(self._ovr_pending)
+        if self._ovr_pending is not None and idle and not self._set_override(self._ovr_pending):
+            raise RuntimeError("Контроллер не подтвердил скорость")
         limit = next((k for k in sorted(s["pauses"]) if k >= s["sent"] and k not in s["asked"]), n)
         if s["sent"] == limit < n and idle and now - s["t_last"] > 0.5:
             s.update(paused=True, pause_k=limit, prompt=s["pauses"][limit])

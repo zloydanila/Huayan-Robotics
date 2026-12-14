@@ -93,12 +93,36 @@ def require_cut_area(prog, zero, twist):
                                    f"(X {x:.2f}, Y {y:.2f} мм). Проверьте ноль программы и размеры детали")
 
 
+def entry_rapid(prog, from_line=0):
+    """First real rapid after leading no-ops, or a vertical retract on resume."""
+    for move in prog.moves:
+        if move.kind != "rapid" or math.dist(move.pts[0], move.pts[-1]) >= 1e-6:
+            if move.line >= from_line:
+                return move if move.kind == "rapid" and move.pts[-1][2] >= 0 else None
+            break
+    if from_line:
+        move = next((m for m in prog.moves if m.line >= from_line), None)
+        if move and move.kind == "rapid":
+            a, b = move.pts[0], move.pts[-1]
+            if a[:2] == b[:2] and b[2] > max(0, a[2]):
+                return move
+    return None
+
+
 def surface_points(move, zero, zcorr, initial=False):
     """Same sampling for IK and execution. Keep the original program coordinates for preview marks."""
-    # approach() has already traversed above the end of the first G0.
-    # Refining its implicit diagonal from Z0 would send the arm back down it.
-    if initial and move.kind == "rapid" and move.pts[-1][2] > 0:
-        return [move.pts[0], move.pts[-1]]
+    if move.kind == "rapid":
+        a, b = move.pts[0], move.pts[-1]
+        # Heights are relative to the local surface. A pure retract may start
+        # below it, but a rapid traverse must not run through the material.
+        if b[2] + zero[2] < 0 and (initial or b[2] < a[2]):
+            raise RuntimeError(f"Строка {move.line}: спуск G0 ниже поверхности. Проверьте ноль Z и подачу")
+        if initial:
+            # approach() has already traversed above the end of this G0.
+            return [a, b]
+        if a[:2] != b[:2] and min(a[2], b[2]) + zero[2] <= 0:
+            raise RuntimeError(f"Строка {move.line}: переход G0 по XY касается поверхности. "
+                               "Задайте отдельный отход по Z перед переездом")
     if hasattr(zcorr, "refine"):
         return zcorr.refine(move.pts, zero)
     return move.pts
@@ -120,9 +144,12 @@ def program_route(prog, ucs, zero=(0.0, 0.0, 0.0), rpy=None, rapid_mm_s=RAPID_MM
     route, marks = [], []
     zero = np.asarray(zero, float)
     pts = []                                            # (point, speed, line) of every move, in order
+    entry = entry_rapid(prog)
     for m in prog.moves:
+        if entry and m.line < entry.line:
+            continue
         speed = rapid_mm_s if m.kind == "rapid" else m.feed / 60.0
-        path = surface_points(m, zero, zcorr, initial=m is prog.moves[0])
+        path = surface_points(m, zero, zcorr, initial=m is entry)
         n = len(path) - 1
         refined = n > len(m.pts) - 1
         for i, p in enumerate(path[1:], 1):
@@ -170,7 +197,8 @@ def require_orientation(pose, rpy):
 
 def approach(prog, ucs, zero, current_tip, zcorr=None, from_line=0):
     """Tip waypoints in base. Travel in one plane parallel to the UCS, clear of the entire twist."""
-    first = next(m for m in prog.moves if m.line >= from_line)
+    entry = entry_rapid(prog, from_line)
+    first = entry or next(m for m in prog.moves if m.line >= from_line)
     cur = U.to_ucs(ucs, current_tip)
     start = np.add(zero, first.pts[0], dtype=float)
     peak = getattr(zcorr, "max_dz", 0.0)
@@ -185,7 +213,7 @@ def approach(prog, ucs, zero, current_tip, zcorr=None, from_line=0):
     safe = max(cur[2], max(0.0, top) + peak + SAFE_ABOVE_MM)
     targets = [("отход", (*cur[:2], safe)), ("переход", (*start[:2], safe))]
     # A CAM prologue G0 Z5 starts at an implicit Z0. Never touch that fictitious zero first.
-    if first.kind == "rapid" and first.pts[-1][2] > 0 and first is prog.moves[0]:
+    if entry is not None:
         x, y = np.add(zero[:2], first.pts[-1][:2])
         targets.append(("над первым G0", (x, y, safe)))
     else:

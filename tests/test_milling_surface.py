@@ -200,6 +200,49 @@ class SurfaceTest(unittest.TestCase):
                 self.assertIsNone(self.m.scanning)
                 self.assertIsNone(self.m.survey.shot)
 
+    def test_cannot_apply_collected_map_to_replaced_program(self):
+        self.cmd("mode", mode="precise", size=3)
+        while self.m.survey.target():
+            self.touch(.1)
+        self.assertIsNotNone(self.m.survey.candidate)
+        fixture.P.save("sq.nc", fixture.ARCS)
+        with self.assertRaisesRegex(RuntimeError, "Программа изменилась"):
+            self.cmd("apply")
+        self.assertIsNone(self.m.survey)
+        self.assertFalse(self.m.snapshot()["surface"]["ready"])
+        self.assertEqual(self.m.surface_method, "precise")
+
+    def test_loading_fast_ucs_restores_surface_method(self):
+        self.m.ucs_save("flat")
+        self.cmd("mode", mode="auto")
+        self.m.ucs_load("flat")
+        self.assertEqual(self.m.surface_method, "fast")
+        self.assertIsNone(self.m.survey)
+
+    def test_timeout_does_not_reopen_busy_camera_or_reuse_late_frame(self):
+        self.cmd("mode", mode="auto")
+        release = threading.Event()
+        with patch.object(camera, "capture", side_effect=lambda *a: release.wait(5) and shot()) as capture:
+            self.cmd("scan")
+            _, cancel, result = self.m.scanning
+            try:
+                self.m._scan_deadline = -1
+                self.m.tick()
+                self.assertIsNone(self.m.scanning)
+                self.assertTrue(cancel.is_set())
+                self.assertIn("30 с", self.m.surface_notice)
+                with self.assertRaisesRegex(RuntimeError, "ещё завершается"):
+                    self.cmd("scan")
+            finally:
+                release.set()
+                result.result(timeout=2)
+            self.m.tick()
+            self.assertIsNone(self.m.survey.shot)
+            self.cmd("scan")
+            self.assertTrue(self.t.ticks(lambda: self.m.scanning is None, 2))
+            self.assertIsNotNone(self.m.survey.shot)
+            self.assertEqual(capture.call_count, 2)
+
     def test_zero_and_digest(self):
         self.t.arm.p[:3] = (499., -3., 102.)
         self.m.zero_here(x=3, y=2, z=1)

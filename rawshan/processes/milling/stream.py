@@ -21,7 +21,9 @@ import numpy as np
 
 from rawshan.processes.milling import gcode as G
 from rawshan.processes.milling import ucs as U
-from rawshan.processes.milling.check import RUN_RAPID_MM_S, approach, flange_pose, surface_points
+from rawshan.processes.milling.check import (
+    RUN_RAPID_MM_S, approach, entry_rapid, flange_pose, require_frame, surface_points,
+)
 from rawshan.processes.milling.twist import CHORD_ERROR_MM
 
 ACC_MM_S2 = 1000.0          # на 100 мм/с² рука дёргается на коротких отрезках (проба 2026-12-03)
@@ -97,9 +99,10 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
     if curved:
         merge_tol = min(merge_tol, CHORD_ERROR_MM)
     cmds = []
+    entry = entry_rapid(prog, from_line)
     for m in moves:
         speed = rapid if m.kind == "rapid" else min(m.feed / 60.0, max_feed)
-        pts = [corrected(p) for p in surface_points(m, z0, zcorr, initial=m is prog.moves[0])]
+        pts = [corrected(p) for p in surface_points(m, z0, zcorr, initial=m is entry)]
         if len(pts) < 2 or all(math.dist(pts[0], p) < 1e-6 for p in pts[1:]):
             continue
         # A warped circle is generally not a circle. Follow the parser's chord-toleranced
@@ -131,7 +134,7 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
         pre.append(dict(kind="L", to=tuple(round(v, 4) for v in flange_pose((*q, *rpy), tcp)),
                         speed=rapid, line=0, length=math.dist(q, prev), approach=label))
         prev = q
-    if moves[0].kind == "rapid" and moves[0] is prog.moves[0] and cmds[0]["kind"] == "L":
+    if entry is not None and cmds[0]["kind"] == "L":
         cmds[0]["length"] = math.dist(flange_pose((*prev, *rpy), tcp)[:3], cmds[0]["to"][:3])
     descent = pre and pre[-1]["approach"] == "подвод"
     if descent:
@@ -203,12 +206,21 @@ def verify_target(arm, cmd):
         raise RuntimeError(f"Этап «{cmd['approach']}» не подтверждён ({err:.2f} мм, {turn:.2f}°). Переход отменён")
 
 
+def verify_queue_position(s, arm, label="позиция очереди"):
+    """A cleared controller queue also reports idle. Check its last accepted target."""
+    require_frame(arm)
+    if not arm.is_motion_done():
+        raise RuntimeError("Контроллер не подтвердил остановку")
+    cmd = s["cmds"][s["sent"] - 1] if s["sent"] else dict(to=s["start_pose"])
+    verify_target(arm, dict(to=cmd["to"], approach=cmd.get("approach", label)))
+
+
 def queue_ready(s, arm, idle, now):
-    if s.get("await_pose"):
-        if not idle or now - s["t_last"] < 0.5:
-            return False
-        verify_target(arm, s["cmds"][s["sent"] - 1])
-        s.pop("await_pose")
+    if idle and now - s["t_last"] >= 0.5:
+        verify_queue_position(s, arm)
+        s.pop("await_pose", None)
+    elif s.get("await_pose"):
+        return False
     if s["sent"]:
         return dwell_ready(s, s["cmds"][s["sent"] - 1], idle, s["sent"], now, field="post_dwell_s")
     return True

@@ -6,6 +6,7 @@ with a path in it is refused, so a request can never reach outside the folder.
 import hashlib
 import os
 import re
+import tempfile
 import time
 
 from rawshan.core import paths as _paths
@@ -25,7 +26,7 @@ def folder() -> str:
 
 
 def clean_name(name: str) -> str:
-    name = (name or "").strip()
+    name = name.strip() if isinstance(name, str) else ""
     if not name or os.path.basename(name) != name or name in (".", "..") or not _NAME.match(name):
         raise ProgramError("имя файла: буквы, цифры, пробел, . _ - ( ) -- без папок")
     if not name.lower().endswith(EXTS):
@@ -38,8 +39,18 @@ def save(name: str, text: str) -> str:
     if len(text.encode("utf-8", "replace")) > MAX_BYTES:
         raise ProgramError(f"файл больше {MAX_BYTES // 1024 // 1024} МБ")
     os.makedirs(folder(), exist_ok=True)
-    with open(os.path.join(folder(), name), "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
+    # Readers (including an ongoing check) must see a complete old or new version.
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=folder(), encoding="utf-8",
+                                         newline="\n", suffix=".part", delete=False) as f:
+            tmp = f.name
+            f.write(text)
+        os.replace(tmp, os.path.join(folder(), name))
+        tmp = None
+    finally:
+        if tmp is not None:
+            os.unlink(tmp)
     return name
 
 

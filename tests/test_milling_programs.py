@@ -21,9 +21,18 @@ class Programs(unittest.TestCase):
     def test_names(self):
         for ok in ("square.nc", "Деталь 1 (черновая).gcode", "a-b_c.NGC"):
             self.assertEqual(P.clean_name(ok), ok)
-        for bad in ("../x.nc", "a/b.nc", "a\\b.nc", "x.exe", "", "..", "x.nc/"):
+        for bad in ("../x.nc", "a/b.nc", "a\\b.nc", "x.exe", "", "..", "x.nc/", 17):
             with self.assertRaises(P.ProgramError, msg=bad):
                 P.clean_name(bad)
+
+    def test_failed_replace_preserves_the_previous_program(self):
+        from unittest.mock import patch
+        P.save("one.nc", SQUARE)
+        with patch.object(P.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                P.save("one.nc", "G0 X20")
+        self.assertEqual(P.load_text("one.nc"), SQUARE)
+        self.assertEqual(os.listdir(P.folder()), ["one.nc"])
 
     def test_save_list_preview(self):
         P.save("one.nc", SQUARE)

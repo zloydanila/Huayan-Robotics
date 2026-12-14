@@ -56,8 +56,9 @@ def command_args(name, body):
                     all(isinstance(q, list) and len(q) == 2 and
                         all(type(a) is int and 0 <= a < 16384 for a in q) for q in v)):
                 args[k] = v
-        elif k == "marks" and type(v) is bool:
-            args[k] = v
+        elif k == "marks":
+            if type(v) is bool:
+                args[k] = v
         elif k == "dir":
             if isinstance(v, str) and v in JOG_DIRS:
                 args[k] = v
@@ -158,6 +159,13 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
         if name in ("surface_setup", "surface_setup_start", "surface_plan", "surface_start", "surface_step", "surface_next") and (
                 set(body) != ALL_COMMANDS[name] or set(args) != ALL_COMMANDS[name]):
             return _err("Неполная команда обхода поверхности")
+        if name.startswith("surface_") and ("rev" not in args or set(body) != set(args)):
+            return _err("Неполная команда измерения поверхности")
+        if name == "surface_anchor":
+            keys = set(args) - {"rev"}
+            if keys != {"pixels"} and (keys != {"n", "u", "v"} or args["n"] not in (1, 2, 3, 4)
+                                       or any(type(args[k]) is not int or args[k] < 0 for k in ("u", "v"))):
+                return _err("Укажите метку на ИК-снимке")
         # Не подставлять значения по умолчанию вместо испорченных полей.
         # Например, потерянный frame=1 иначе дал бы джог в осях базы.
         if name in ("run", "limits", "program", "ucs_point", "ucs_point_clear", "ucs_goto",
