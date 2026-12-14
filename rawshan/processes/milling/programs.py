@@ -68,7 +68,7 @@ def parse_saved(name):
     return G.parse(text), hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def material_program(name, text, digest):
+def material_program(name, text, digest, machine=None, *, archive=False, ucs_zero=False):
     """Full parser polylines. The usual viewer may round or thin arc samples."""
     name = clean_name(name)
     if hashlib.sha256(text.encode("utf-8")).hexdigest() != digest:
@@ -88,9 +88,18 @@ def material_program(name, text, digest):
         if 1 <= angle <= 179 and 0 <= tip <= 50:
             tool = dict(angle=angle, tip=tip)
     # One record per segment. Include G0 to flag rapid moves below the stock face.
-    segments = [[m.line, int(m.kind == "rapid"), *a, *b] for m in prog.moves
-                for a, b in zip(m.pts, m.pts[1:])]
-    return dict(name=name, digest=digest, lines=prog.lines, tool=tool, segments=segments,
+    from rawshan.processes.milling.material import setup
+    try:
+        scene, correction = setup(name, digest, machine, archive=archive, ucs_zero=ucs_zero)
+        segments = []
+        for m in prog.moves:
+            pts = correction.refine(m.pts, scene["zero"]) if correction else m.pts
+            if len(segments) + len(pts) - 1 > 400_000:
+                raise ProgramError("После поправки Z больше 400 000 отрезков. Разделите программу")
+            segments.extend([m.line, int(m.kind == "rapid"), *a, *b] for a, b in zip(pts, pts[1:]))
+    except (RuntimeError, ValueError, TypeError, KeyError) as e:
+        raise ProgramError(str(e)) from e
+    return dict(name=name, digest=digest, lines=prog.lines, tool=tool, segments=segments, setup=scene,
                 bounds=prog.bounds("cut") or prog.bounds())
 
 

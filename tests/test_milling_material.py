@@ -75,3 +75,82 @@ class Material(unittest.TestCase):
         result = subprocess.run(["node", str(Path(__file__).with_name("milling_material.cjs"))],
                                 text=True, capture_output=True, timeout=30)
         self.assertEqual(result.returncode,0,result.stderr)
+
+    def test_only_applied_grid_with_matching_digest(self):
+        from rawshan.processes.milling.surface import Survey
+        from rawshan.processes.milling.gcode import parse
+        sample = PROGRAM + "\nG0 X30 Y30"
+        h = digest(sample)
+        survey = Survey("precise", 3, parse(sample), h, [0, 0, 0], [None]*4)
+        survey.raw[:] = [[0, .1, 0], [0, .123456, 0], [0, .1, 0]]
+        survey.evaluate()
+        state = dict(ucs=[500, 60, 380, 0, 0, 0], fixed_rpy=[180, 0, 0], zero=[0, 0, 0],
+                     program="part.nc", surface=survey.snapshot())
+        def scene():
+            return P.material_program("part.nc", sample, h, state)["setup"]
+        self.assertIsNone(scene()["surface"])
+        self.assertIn("не применена", scene()["notice"])
+        survey.grid = survey.candidate
+        state["surface"] = survey.snapshot()
+        self.assertEqual(scene()["surface"]["z"][1][1], .123456)
+        state["surface"]["digest"] = "old"
+        with self.assertRaisesRegex(P.ProgramError, "не соответствует"):
+            scene()
+        state["surface"]["digest"] = h
+        state["zero"] = [5, 0, 0]
+        with self.assertRaisesRegex(P.ProgramError, "За картой"):
+            scene()
+
+    @unittest.skipUnless(shutil.which("node"), "Нужен Node.js")
+    def test_arm_frames_grid_and_twist_match_python(self):
+        import math
+        import numpy as np
+        from rawshan.hw.arm import elfin_kinematics as K
+        from rawshan.processes.milling import material, ucs
+        # Compare wrist, elbow and flange with the existing forward model on wall and table.
+        checks = []
+        for frame in ([670, 230, 840, 91, 0, -91], [500, -120, 330, 0, 0, 0]):
+            for surface in (dict(mode="fast"),dict(mode="auto", ready=True, digest="ok",
+                            x=[0,100,200], y=[0,150,300],z=[[0,.4,.6],[.2,.7,.5],[.4,.15,-.5]])):
+                state = dict(ucs=frame, fixed_rpy=[92, -.5, 178], zero=[4, 12, 0],
+                             program="part.nc",surface=surface,twist={"z4":.9},
+                             ucs_points=[[0,0,0],[198,-.2,0],[.4,298,0],[199,299,.9]])
+                view, corr = material.setup("part.nc","ok",state)
+                for x,y in ((0,0),(90,147),(193,267)):
+                    z = corr.dz(x+4,y+12)
+                    base = ucs.from_ucs(frame,[x+4,y+12,z-.42])
+                    angles = K.ik(base + state["fixed_rpy"], [0,0,90,0,0,0])
+                    self.assertIsNotNone(angles)
+                    frames = K.joint_frames(angles)
+                    checks.append(dict(view=view,pose=[1,0,0,0,0,x,y,z-.42],z=z,
+                                       expect=[frames[i][:3,3].tolist() for i in [2,4,6]]))
+        js = """
+        const arm=require('./material-arm.js'),surf=require('./material-surface.js');
+        console.log(JSON.stringify(JSON.parse(require('fs').readFileSync(0,'utf8')).map(c=>{
+          const p=arm(c.view,c.pose);
+          return [surf(c.view).height(c.pose[5],c.pose[6]),[p.elbow,p.wrist,p.flange]];
+        })));
+        """
+        result = subprocess.run(["node","-e",js],input=json.dumps(checks),text=True,capture_output=True,
+                                cwd=Path(__file__).resolve().parents[1]/"apps/mill/static",timeout=10)
+        self.assertEqual(result.returncode,0,result.stderr)
+        for case,(z,points) in zip(checks,json.loads(result.stdout),strict=True):
+            self.assertTrue(math.isclose(z,case["z"],abs_tol=1e-10))
+            np.testing.assert_allclose(points,case["expect"],atol=1e-6)
+
+    def test_archive_uses_only_geometry_and_never_resets_saved_zero(self):
+        from experiments.milling.material_preview import page
+        state=dict(ucs=[600, 230, 800, 90, 0, -90], zero=[5, 30, -2.35], program="part.nc",
+                   ucs_mode="tool",live={"flange":[600,220,820,92,0,178]},surface={"mode":"fast"},
+                   twist={"z4":.9},ucs_points=[[0,0,0],[200,0,0],[0,295,0],[200,295,.9]],
+                   messages=["internal-station-text"])
+        with tempfile.TemporaryDirectory() as tmp:
+            src, config=Path(tmp)/"part.nc", Path(tmp)/"station.json"
+            src.write_text(PROGRAM,encoding="utf-8")
+            config.write_text(json.dumps({"machine":state}),encoding="utf-8-sig")
+            html=page(src,config,True)
+            self.assertNotIn("internal-station-text",html)
+            self.assertIn('"ucsZero":true',html)
+            self.assertIn('"zero":[0.0,0.0,0.0]',html)
+            self.assertIn('"zero":[5,30,-2.35]',page(src,config))
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8-sig"))["machine"],state)

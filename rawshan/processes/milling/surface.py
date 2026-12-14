@@ -199,7 +199,8 @@ class Survey:
     def snapshot(self):
         return dict(frame_info=self.shot.info if self.shot else "", preview_only=bool(self.shot and self.shot.blocked),
                     mark_mode=self.mark_mode, fit_mm=None if self.registration is None else round(self.registration[2], 3),
-                    mode=self.mode, size=self.size, x=self.x, y=self.y, z=self.preview, target=self.target(),
+                    mode=self.mode, size=self.size, x=self.x, y=self.y, digest=self.digest,
+                    z=self.grid.z if self.grid is not None else self.preview, target=self.target(),
                     tolerance=self.tolerance, missing=self.missing, views=self.views, image=self.shot is not None,
                     count=len(self.controls), bias=self.bias, errors=self.errors, error=self.error,
                     applicable=self.candidate is not None, ready=self.grid is not None)
