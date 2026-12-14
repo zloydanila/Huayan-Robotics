@@ -69,7 +69,8 @@ COMMANDS = {
     "ucs_save": {"ucs"},
     "ucs_load": {"ucs"},
     "ucs_delete": {"ucs"},
-    "zero_here": set(),             # ноль программы = кончик здесь (в UCS)
+    "zero_xy": set(),              # XY здесь, высота по поверхности
+    "zero_here": {"x", "y", "z"},             # ноль программы = кончик здесь (в UCS)
     "zero_reset": set(),            # ноль программы = начало UCS (точка 1)
     "program": {"program"},
     "check": set(),
@@ -178,6 +179,7 @@ class Machine:
         self.ucs_name = ""
         self.zero = [0.0, 0.0, 0.0]       # ноль программы в UCS
         self.program = ""
+        self.last_servo_error = None
         self.check = None                 # отчёт последней проверки
         self._check_job = None            # идущая проверка
         self.job = None                   # идущая программа (очередь команд)
@@ -805,6 +807,7 @@ class Machine:
             if self.ucs is None or not self.program:
                 raise RuntimeError("Нужны UCS и открытая программа")
             prog, digest = self._parse()
+            self._check_cut_area(prog)
             corners = [U.to_ucs(self.ucs, p) if p else None for p in self.points]
             survey = Survey(mode, size, prog, digest, self.zero, corners)
         self.survey, self.surface_method = survey, mode
@@ -959,14 +962,27 @@ class Machine:
             self.ucs_name = ""
         self.msg(f"UCS «{name}» удалён из списка")
 
-    def zero_here(self):
+    def zero_xy(self):
+        self._set_zero_here(xy_only=True)
+
+    def zero_here(self, x=None, y=None, z=None):
+        self._set_zero_here(expected=(x, y, z))
+
+    def _set_zero_here(self, *, xy_only=False, expected=None):
         if self.ucs is None:
             raise RuntimeError("сначала UCS")
         self._need_arm()
         u = U.to_ucs(self.ucs, self._tip(self._working_pose()))
         corr = self.twist if self.surface_method == "fast" else getattr(self.survey, "grid", None)
-        if corr is not None:
-            u[2] -= corr.dz(u[0], u[1])
+        if xy_only:
+            u[2] = 0.0
+        else:
+            if corr is not None:
+                if self.survey and not corr.inside(*u[:2]):
+                    raise RuntimeError("Точка вне карты Z")
+                u[2] -= corr.dz(u[0], u[1])
+            if any(v is None or not abs(v - actual) <= 0.05 for v, actual in zip(expected, u)):
+                raise RuntimeError("Подтвердите текущие XYZ заново. Для нуля по поверхности выберите «XY здесь»")
         self._drop_map()
         self.zero = [round(v, 3) for v in u]
         self._changed()
@@ -1005,6 +1021,10 @@ class Machine:
 
     # --- «Проверить»: вся траектория через кинематику контроллера, рука стоит ---------------------------
 
+    def _check_cut_area(self, prog):
+        if self.twist is not None:
+            C.require_cut_area(prog, self.zero, self.twist)
+
     def start_check(self):
         from rawshan.motion.arm_route import route_check
         if self.ucs is None:
@@ -1015,6 +1035,7 @@ class Machine:
         self.check_cancel(quiet=True)
         self.check = self._confirm = None
         prog, digest = self._parse()
+        self._check_cut_area(prog)
         arm = self.arm
         pose = self._working_pose()
         rpy = self._tool_rpy(pose)
@@ -1025,7 +1046,7 @@ class Machine:
         job = route_check(route, lambda p, seed: arm.inverse_kin(p, seed, tcp), start, arm.read_joint_pose(),
                           self.limits, self.vmax, self.space, start_speed=rapid, step_mm=step)
         self._check_job = dict(job=job, digest=digest, marks=marks, done=0, total=0, t0=time.monotonic(), program=self.program,
-                               points=len(route))
+                               points=len(route), min_z=prog.bounds()[0][2] + self.zero[2])
         self.check = None
         self.msg(f"Проверяю «{self.program}»: {len(route)} точек, шаг {step:.0f} мм, через кинематику "
                  "контроллера (рука не двигается)")
@@ -1060,7 +1081,7 @@ class Machine:
             if st != "ok" and len(marks) < MAX_MARKS:
                 marks.append([*p, st, line])
         unchecked = len(j["marks"]) - len(sts)
-        self.check = dict(program=j["program"], digest=j["digest"], worst=rep["worst"], counts=counts, issues=rep["issues"][:12],
+        self.check = dict(program=j["program"], digest=j["digest"], min_z=j["min_z"], worst=rep["worst"], counts=counts, issues=rep["issues"][:12],
                           n_issues=len(rep["issues"]), marks=marks, calls=rep.get("calls", 0),
                           seconds=round(time.monotonic() - j["t0"], 1), unchecked=max(0, unchecked))
         text = {"ok": "все точки в порядке", "warn": f"жёлтых {counts['warn']} (близко к пределу)",
@@ -1113,6 +1134,9 @@ class Machine:
         if digest != c["digest"]:
             self._changed()
             raise RuntimeError("Файл программы изменён. Нажмите «Проверить» заново")
+        self._check_cut_area(prog)
+        if lift > 0 and prog.bounds()[0][2] + self.zero[2] + lift <= 0:
+            raise RuntimeError("Прогон в воздухе достигает поверхности. Проверьте ноль Z, глубину и подъём")
         spindle_on = None
         if from_line:
             if not any(m.line >= from_line for m in prog.moves):
@@ -1332,6 +1356,18 @@ class Machine:
                 try:
                     arm.servo_push(sv["joints"][sv["k_push"]:sv["k_push"] + m])
                 except RuntimeError as e:
+                    if "code=40072" in str(e):
+                        k = sv["k_push"]
+                        cmd = s["cmds"][int(ch["cmd"][k])]
+                        stage = cmd.get("approach") or f"строка {cmd['line']}"
+                        self.last_servo_error = dict(
+                            code=40072, time=time.strftime("%Y-%m-%d %H:%M:%S"),
+                            program=s["program"], chunk=sv["ci"] + 1, stage=stage,
+                            first_index=k, size=m, chunk_points=n,
+                            state_before=getattr(arm, "servo_state_before", None),
+                            first_joints=sv["joints"][k], last_joints=sv["joints"][k+m-1])
+                        raise RuntimeError(f"{e}. Участок {sv['ci']+1} ({stage}), индексы {k}…{k+m-1}, "
+                                           f"точек в пакете {m}, ранее подтверждено на участке {k}") from e
                     # Only shrink a rejected initial packet. The next tick checks nCount again.
                     if (sv["k_push"] or m <= 1 or "PushServoEsJ failed: code=20007" not in str(e)
                             or not getattr(arm, "servo_count_verified", False)):
@@ -1470,6 +1506,7 @@ class Machine:
         pa = self.part_axes
         return dict(connected=self.arm is not None, run=run,
                     ucs_retract=True, tool_axis_verified=self.tool_axis_verified, part_axes=None if pa is None else dict(kind=pa["kind"], rot=np.round(pa["rot"], 4).tolist()),
+                    last_servo_error=self.last_servo_error,
                     ucs_targets=self._targets_snapshot(), resume_at=self.resume_at, speed_pct=self._speed_pct,
                     mode=self._store.get("mode", "queue"), limits=self.limits_run,
                     limits_range=self.limits_range, lin_vmax=self.lin_vmax,

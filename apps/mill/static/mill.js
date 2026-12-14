@@ -59,6 +59,15 @@
   }, HEARTBEAT_MS);
   window.addEventListener("pagehide", stopWalk);
 
+  $("zero-here").onclick = function () {
+    var p = ((state.machine || {}).live || {}).ucs;
+    if (!p) return;
+    if (window.confirm("Задать ноль программы по текущему положению?\nX " + fx(p[0],2) +
+        "  Y " + fx(p[1],2) + "  Z " + fx(p[2],2) + " мм.\nСместится и глубина всей программы. " +
+        "Для гравировки от поверхности отмените и выберите «XY здесь» или «Ноль = точка 1». Карта Z сбросится."))
+      send("zero_here", {x:p[0], y:p[1], z:p[2]});
+  };
+
   // кнопки с data-cmd -- просто команда
   document.addEventListener("click", function (e) {
     var b = e.target.closest("[data-cmd]");
@@ -294,7 +303,13 @@
       (turn != null ? (turn > 0.1 ? ' <span class="wz-warn">(сейчас повёрнута от него на ' + fx(turn) + "°)</span>" : " ✓") : "") :
       "UCS не задан — вкладка «Настройка UCS»");
     $("zero").textContent = m.ucs ? "X " + fx(m.zero[0]) + "  Y " + fx(m.zero[1]) + "  Z " + fx(m.zero[2]) + " мм в UCS" : "—";
-    $("zero-here").disabled = !free || !m.ucs;
+    $("zero-xy").disabled = !free || !m.ucs;
+    $("zero-here").disabled = !free || !m.ucs || !m.live || !m.live.ucs || m.live.outside;
+    var dz = m.ucs && m.zero[2];
+    $("zero-note").className = dz ? "wz-warn" : "rs-muted";
+    $("zero-note").textContent = !m.ucs ? "" : dz ?
+      "Ноль Z " + (dz < 0 ? "ниже" : "выше") + " расчётной поверхности на " + fx(Math.abs(dz),3) + " мм. Проверьте глубину." :
+      "Если точка 1 уже совпадает с началом программы, ноль менять не нужно. Смена нуля сбросит карту Z.";
     $("zero-reset").disabled = !m.ucs || busy;
     $("ucs-save").disabled = !m.ucs;
     var key = (m.saved || []).map(function (u) { return u.name; }).join("|");
@@ -347,6 +362,8 @@
           return '<div style="color:' + (it[0] === "bad" ? C.red : C.orange) + '">' + esc(it[1]) + "</div>";
         }).join("");
     }
+    if (c && c.program === m.program && c.min_z != null)
+      h += "<div>Минимальный Z программы с учётом нуля: <b>" + fx(c.min_z,3) + " мм</b> от расчётной поверхности.</div>";
     setHtml($("check-res"), h);
     var mk = c && c.program === shown ? c.program + "/" + c.seconds + "/" + c.marks.length : "";
     if (view && mk !== marksKey) { marksKey = mk; view.setMarks(mk ? c.marks : null); }
