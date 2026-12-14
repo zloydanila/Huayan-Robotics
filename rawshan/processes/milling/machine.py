@@ -1158,8 +1158,17 @@ class Machine:
         if sv["k_push"] < sv["k_ik"] and now - sv["t_read"] >= SV.READ_EVERY_S:
             sv["t_read"] = now
             if arm.servo_can_push() and not self.stop_requested():
-                m = min(SV.BATCH, sv["k_ik"] - sv["k_push"])
-                arm.servo_push(sv["joints"][sv["k_push"]:sv["k_push"] + m])
+                batch = sv.get("batch") or getattr(self, "_servo_batch", SV.BATCH)
+                m = min(batch, sv["k_ik"] - sv["k_push"])
+                try:
+                    arm.servo_push(sv["joints"][sv["k_push"]:sv["k_push"] + m])
+                except Exception as e:                    # noqa: BLE001 -- ошибка руки любого класса
+                    if "code=20007" not in str(e) or m <= 1:
+                        raise
+                    sv["batch"] = self._servo_batch = max(1, m // 2)   # длинная строка -- контроллер её не разобрал
+                    self.msg(f"Поток: контроллер не принял пачку из {m} точек (20007) -- шлю по {sv['batch']}",
+                             "warn")
+                    return False
                 sv["k_push"] += m
         i = min(int((now - sv["started"]) / SV.DT_S), sv["k_push"] - 1, n - 1)
         s["cur"] = int(ch["cmd"][max(i, 0)])

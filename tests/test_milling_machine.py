@@ -241,6 +241,24 @@ class MachineTest(unittest.TestCase):
         self.assertGreater(len(self.arm.servo_log), 100)
         self.assertIn("выполнен", self.last())
 
+    def test_servo_long_batch_is_split(self):
+        """Контроллер не разбирает длинную PushServoEsJ (20007): пачка уменьшается, поток едет дальше."""
+        real, sizes = self.arm.servo_push, []
+
+        def picky(joints_list):
+            sizes.append(len(joints_list))
+            if len(joints_list) > 6:
+                raise RuntimeError("PushServoEsJ failed: code=20007 (Command format error)")
+            return real(joints_list)
+        self.arm.servo_push = picky
+        self.checked("sq.nc")
+        self.m.command("mode", mode="servo")
+        self.m.command("run", lift=10)
+        self.assertTrue(self.ticks(lambda: self.m.job is None, 60), self.last(8))
+        self.assertIn("Прогон в воздухе завершён", self.last(3))
+        self.assertEqual(max(s for s in sizes[2:]), 6)              # 25 -> 12 -> 6
+        self.assertIn("шлю по 6", " | ".join(t for _l, t in self.log))
+
     def test_servo_pause_is_a_stop_with_continue_from_the_line(self):
         self.checked("sq.nc")
         self.m.command("mode", mode="servo")
