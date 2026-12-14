@@ -241,6 +241,19 @@ class MachineTest(unittest.TestCase):
         self.assertGreater(len(self.arm.servo_log), 100)
         self.assertIn("выполнен", self.last())
 
+    def test_servo_rejection_does_not_suggest_resume(self):
+        def reject(points):
+            raise RuntimeError("PushServoEsJ failed: code=20007")
+
+        self.checked("sq.nc")
+        self.m.command("mode", mode="servo")
+        self.arm.servo_push = reject
+        self.m.command("run", lift=10)
+        self.assertTrue(self.ticks(lambda: self.m.job is None, 30), self.last())
+        self.assertIsNone(self.m.resume_at)
+        self.assertIn("20007", self.last())
+        self.assertNotIn("Продолжить можно", self.last())
+
     def test_servo_pause_is_a_stop_with_continue_from_the_line(self):
         self.checked("sq.nc")
         self.m.command("mode", mode="servo")

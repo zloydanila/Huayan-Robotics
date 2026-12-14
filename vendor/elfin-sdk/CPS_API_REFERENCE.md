@@ -729,6 +729,10 @@ HRIF_StartServoEsJ(dServoTime, dLookaheadTime)          # старт движе�
 ```
 В отличие от 2a (строго одна точка на такт), `ServoEsJ` буферизован — проверяем место в очереди, пушим батч.
 Более терпим к джиттеру клиента за счёт задержки буфера.
+По [PushServoEsJ](https://docs.huayan-robotics.com/robotdocs/communication_protocol/servo-motion/pushservoesj.html)
+индексы начинаются с 0 и продолжаются между пакетами в пределах запуска.
+[ReadServoEsJState](https://docs.huayan-robotics.com/robotdocs/communication_protocol/servo-motion/readservoesjstate.html)
+даёт счётчики для проверки `nCount - nIndex + nPointSize <= 5000`.
 
 **2c. Velocity-mode streaming** (`SpeedJ`/`SpeedL`) — командуем скоростью, не позицией, на ограниченное время:
 ```
@@ -752,8 +756,8 @@ SpeedJ/SpeedL — ошибка; `SpeedL` во время активного `Spe
 | `HRIF_SpeedL(cmdVel, linearAcc, acc, runtime)` | Cartesian velocity-режим | мм/с×3+°/с×3, мм/с², °/с² |
 | `HRIF_InitServoEsJ()` | сброс буфера ServoEsJ | — |
 | `HRIF_StartServoEsJ(dServoTime, dLookaheadTime)` | старт буферизованного streaming | — |
-| `HRIF_PushServoEsJ(nPointSize, sPoints)` | батч (≤500) точек в буфер | flat list, len=nPointSize×6 |
-| `HRIF_ReadServoEsJState(result)` | есть ли место в буфере | result[0]: 0=можно пушить, 1=нет |
+| `HRIF_PushServoEsJ(nPointSize, sPoints)` | батч (≤500) точек в буфер | flat list, len=nPointSize×7, на точку индекс и J1…J6 |
+| `HRIF_ReadServoEsJState(result)` | есть ли место в буфере | result[0]: 0=можно пушить, 1=нет. Далее nIndex, nCount |
 
 ### 3. Relative Tracking (лазер/датчик дистанции, часть 13)
 
