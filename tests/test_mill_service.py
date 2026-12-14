@@ -244,6 +244,8 @@ class MillServiceTest(unittest.TestCase):
         with TestClient(create_app(service=self.svc, pendant=False)) as client:
             for cmd, body in (("jog", dict(dir="x+", speed=10)),
                               ("jog_step", dict(dir="x+", speed=10, frame=2, dist=1)),
+                              ("surface_setup", dict(rev=1, size=3, clearance=20)),
+                              ("surface_setup_start", dict(rev=1, owner=5)),
                               ("ucs_goto", dict(n=1)), ("run", dict(lift=0, force=1)),
                               ("run", dict(lift=10, expected={"program": "stale.nc"})),
                               ("zero_here", dict(x=0, y=0)), ("speed", dict(pct=True))):

@@ -71,7 +71,7 @@ class Grid:
 class Survey:
     """Measurements belong to a single UCS, program digest and program origin."""
 
-    def __init__(self, mode, size, prog, digest, zero, corners):
+    def __init__(self, mode, size, prog, digest, zero, corners, *, setup_extent=None):
         if mode not in ("precise", "auto") or size not in (3, 5):
             raise RuntimeError("Выберите режим и сетку 3×3 или 5×5")
         self.mode, self.size, self.digest = mode, int(size), digest
@@ -79,6 +79,11 @@ class Survey:
         lo, hi = xy.min(axis=0), xy.max(axis=0)
         if not np.isfinite(xy).all() or min(hi-lo) < 10:
             raise RuntimeError("Для карты нужен участок программы от 10 мм по X и Y")
+        if setup_extent is not None:
+            # From corner 3, traverse rows from top to bottom. Keep the interpolation axes ascending.
+            if mode != "precise" or np.any(lo < 0) or np.any(hi > setup_extent):
+                raise RuntimeError("Ходы G-code выходят за прямоугольник UCS. Проверьте ноль и холостые ходы")
+            lo, hi = np.zeros(2), np.asarray(setup_extent, float)
         counts = [self.size]*2 if mode == "precise" else [max(3, math.ceil(d/PITCH)+1) for d in hi-lo]
         if max(counts) > 101 or math.prod(counts) > 6000:
             raise RuntimeError("Слишком большая область для камеры. Разделите программу")
@@ -93,7 +98,8 @@ class Survey:
         self.controls = []
         self.error = ""
         if mode == "precise":
-            self.targets = [(x, y) for j, y in enumerate(self.y) for x in self.x[::1 if j % 2 == 0 else -1]]
+            rows = self.y if setup_extent is None else reversed(self.y)
+            self.targets = [(x, y) for j, y in enumerate(rows) for x in self.x[::1 if j % 2 == 0 else -1]]
             self.tolerance = min(.5, min(hi-lo)/(self.size-1)/5)
             # Only reuse a corner actually coinciding with the requested node.
             for x, y in self.targets:

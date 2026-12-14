@@ -102,12 +102,18 @@ def legs(start, destination, clearance):
 class Guide:
     def __init__(self, m, clearance):
         self.clearance = float(clearance)
-        self.stops = itinerary(m.survey, self.clearance)
+        self._init_route(itinerary(m.survey, self.clearance), m._working_pose(), m.ucs, m.survey.digest)
+        if m.fixed_rpy is not None:
+            self.rpy = tuple(m.fixed_rpy)
+
+    def _init_route(self, stops, pose, frame, digest):
+        self.stops, self.frame, self.digest = stops, frame, digest
         if not self.stops:
             raise RuntimeError("Нет точек для обхода")
         self.tol = POSE_TOL
-        self.expected = tuple(m._working_pose())
-        self.start = U.to_ucs(m.ucs, self.expected[:3])
+        self.expected = tuple(pose)
+        self.rpy = self.expected[3:6]
+        self.start = U.to_ucs(self.frame, self.expected[:3])
         if not -MAX_Z <= self.start[2] <= 400:
             raise RuntimeError("Проверьте исходную высоту в UCS")
         self.index = 0
@@ -133,22 +139,27 @@ class Guide:
 
     def _stationary(self, m):
         pose = m._working_pose()
+        C.require_orientation(pose, self.rpy)
         if math.dist(pose[:3], self.expected[:3]) > self.tol:
             raise RuntimeError("Исходная поза изменилась. Рассчитайте маршрут заново")
         return pose
 
     def start_motion(self, m, owner):
-        if self.active or not isinstance(owner, int) or owner <= 0 or time.monotonic()-self.created > 120:
+        if self.active or type(owner) is not int or owner <= 0 or time.monotonic()-self.created > 120:
             raise RuntimeError("Рассчитайте маршрут заново")
         if any(v is None for v in (m.limits, m.space, m.vmax, m.lin_vmax)):
             raise RuntimeError("Не прочитаны ограничения робота. Переподключите руку")
-        if m._parse()[1] != m.survey.digest:
+        if m._parse()[1] != self.digest:
             raise RuntimeError("Программа изменилась. Пересоберите карту")
-        self._stationary(m)
+        pose = self._stationary(m)
+        self._begin(m, pose)
         self.last_seen = time.monotonic()
         self.owner = owner
         self.phase, self.label = "armed", "Ожидаю связь с панелью"
         self.paired = False
+
+    def _begin(self, m, pose):
+        pass
 
     def heartbeat(self, owner):
         if self.active and self.owner == owner and self.alive():
@@ -167,12 +178,15 @@ class Guide:
         else:
             kind = "finish"
             self.reason = s.error
+        self._travel(m, destination, kind)
+
+    def _travel(self, m, destination, kind):
         pose = self._stationary(m)
-        self._prepare(m, pose, legs(U.to_ucs(m.ucs, pose[:3]), destination, self.clearance), kind)
+        self._prepare(m, pose, legs(U.to_ucs(self.frame, pose[:3]), destination, self.clearance), kind)
 
     def _prepare(self, m, pose, legs_to_check, kind, manual_step=False):
         self.expected = tuple(pose)
-        self.route = [((*U.from_ucs(m.ucs, xyz), *pose[3:6]),
+        self.route = [((*U.from_ucs(self.frame, xyz), *pose[3:6]),
                        min(speed, m.lin_vmax, m.limits_run["rapid"]), name)
                       for name, xyz, speed in legs_to_check]
         if any(not np.isfinite(p).all() or not 0 < speed <= 20 for p, speed, _ in self.route):
@@ -195,13 +209,19 @@ class Guide:
                                  start_speed=self.route[0][1] if self.route else 1., step_mm=5.)
         self.deadline = time.monotonic()+30
 
+    def _contact(self, m):
+        return m.survey.target(), m.survey.tolerance
+
+    def _record(self, m, pose, p):
+        m.survey.touch(p)
+
     def manual(self, m, owner, step=None):
         if not self.active or self.phase != "wait" or owner != self.owner or not self.alive():
             raise RuntimeError("Нет активного ожидания касания на этой странице")
         pose = self._stationary(m)
-        p = U.to_ucs(m.ucs, pose[:3])
-        t = m.survey.target()
-        if not t or math.dist(p[:2], t) > m.survey.tolerance:
+        p = U.to_ucs(self.frame, pose[:3])
+        t, tolerance = self._contact(m)
+        if not t or math.dist(p[:2], t) > tolerance:
             raise RuntimeError("Рука ушла с контрольной точки")
         if step is not None:
             if abs(step) not in STEPS or not -MAX_Z <= p[2]+step <= self.clearance+.01:
@@ -209,7 +229,7 @@ class Guide:
             p[2] += step
             self._prepare(m, pose, [("Ручной шаг Z", p, 2.)], "contact", manual_step=True)
         else:
-            m.survey.touch(p)
+            self._record(m, pose, p)
             self.index += 1
             try:
                 self._advance(m)
@@ -239,7 +259,7 @@ class Guide:
         if (state.error or state.emergency_stop or getattr(state, "light_curtain_tripped", False)
                 or getattr(state, "paused", False) or not getattr(state, "enabled", True)):
             raise RuntimeError("Контроллер не готов к движению")
-        C.require_orientation(m.pose, m.fixed_rpy)
+        C.require_orientation(m.pose, self.rpy)
         if self.phase == "armed":
             if self.paired:
                 self._advance(m)
