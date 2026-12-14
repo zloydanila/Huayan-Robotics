@@ -58,8 +58,6 @@ def command_args(name, body):
                 args[k] = v
         elif k == "marks" and type(v) is bool:
             args[k] = v
-        elif k == "surface" and v in ("wall", "table"):
-            args[k] = v
         elif k == "dir":
             if isinstance(v, str) and v in JOG_DIRS:
                 args[k] = v

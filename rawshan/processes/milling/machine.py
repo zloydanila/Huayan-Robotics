@@ -88,7 +88,7 @@ COMMANDS = {
     "tool_axis": {"ax", "ay"},      # ось фрезы к фланцу: поворот вокруг X, потом Y фланца, градусы (0, 0 = соосно)
     "tool_axis_down": set(),        # фреза сейчас смотрит строго вниз -- посчитать ось фрезы к фланцу
     "tool_axis_from_points": set(),  # фреза стояла перпендикулярно детали: ось фрезы -- по нормали трёх касаний, потом UCS
-    "part_frame": {"surface"},
+    "part_frame": set(),
     "ucs_goto": {"n"},              # подвезти фрезу к углу программы для точки n (2, 3, 4): отход, переезд, над деталью
     "align_down": set(),            # довернуть фрезу строго вертикально вниз
     "ucs_tool": set(),              # UCS «по фрезе»: начало -- точка 1, Z против оси фрезы, X -- к точке 2, +Y -- в сторону точки 3;
@@ -371,6 +371,12 @@ class Machine:
         return C.tool_rpy(self.ucs, pose[3:6])
 
     @property
+    def tool_axis_verified(self):
+        """Ось фрезы взята по касаниям поверхности (tool_axis_from_points), а не задана руками / «смотрит вниз»:
+        только такой оси доверяет «Подвезти к точке» (по неверной оси «стена» выглядит «столом»)."""
+        return self._store.get("tool_axis_src") == "touches"
+
+    @property
     def tool_axis(self):
         return tuple(float(v) for v in self._store["tool_axis"])
 
@@ -384,6 +390,7 @@ class Machine:
         if not (-180.0 <= ax <= 180.0 and -180.0 <= ay <= 180.0):
             raise RuntimeError("ось фрезы к фланцу: углы от −180 до 180°")
         self._store["tool_axis"] = [round(ax, 2), round(ay, 2)]
+        self._store["tool_axis_src"] = "manual"
         self._save_store()
         self.part_axes = None
         self._invalidate_ucs()
@@ -398,6 +405,7 @@ class Machine:
         ay = math.degrees(math.asin(max(-1.0, min(1.0, float(d[0])))))
         ax = math.degrees(math.atan2(-float(d[1]), float(d[2])))
         self._store["tool_axis"] = [round(ax, 2), round(ay, 2)]
+        self._store["tool_axis_src"] = "down"
         self._save_store()
         self.part_axes = None
         self._invalidate_ucs()
@@ -428,20 +436,22 @@ class Machine:
         d = U.rot(*q1[3:6]).T @ -n                                        # куда смотрит фреза, в осях фланца
         ay = math.degrees(math.asin(max(-1.0, min(1.0, float(d[0])))))
         ax = math.degrees(math.atan2(-float(d[1]), float(d[2])))
-        old = self.tool_axis
+        old, old_src = self.tool_axis, self._store.get("tool_axis_src")
         self._store["tool_axis"] = [round(ax, 2), round(ay, 2)]
+        self._store["tool_axis_src"] = "touches"
         self.part_axes = None
         self._invalidate_ucs()
         try:
             self.ucs_tool()
         except Exception:
             self._store["tool_axis"] = list(old)
+            self._store["tool_axis_src"] = old_src
             raise
         self._save_store()
         self.msg(f"Ось фрезы взята по касаниям ({'стена' if wall else 'стол'}): к фланцу X {ax:.1f}°, Y {ay:.1f}° "
                  f"(было {old[0]:g}°, {old[1]:g}°). Фреза считается перпендикулярной детали")
 
-    def part_frame(self, surface=""):
+    def part_frame(self):
         """Фреза сейчас перпендикулярно детали: предварительные оси детали для джойстика, пока нет UCS.
         Z -- от детали к фрезе. Стена (фреза ближе к горизонтали): X -- горизонтально вдоль стены, вправо, если
         смотреть со стороны робота, Y -- вверх по стене. Стол: X, Y -- оси базы в плоскости детали.
@@ -454,12 +464,8 @@ class Machine:
             raise RuntimeError("Дождитесь остановки руки")
         pose = self._read_pose()
         z = -self._cutter_dir(pose[3:6])
-        if surface not in ("wall", "table"):
-            raise RuntimeError("Подтвердите положение заготовки: стена или стол")
-        if not np.isfinite(z).all() or (surface == "wall" and abs(z[2]) > math.sin(math.radians(10))) or (
-                surface == "table" and z[2] < math.cos(math.radians(10))):
-            raise RuntimeError("Ось фрезы не соответствует выбору «" + ("Стена" if surface == "wall" else "Стол") +
-                               "». Подвоз запрещён. Задайте три касания вручную и пересчитайте UCS")
+        if not np.isfinite(z).all():
+            raise RuntimeError("Некорректная ось фрезы. Задайте три касания вручную и посчитайте UCS")
         if self.ucs is not None and float(z @ U.rot(*self.ucs[3:6])[:, 2]) < math.cos(math.radians(2)):
             raise RuntimeError("Ось расходится с текущей UCS. Проверьте угол и касания")
         up = np.array([0.0, 0.0, 1.0])
@@ -476,6 +482,9 @@ class Machine:
                  ("стена -- X вдоль стены вправо, Y вверх по стене, Z от стены" if kind == "wall" else
                   "стол -- X и Y как у базы, Z вверх от детали") +
                  ". Джойстик в «осях детали»: Z− -- к детали, Z+ -- от неё. Фрезу больше не поворачивайте")
+        if not self.tool_axis_verified:
+            self.msg("Ось фрезы не взята по касаниям: «Подвезти к точке» недоступно. Снимите три точки вручную и "
+                     "нажмите «Посчитать UCS» -- ось возьмётся по поверхности, дальше подвоз заработает", "warn")
 
     def _targets_snapshot(self):
         try:
@@ -690,6 +699,9 @@ class Machine:
             raise RuntimeError("сначала коснитесь точки 1 (ноль программы)")
         if self.part_axes is None:
             raise RuntimeError("нажмите «Фреза перпендикулярно детали» -- по ней панель знает, где X и Y детали")
+        if not self.tool_axis_verified:
+            raise RuntimeError("Ось фрезы не взята по касаниям -- подвоз недоступен (по неверной оси стена выглядит "
+                               "столом). Снимите три точки вручную и нажмите «Посчитать UCS», потом подвоз заработает")
         t = self.ucs_targets()
         if not t["ok"]:
             raise RuntimeError(t["reason"])
@@ -1457,7 +1469,7 @@ class Machine:
             **(self._servo_remaining(r) if r.get("servo") else _remaining(r, self._speed_pct)))
         pa = self.part_axes
         return dict(connected=self.arm is not None, run=run,
-                    ucs_retract=True, part_axes=None if pa is None else dict(kind=pa["kind"], rot=np.round(pa["rot"], 4).tolist()),
+                    ucs_retract=True, tool_axis_verified=self.tool_axis_verified, part_axes=None if pa is None else dict(kind=pa["kind"], rot=np.round(pa["rot"], 4).tolist()),
                     ucs_targets=self._targets_snapshot(), resume_at=self.resume_at, speed_pct=self._speed_pct,
                     mode=self._store.get("mode", "queue"), limits=self.limits_run,
                     limits_range=self.limits_range, lin_vmax=self.lin_vmax,
