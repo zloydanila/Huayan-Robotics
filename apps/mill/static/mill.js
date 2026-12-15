@@ -224,7 +224,7 @@
   $("hl-line").addEventListener("input", function (e) { if (view) view.highlightLine(+e.target.value); });
   $("view-reset").addEventListener("click", function () { if (view) view.resetView(); });
   function materialSetup(m) {
-    return JSON.stringify([m.ucs,m.fixed_rpy,m.zero,m.points,m.surface && m.surface.rev]);
+    return JSON.stringify([m.ucs,m.fixed_rpy,m.zero,m.points,m.surface && m.surface.rev,m.mode,m.limits,m.speed_pct]);
   }
   function closeMaterial() {
     var f = $("material-frame");
@@ -239,7 +239,7 @@
     if (this.disabled || !preview || !preview.ok) return;
     var f = $("material-frame");
     f.dataset.setup = materialSetup(state.machine);
-    f.src = "/mill/static/material.html?" + new URLSearchParams({name:preview.name, digest:preview.digest});
+    f.src = "/mill/static/material.html?" + new URLSearchParams({name:preview.name, digest:preview.digest, period_ms:+$("servo-period").value});
     f.style.height = "calc(100% - " + document.querySelector(".rs-top").offsetHeight + "px)";
     document.body.style.overflow = "hidden";
     document.querySelector(".rs-body").inert = true;

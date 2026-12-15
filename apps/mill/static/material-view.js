@@ -5,7 +5,6 @@ function materialView(host, readout, scale, setup) {
   const surface=materialSurface(setup);
   const arm=materialArm(document.getElementById("robotScene"),setup);
   const reach=document.getElementById("armNote");
-  document.getElementById("robotFit").onclick=arm.fit;
   const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true});
   host.appendChild(renderer.domElement);
   const scene = new THREE.Scene(), cam = new THREE.OrthographicCamera(-1,1,1,-1,.01,100000);
@@ -17,7 +16,7 @@ function materialView(host, readout, scale, setup) {
   controls.minZoom = .42;
   controls.maxZoom = 120;
   const uniforms = {
-    relief:{value:false},lowZ:{value:surface.lo},highZ:{value:surface.hi},
+    contact:{value:new THREE.Vector3(0,0,-1)},relief:{value:false},lowZ:{value:surface.lo},highZ:{value:surface.hi},
     field:{value:null}, extent:{value:new THREE.Vector3()}, pitch:{value:new THREE.Vector2()},
     slope:{value:new THREE.Vector2()}, ceiling:{value:1}, heat:{value:false}, pixel:{value:1}
   };
@@ -34,7 +33,7 @@ function materialView(host, readout, scale, setup) {
       }`,
     fragmentShader:`
       uniform sampler2D field;
-      uniform vec3 extent;
+      uniform vec3 extent, contact;
       uniform vec2 pitch, slope;
       uniform float ceiling, pixel;
       uniform bool heat, relief;
@@ -129,12 +128,38 @@ function materialView(host, readout, scale, setup) {
           color=ramp(mix(high,depth,nearView))*(.87+.22*shade);
         }
         if(heightInfo.y<.5)color=mix(color,vec3(.32,.38,.45),.60);
+        if(!heat && contact.z>=0.){
+          // Approximate penumbra cast by the collet and bit in the robot view.
+          vec2 offset=pos.xy-contact.xy;
+          float d2=dot(offset,offset);
+          float broad=dot(offset-vec2(12.,-7.),offset-vec2(12.,-7.));
+          color*=1.-.24*exp(-broad/380.)*contact.z-.36*exp(-d2/6.)*contact.z;
+        }
         gl_FragColor=vec4(color+rim*.075,1.);
       }`
   });
   const board=new THREE.Mesh(new THREE.BoxGeometry(),shader);
   scene.add(board);
-  let frame, cfg, dist, size, pending, viewMode="oblique";
+  let frame, cfg, dist, size, pending, viewMode="oblique", following=false;
+  const follow=document.getElementById("macro");
+  function tracking(on){
+    following=on;
+    follow.setAttribute("aria-pressed",String(on));
+  }
+  function focus(){
+    if(!frame?.pose || !following)return;
+    const [,,,,,x,y,z]=frame.pose;
+    const target=new THREE.Vector3(x+cfg.originX-cfg.width/2,y+cfg.originY-cfg.height/2,surface.height(x,y));
+    cam.position.add(target.clone().sub(controls.target));
+    controls.target.copy(target);controls.update();requestDraw();
+  }
+  follow.onclick=()=>{
+    if(!cfg)return;
+    if(following){setView(viewMode);return;}
+    tracking(true);focus();
+    cam.zoom=Math.min(controls.maxZoom,Math.max(2,2*cam.top/36));
+    cam.updateProjectionMatrix();requestDraw();
+  };
   const marker=document.getElementById("tipMark");
   function resize() {
     const w=host.clientWidth,h=host.clientHeight;
@@ -145,11 +170,11 @@ function materialView(host, readout, scale, setup) {
     const sw=top?cfg.width:cfg.width*.89+cfg.height*.465;
     const sh=top?cfg.height:cfg.width*.385+cfg.height*.735+cfg.thickness*.57;
     const fit=Math.max(sh,sw*h/w);
-    cam.top=fit*.56; cam.bottom=-cam.top; cam.right=cam.top*w/h;cam.left=-cam.right;
+    cam.top=fit*.61; cam.bottom=-cam.top; cam.right=cam.top*w/h;cam.left=-cam.right;
     cam.updateProjectionMatrix(); requestDraw();
   }
   function draw() {
-    if(!frame) return;
+    if(!frame||!host.clientWidth||!host.clientHeight) return;
     const eye=cam.position.clone().sub(controls.target);
     uniforms.slope.value.set(eye.x/eye.z,eye.y/eye.z);
     const px=2*cam.top/(cam.zoom*host.clientHeight);
@@ -172,14 +197,14 @@ function materialView(host, readout, scale, setup) {
   }
   function setView(mode) {
     if (!cfg) return;
-    viewMode=mode;
+    tracking(false);viewMode=mode;
     const top=mode==="top";
     controls.target.set(0,0,-cfg.thickness*.5);
     cam.position.set(top?0:dist*.32, top?-dist*.00002:-dist*.61,dist);
     cam.zoom=1;
     resize(); controls.update();requestDraw();
   }
-  function setData(result,config) {
+  function setData(result,config,playing=false) {
     const reset=!cfg || ["width","height","thickness","originX","originY"].some(k=>cfg[k]!==config[k]);
     frame=result; cfg=config;
     if(reset) {
@@ -212,7 +237,8 @@ function materialView(host, readout, scale, setup) {
     } else tex.image.data=pixels;
     tex.needsUpdate=true;
     uniforms.pitch.value.set(dx,dy);uniforms.ceiling.value=ceiling;
-    reach.hidden=arm.setData(frame,cfg,board);
+    focus();
+    reach.hidden=arm.setData(frame,cfg,board,playing);
     reach.textContent="Поза за пределами модели руки. Проверьте установку и UCS.";
     requestDraw();
   }
@@ -222,7 +248,7 @@ function materialView(host, readout, scale, setup) {
   }
   const pointer = new THREE.Vector2(), ray = new THREE.Raycaster();
   function point(e) {
-    if(!frame) return;
+    if(!frame||!host.clientWidth||!host.clientHeight) return;
     const box=host.getBoundingClientRect();
     pointer.set((e.clientX-box.left)*2/box.width-1,1-(e.clientY-box.top)*2/box.height);
     ray.setFromCamera(pointer,cam);
@@ -252,11 +278,11 @@ function materialView(host, readout, scale, setup) {
   host.addEventListener("pointerleave",()=>{hover=null;inspect();});
   host.addEventListener("dblclick",e=>{
     const q=point(e);
-    if(q){cam.position.add(q.clone().sub(controls.target));controls.target.copy(q);zoom(2.6);controls.update();}
+    if(q){tracking(false);cam.position.add(q.clone().sub(controls.target));controls.target.copy(q);zoom(2.6);controls.update();}
   });
   controls.addEventListener("change",requestDraw);
   new ResizeObserver(resize).observe(host);
-  return {setData,setView,zoom,maxTexture:renderer.capabilities.maxTextureSize,
+  return {setData,setView,zoom,freeze:arm.freeze,maxTexture:renderer.capabilities.maxTextureSize,
     heat:(on,relief)=>{
       uniforms.heat.value=on;uniforms.relief.value=relief;
       if(frame)arm.setData(frame,cfg,board);
@@ -266,7 +292,8 @@ function materialView(host, readout, scale, setup) {
       draw();
       const stock=renderer.domElement, robot=arm.canvas;
       let output=stock;
-      if(robot.clientWidth){
+      if(!stock.clientWidth){arm.draw();output=robot;}
+      else if(robot.clientWidth){
         output=document.createElement("canvas");
         const vertical=robot.getBoundingClientRect().bottom<=stock.getBoundingClientRect().top+1;
         output.width=vertical?Math.max(robot.width,stock.width):robot.width+stock.width;

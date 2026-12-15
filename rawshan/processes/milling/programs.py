@@ -4,6 +4,7 @@ Names are plain file names (letters, digits, space, . _ - and Cyrillic), with a 
 with a path in it is refused, so a request can never reach outside the folder.
 """
 import hashlib
+import math
 import os
 import re
 import tempfile
@@ -68,7 +69,8 @@ def parse_saved(name):
     return G.parse(text), hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def material_program(name, text, digest, machine=None, *, archive=False, ucs_zero=False):
+def material_program(name, text, digest, machine=None, *, archive=False, ucs_zero=False,
+                     period_ms=None, lift_mm=0.):
     """Full parser polylines. The usual viewer may round or thin arc samples."""
     name = clean_name(name)
     if hashlib.sha256(text.encode("utf-8")).hexdigest() != digest:
@@ -88,7 +90,7 @@ def material_program(name, text, digest, machine=None, *, archive=False, ucs_zer
         if 1 <= angle <= 179 and 0 <= tip <= 50:
             tool = dict(angle=angle, tip=tip)
     # One record per segment. Include G0 to flag rapid moves below the stock face.
-    from rawshan.processes.milling.material import setup
+    from rawshan.processes.milling.material import setup, playback
     try:
         scene, correction = setup(name, digest, machine, archive=archive, ucs_zero=ucs_zero)
         segments = []
@@ -99,7 +101,22 @@ def material_program(name, text, digest, machine=None, *, archive=False, ucs_zer
             segments.extend([m.line, int(m.kind == "rapid"), *a, *b] for a, b in zip(pts, pts[1:]))
     except (RuntimeError, ValueError, TypeError, KeyError) as e:
         raise ProgramError(str(e)) from e
+    machine = machine or {}
+    plan = None
+    if machine.get("mode") == "servo" and not scene.get("notice"):
+        period = period_ms if period_ms is not None else (
+            (machine.get("run") or {}).get("servo") or {}).get("period_ms", 10)
+        try:
+            plan = playback(prog, scene, correction, machine, period, lift_mm)
+        except (RuntimeError, ValueError, TypeError, KeyError, OverflowError) as exc:
+            scene["notice"] = f"Показан G-code без плана ServoEsJ. {exc}"
+    if lift_mm and not plan:
+        raise ProgramError(scene.get("notice") or "Для прогона с подъёмом нужен план ServoEsJ")
+    limits = machine.get("limits") or {}
+    rates = {m.line: (limits.get("rapid", 50.) if m.kind == "rapid" else
+                      min(m.feed/60., limits.get("feed", math.inf))) for m in prog.moves}
     return dict(name=name, digest=digest, lines=prog.lines, tool=tool, segments=segments, setup=scene,
+                playback=plan, rates=rates,
                 bounds=prog.bounds("cut") or prog.bounds())
 
 

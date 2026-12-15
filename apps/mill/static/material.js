@@ -2,18 +2,78 @@
 (() => {
   const $ = id => document.getElementById(id);
   const fmt = (n,k=2) => n.toLocaleString("ru-RU",{minimumFractionDigits:k,maximumFractionDigits:k});
-  let program, view, model, cfg, shown, requested, pending=false, playing=false, timer, dirty=false;
+  let program,view,model,cfg,shown,pending=false,playing=false,timer,dirty=false;
+  let clock=0,duration=0,entries=[],profile,framePixels,lastTick,target=null;
+  let reel=null,highlight;
   const close=()=>parent.postMessage("close-material",location.origin);
-  if (parent!==window) {
-    $("close").hidden=false;
-    $("close").onclick=close;
-    document.addEventListener("keydown",e=>{if(e.key==="Escape") close();});
-  }
+  if(parent!==window){$("close").hidden=false;$("close").onclick=close;}
   function stop(){
-    playing=false;
-    clearTimeout(timer);
-    $("play").textContent="▶ Показать ход";
+    if(reel) {
+      reel=null;
+      $("cinema").setAttribute("aria-pressed","false");
+      $("pace").disabled=false;
+      $("reelSpeed")?.remove();
+      $("pace").value=savedPace;
+      if($("macro").getAttribute("aria-pressed")==="true")$("macro").click();
+      $("robotFit").click();
+    }
+    playing=false;view?.freeze();
+    cancelAnimationFrame(timer);
+    $("play").classList.remove("playing");
+    $("play").title="Воспроизвести (пробел)";
+    $("play").setAttribute("aria-label","Воспроизвести");
   }
+  function drawer(on) {
+    if(on) stop();
+    $("drawer").hidden=$("shade").hidden=!on;
+    document.querySelector(".work").inert=on;
+    $("settings").setAttribute("aria-expanded",String(on));
+    (on?$("dismiss"):$("settings")).focus({preventScroll:true});
+  }
+  $("settings").onclick=()=>drawer($("drawer").hidden);
+  $("alert").onclick=()=>drawer(true);
+  $("shade").onclick=$("dismiss").onclick=()=>drawer(false);
+  document.addEventListener("keydown",e=>{
+    if(e.key==="Escape"){
+      if(!$("drawer").hidden) drawer(false);
+      else if($("split").classList.contains("expanded")) $("expandArm").click();
+      else if(parent!==window) close();
+      return;
+    }
+    if(!view || !$("drawer").hidden || e.target.matches("input,select,textarea") || e.altKey || e.ctrlKey || e.metaKey) return;
+    if(e.code==="Space"){e.preventDefault();if(!e.repeat)$("play").click();}
+    if(e.key==="ArrowLeft" || e.key==="ArrowRight"){
+      e.preventDefault();seekTime(clock+(e.key==="ArrowRight"?1:-1)*(e.shiftKey?10:1));
+    }
+  });
+  const stamp=t=>[Math.floor(t/3600),Math.floor(t%3600/60),Math.floor(t%60)].slice(duration>=3600?0:1)
+    .map(v=>String(v).padStart(2,"0")).join(":");
+  function paintTime(){
+    const c=$("wave"),ctx=c.getContext("2d"),ratio=Math.min(devicePixelRatio||1,2);
+    const w=c.width=Math.round(c.clientWidth*ratio), h=c.height=Math.round(c.clientHeight*ratio);
+    if(!profile || !w || !h)return;
+    const max=Math.max(.001,...profile),f=duration?clock/duration:1;
+    const n=Math.min(profile.length, Math.max(1,Math.floor(w/(ratio*3.2))));
+    ctx.fillStyle="#394a54";ctx.fillRect(0,h-2,w,2);
+    ctx.fillStyle="#6de6c9";ctx.fillRect(0,h-2,w*f,2);
+    for(let i=0;i<n;i++){
+      let d=0;
+      for(let j=Math.floor(i*profile.length/n);j<(i+1)*profile.length/n;j++)d=Math.max(d,profile[j]);
+      const x=Math.round(i*w/n),y=(h-5)*(.13+.78*d/max);
+      ctx.fillStyle=i/n<f?"#65dac0":"#475d6b";
+      ctx.fillRect(x,h-y,Math.max(1,Math.floor(w/n-ratio)),y);
+    }
+    $("head").style.left=100*f+"%";
+    $("elapsed").textContent=stamp(clock);
+    $("totalTime").textContent="/ "+stamp(duration);
+    $("pct").textContent=fmt(f*100,1)+"%";
+  }
+  new ResizeObserver(paintTime).observe($("scrub"));
+  $("scrub").onpointermove=e=>{
+    const rect=$("scrub").getBoundingClientRect(),t=Math.max(0,Math.min(1,(e.clientX-rect.left)/rect.width));
+    $("timeHover").hidden=false;$("timeHover").style.left=100*t+"%";$("timeHover").textContent=stamp(t*duration);
+  };
+  $("scrub").onpointerleave=()=>{$("timeHover").hidden=true;};
   function message(text) {
     $("loading").hidden=!text;
     $("loading").textContent=text;
@@ -22,10 +82,10 @@
     stop(); pending=false;
     if(model) model.terminate();
     model=null;
-    $("save").disabled=$("play").disabled=true;
+    $("cinema").disabled=$("save").disabled=$("play").disabled=true;
     message(error.message || String(error));
   }
-  let surface, midSegment=false;
+  let surface;
   function heat(on,relief=false) {
     view.heat(on,relief);
     $("legend").hidden=!on && !relief;
@@ -49,8 +109,21 @@
     else if(s.measured) note.push("Ноль XYZ в UCS · "+s.zero.map(v=>fmt(v,3)).join(" / ")+" мм.");
     if(s.estimated)note.push("Ориентация фланца оценочная.");
     $("mapNote").textContent=note.join(" ");
-    $("relief").hidden=$("followLabel").hidden=!m;
+    $("relief").hidden=!m;
+    $("followLabel").hidden=!m || !!program.playback?.lift;
+    const narrow=window.matchMedia("(max-width:760px)");
+    narrow.addEventListener("change",()=>{
+      $("split").classList.remove("expanded","single");
+      $("robotViewport").hidden=false;
+      $("toggleArm").setAttribute("aria-pressed","true");
+      $("expandArm").setAttribute("aria-pressed","false");
+    });
+    $("expandArm").onclick=()=>{
+      const wide=$("split").classList.toggle("expanded");
+      $("expandArm").setAttribute("aria-pressed",String(wide));
+    };
     $("toggleArm").onclick=()=>{
+      $("split").classList.remove("expanded");$("expandArm").setAttribute("aria-pressed","false");
       const hidden=$("split").classList.toggle("single");
       $("robotViewport").hidden=hidden;
       $("toggleArm").setAttribute("aria-pressed",String(!hidden));
@@ -79,8 +152,8 @@
     updateTool();
     $("apply").textContent="Пересчитать изменения";
     $("warnings").textContent="Показан предыдущий расчёт. Примените изменения.";
-    $("save").disabled=$("play").disabled=true;
-    $("position").disabled=$("line").disabled=$("end").disabled=true;
+    $("cinema").disabled=$("save").disabled=$("play").disabled=true;
+    $("position").disabled=$("line").disabled=$("end").disabled=$("previous").disabled=$("next").disabled=true;
   }
   function defaults(){
     const [lo,hi]=program.bounds;
@@ -100,9 +173,12 @@
       $("originX").value=program.setup.zero[0]; $("originY").value=program.setup.zero[1];
       if(program.setup.zero[0] || program.setup.zero[1]) $("offsets").open=true;
     }
-    $("position").max=$("line").max=program.lines;
+    $("line").max=program.lines;
     $("lines").textContent="/ "+fmt(program.lines,0);
-    requested=program.lines;
+    if(!+$("originX").value && !+$("originY").value && /A4/i.test(program.name) &&
+        lo[0]>=0 && lo[1]>=0 && hi[0]<=210 && hi[1]<=297){
+      $("width").value=210;$("height").value=297;
+    }
     updateTool();
   }
   function compute(){
@@ -113,13 +189,21 @@
     for (const id of ["width","height","thickness","originX","originY","diameter","tip","angle","pitch"])
       cfg[id]=+$(id).value;
     dirty=false;
-    shown=null; pending=false;
+    const line=shown??program.lines;
+    shown=null;pending=false;target=null;framePixels=null;
+    const plan=cfg.compensate && program.playback;
+    $("sourceMode").textContent=plan?"ServoEsJ · "+plan.period+" мс"+(plan.lift?" · +"+plan.lift+" мм":""):"G-code";
+    $("planNote").textContent=plan?"План потока с подводом, без ожидания оператора. Подача "+plan.speed+
+      "%. "+(plan.liveStart?"Начало по снимку позы.":"Условная начальная поза."):"Время по подачам G-code, без подвода и разгонов.";
+    $("stockSpec").textContent=[cfg.width,cfg.height,cfg.thickness].map(n=>fmt(n,1).replace(/,0$/,"")).join(" × ")+" мм";
+    $("cutterSpec").textContent=(cfg.kind==="v"?"V"+cfg.angle+"°":cfg.kind==="ball"?"Сфера":"Плоская")+" · Ø "+fmt(cfg.diameter,3)+" мм";
     $("apply").textContent="Пересчитать";
-    $("save").disabled=$("play").disabled=true;
+    $("cinema").disabled=$("save").disabled=$("play").disabled=true;
+    $("alert").hidden=true;
     $("warnings").textContent="";
     message("Строим поверхность…");
     const inline=$("worker-source");
-    const path=inline?URL.createObjectURL(new Blob([inline.textContent],{type:"text/javascript"})):"material-worker.js?v=2";
+    const path=inline?URL.createObjectURL(new Blob([inline.textContent],{type:"text/javascript"})):"material-worker.js?v=3";
     const worker=new Worker(path);
     model=worker;
     if(inline) URL.revokeObjectURL(path);
@@ -129,50 +213,112 @@
       pending=false;
       if(data.error) return failure(Error(data.error));
       try {
-        shown=data.line;
-        midSegment=data.advanced && data.distance<data.length;
-        if(playing) requested=shown;
-        else if(data.advanced && requested===data.from)requested=shown;
-        if(!dirty) show(data);
-        else message("");
-        if(!dirty && requested!==shown) schedule();
-        else if(playing && data.distance>=data.length) stop();
-        else if(playing) timer=setTimeout(()=>schedule(false,+$("pace").value),45);
-      } catch(e) {failure(e);}
+        if(data.profile){profile=data.profile;entries=data.entries;duration=data.duration;highlight=data.highlight;}
+        if(data.patch){
+          const [x,y,w,h]=data.patch;
+          for(let j=0;j<h;j++) framePixels.set(data.pixels.subarray(j*w,(j+1)*w),(j+y)*data.nx+x);
+          data.pixels=framePixels;
+        }else framePixels=data.pixels;
+        // Apply every patch in sequence even if the operator has already sought further.
+        if(dirty){message("");return;}
+        if(target){send();return;}
+        show(data);
+        if(playing && clock>=duration)stop();
+        else if(playing)timer=requestAnimationFrame(advance);
+      } catch(e){failure(e);}
     };
-    schedule(true);
-  }
-  function schedule(start=false,advance=0){
-    if(!model || dirty || pending || (!advance && requested===shown && !midSegment)) return;
     pending=true;
-    $("save").disabled=true;
-    model.postMessage(start?{program,cfg,line:requested}:{line:requested,advance});
+    worker.postMessage({program,cfg,line});
+  }
+  function send(){
+    if(!target||pending||dirty||!model)return;
+    pending=true;
+    if(!playing){
+      $("save").disabled=true;
+      $("cinema").disabled=$("play").disabled=true;
+      const worker=model;
+      setTimeout(()=>{if(worker===model && pending && !playing)message("Обновляем поверхность…");},300);
+    }
+    model.postMessage(target);target=null;
+  }
+  function seekTime(time){
+    if(!Number.isFinite(time)||dirty||!model||!duration)return;
+    stop();
+    target={clock:Math.max(0,Math.min(duration,time)),line:0};
+    $("position").value=target.clock/duration;
+    send();
+  }
+  let savedPace;
+  function cinema(){
+    if(reel){stop();return;}
+    stop();
+    if($("robotViewport").hidden)$("toggleArm").click();
+    if($("split").classList.contains("expanded"))$("expandArm").click();
+    $("wood").click();$("oblique").click();$("robotFit").click();
+    const cut=highlight || {from:.45*duration,to:.55*duration};
+    const centre=(cut.from+cut.to)/2;
+    const half=Math.min(6,(cut.to-cut.from)*.46);
+    const start=centre-half, end=centre+half;
+    reel={time:0,start,end,scene:0};
+    savedPace=$("pace").value;
+    const opt=new Option("Авто","auto",true,true);opt.id="reelSpeed";$("pace").add(opt);
+    $("pace").disabled=true;$("cinema").setAttribute("aria-pressed","true");
+    playing=true;
+    $("play").classList.add("playing");
+    $("play").setAttribute("aria-label","Пауза");
+    $("play").title="Остановить показ";
+    target={clock:0,line:0};lastTick=performance.now();send();
+  }
+  function reelTime(dt) {
+    const t=reel.time=Math.min(30,reel.time+dt);
+    // Keep an identical clock for both canvases, including slow detail shots.
+    const shot=t<11?0:t<14?1:t<18?2:3;
+    if(shot!==reel.scene){
+      if(shot===1&&!$("toolCam").disabled)$("toolCam").click();
+      if(shot===2)$("macro").click();
+      if(shot===3){$("robotFit").click();$("oblique").click();}
+      reel.scene=shot;
+    }
+    return t<11?reel.start*t/11:t<18?reel.start+(reel.end-reel.start)*(t-11)/7:
+      t>=30?duration:reel.end+(duration-reel.end)*(t-18)/12;
+  }
+  function advance(t){
+    if(!playing || pending || dirty || !model)return;
+    const dt=Math.max(.001,Math.min(.5,(t-lastTick)/1000));
+    lastTick=t;
+    target={clock:reel?reelTime(dt):Math.min(duration,clock+dt*Number($("pace").value)),line:0};
+    send();
   }
   function seek(n){
-    if(!Number.isFinite(n)||dirty||!model) return;
-    requested=Math.max(0,Math.min(program.lines,Math.round(n)));
-    $("position").value=$("line").value=requested;
-    schedule();
+    stop();
+    if(!Number.isFinite(n)||dirty||!model)return;
+    target={line:Math.max(0,Math.min(program.lines,Math.round(n)))};
+    send();
   }
   function show(r) {
-    view.setData(r,cfg);
+    shown=r.line;clock=r.elapsed;
+    view.setData(r,cfg,playing);
     message("");
-    $("position").value=$("line").value=r.line;
-    $("play").disabled=false;
+    $("position").value=duration?clock/duration:1;
+    if(document.activeElement!==$("line") || playing)$("line").value=r.line;
+    $("cinema").disabled=$("play").disabled=!duration;
     $("save").disabled=false;
     $("position").disabled=$("line").disabled=$("end").disabled=false;
+    $("previous").disabled=$("next").disabled=!entries.length;
+    $("rate").textContent=fmt(r.speed,1)+" мм/с";
+    paintTime();
     $("depth").textContent=fmt(r.peak)+" мм";
     $("volume").textContent=r.volume>=1000?fmt(r.volume/1000)+" см³":fmt(r.volume)+" мм³";
     $("groove").textContent=fmt(r.toolWidth,3)+" мм";
     $("area").textContent=fmt(r.area/100)+" см²";
-    $("pct").textContent=fmt(100*r.line/program.lines,0)+" %";
+
     $("range").dataset.depth=fmt(r.ceiling)+" мм";
     if(!$("relief").classList.contains("selected")) $("range").textContent=$("range").dataset.depth;
     if(r.pose){
       const [line,rapid,,,,x,y,z]=r.pose;
       const dz=surface.height(x,y), known=surface.inside(x,y);
       $("motion").classList.toggle("rapid",!!rapid);
-      $("motion").textContent=(line?(rapid?"Холостой ход":"Рабочий ход"):"Начало")+
+      $("motion").textContent=(line?(rapid?"Холостой ход":"Рабочий ход"):(clock>0?"Подвод":"Начало"))+
         (known?" · "+(z<dz?"Рез ":"Зазор ")+fmt(Math.abs(z-dz),3)+" мм":" · Вне замеров");
       $("toolXYZ").textContent="X "+fmt(x)+"   Y "+fmt(y)+"   Z в UCS "+fmt(z,3)+" мм";
     }
@@ -184,8 +330,12 @@
     if(r.through)warnings.push("Строка "+r.through+" · Сквозной рез");
     if(r.rapid)warnings.push("Строка "+r.rapid+" · G0 в материале. Холостые ходы исключены");
     if(r.narrow)warnings.push("Есть следы уже шага сетки. Увеличьте детализацию");
-    if(!r.area && r.line===program.lines)warnings.push("Материал не снят. Проверьте Z, XY и шаг сетки");
+    if(!r.area && !program.playback?.lift && r.line===program.lines)warnings.push("Материал не снят. Проверьте Z, XY и шаг сетки");
     $("warnings").textContent=warnings.join("\n");
+    if(program.setup.notice)warnings.push(program.setup.notice);
+    $("alert").hidden=!warnings.length;
+    $("alert").textContent="Замечания · "+warnings.length;
+    $("alert").title=warnings.join("\n");
   }
   async function init(){
     const embedded=$("program-data");
@@ -199,12 +349,12 @@
         throw Error(program.error||"Программа изменилась. Откройте файл заново");
     }
     $("fileName").textContent=program.name;
-    document.title=program.name+" · Снятие материала";
+    document.title=program.name+" · Симулятор 3D";
     setupPanel();defaults();
     try {view=materialView($("scene"),$("coords"),$("scale"),program.setup);}
     catch(e){throw Error("Не удалось открыть WebGL. Проверьте аппаратное ускорение браузера. "+e.message);}
     $("parameters").oninput=markDirty;
-    $("parameters").onsubmit=e=>{e.preventDefault();compute();};
+    $("parameters").onsubmit=e=>{e.preventDefault();drawer(false);compute();};
     $("a4").onclick=()=>{
       $("width").value=210;$("height").value=297;
       $("originX").value=$("originY").value=0;
@@ -217,16 +367,24 @@
     $("fit").onclick=()=>setView($("topView").classList.contains("selected")?"top":"oblique");
     $("wood").onclick=()=>heat(false);$("heat").onclick=()=>heat(true);
     $("relief").onclick=()=>heat(false,true);
-    $("save").onclick=()=>view.save(program.name+"-"+shown+".png");
-    $("position").oninput=e=>{stop();seek(+e.target.value);};
-    $("line").onchange=e=>{stop();seek(+e.target.value);};
-    $("end").onclick=()=>{stop();seek(program.lines);};
+    $("save").onclick=()=>{stop();view.save(program.name+"-"+shown+".png");};
+    $("position").oninput=e=>seekTime(+e.target.value*duration);
+    $("line").onchange=e=>{seek(+e.target.value);e.target.blur();};
+    $("end").onclick=()=>seek(program.lines);
+    $("previous").onclick=()=>seekTime(entries.findLast(t=>t<clock-.05)??0);
+    $("next").onclick=()=>seekTime(entries.find(t=>t>clock+.001)??duration);
+    $("cinema").onclick=cinema;
     $("play").onclick=()=>{
-      if(playing) return stop();
-      playing=true;$("play").textContent="Ⅱ Пауза";
-      if(requested===program.lines && !midSegment)seek(0);
-      else schedule(false,+$("pace").value);
+      if(playing)return stop();
+      playing=true;
+      $("play").classList.add("playing");
+      $("play").title="Пауза (пробел)";
+      $("play").setAttribute("aria-label","Пауза");
+      lastTick=performance.now();
+      if(clock>=duration){target={line:0,clock:0};send();}
+      else timer=requestAnimationFrame(advance);
     };
+    document.addEventListener("visibilitychange",()=>{if(document.hidden)stop();});
     $("apply").disabled=false;
     compute();
   }

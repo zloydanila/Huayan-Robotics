@@ -324,8 +324,10 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
             if preview.suffix.lower() != ".html" or preview.exists():
                 raise ValueError("Нужен новый файл HTML для предпросмотра")
             snapshot = Path(tmp) / "preview.json"
-            snapshot.write_text(json.dumps(m.snapshot(), ensure_ascii=False), encoding="utf-8")
-            preview.write_text(page(file, snapshot), encoding="utf-8")
+            captured = m.snapshot()
+            captured["live"]["flange"] = list(m.pose)
+            snapshot.write_text(json.dumps(captured, ensure_ascii=False), encoding="utf-8")
+            preview.write_text(page(file, snapshot, period_ms=period_ms, lift_mm=lift), encoding="utf-8")
         m.command("run", lift=lift, period_ms=period_ms)
         if m._confirm:
             m.command("run", lift=lift, period_ms=period_ms)

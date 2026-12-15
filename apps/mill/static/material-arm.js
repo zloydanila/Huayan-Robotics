@@ -17,93 +17,80 @@ function materialPose(setup,pose) {
     if(!valid(q2,1) || !valid(q3,2)) continue;
     const radial=-a2*Math.sin(q2);
     const elbow=[radial*Math.cos(q1),radial*Math.sin(q1),d1+a2*Math.cos(q2)];
-    return {flange,wrist,elbow,shoulder:[0,0,d1],axis:[-Math.sin(q1),Math.cos(q1),0]};
+    // W = (Rz(q1) Ry(q3-q2))^T F. Decompose the spherical wrist as Z-Y-Z.
+    const C=Math.cos(q1),S=Math.sin(q1),c=Math.cos(q3-q2),s=Math.sin(q3-q2);
+    const row=(x,y,z)=>f[0].map((v,j)=>x*v+y*f[1][j]+z*f[2][j]);
+    const W=[row(C*c,S*c,-s),row(-S,C,0),row(C*s,S*s,c)];
+    const sin5=Math.hypot(W[0][2],W[1][2]);
+    const q4=sin5<1e-9?0:Math.atan2(W[1][2],W[0][2]);
+    const q5=Math.atan2(sin5,W[2][2]);
+    const q6=sin5<1e-9?Math.atan2(W[1][0],W[0][0]*Math.sign(W[2][2])):Math.atan2(W[2][1],-W[2][0]);
+    const q=[q1,q2,q3,q4,q5,q6];
+    if(q.some((a,i)=>!valid(a,i)))continue;
+    return {flange,wrist,elbow,shoulder:[0,0,d1],axis:[-S,C,0],joints:q.map(v=>v*180/Math.PI)};
   }
   return null;
 }
 if(typeof module!=="undefined") module.exports=materialPose;
 
 function materialArm(host,setup) {
-  const T=THREE, V=(...a)=>new T.Vector3(...a);
+  const T=THREE,V=(...a)=>new T.Vector3(...a), $=id=>document.getElementById(id);
   const renderer=new T.WebGLRenderer({antialias:true,alpha:true});
   host.appendChild(renderer.domElement);
-  const scene=new T.Scene(),camera=new T.OrthographicCamera(-1,1,1,-1,1,12000);
+  const scene=new T.Scene(),camera=new T.OrthographicCamera(-1,1,1,-1,1,16000);
   camera.up.set(0,0,1);
   const controls=new T.OrbitControls(camera,renderer.domElement);
-  controls.minZoom=.42;controls.maxZoom=24;controls.screenSpacePanning=true;
-  const axis=(mat,j)=>V(...mat.map(row=>row[j]));
-  const n=axis(setup.rotation,2),fz=axis(setup.flange,2);
-  const baseR=new T.Matrix4().makeBasis(axis(setup.rotation,0),axis(setup.rotation,1),n);
-  const direction=V(0,0,1);
-  function group(parent=scene){ const m=new T.Group();parent.add(m);return m; }
-  const moving=group(),assembly=group(moving),fixture=group();
-  fixture.setRotationFromMatrix(baseR);
-  // The mill uses a zero TCP with a fixed flange orientation. The extra bracket
-  // and spindle length are illustrative; translate the entire workpiece equally.
-  const spacer=fz.clone().multiplyScalar(68),offset=spacer.clone().addScaledVector(n,-186);
-  const white=0xe0e9f4, steel=0x9caec2, dark=0x26384e,black=0x112237,blue=0x218fa7,gold=0xf8a94b;
-  function tube(parent,r0,r1,lo,hi,color) {
-    const mesh=new T.Mesh(new T.CylinderGeometry(r1,r0,hi-lo,40),
-      new T.MeshStandardMaterial({color,roughness:.43,metalness:.22}));
-    mesh.position.z=(hi+lo)/2;mesh.rotation.x=Math.PI/2;parent.add(mesh);
-    return mesh;
-  }
-  function align(g,origin,dir){
-    g.position.copy(origin);
-    g.quaternion.setFromUnitVectors(direction,dir.clone().normalize());
-  }
-  function hub(rad){
-    const g=group(moving);
-    tube(g,rad,rad,-rad*.91,rad*.91,white);
-    for(const side of [0,Math.PI]){
-      const cap=group(g);cap.rotation.x=side;
-      tube(cap,rad,rad*.93,rad*.9,rad*.99,steel);
-      tube(cap,rad*.93,rad*.93,rad*.99,rad*1.04,dark);
-      tube(cap,rad*.78,rad*.78,rad*1.04,rad*1.08,blue);
-      tube(cap,rad*.57,rad*.55,rad*1.08,rad*1.11,black);
-      for(let j=0;j<8;j++){
-        const screw=tube(cap,rad*.04,rad*.04,rad*1.08,rad*1.1,white);
-        screw.position.set(rad*.66*Math.cos(j*Math.PI/4),rad*.66*Math.sin(j*Math.PI/4),rad*1.09);
-      }
+  controls.minZoom=.42;controls.maxZoom=50;controls.screenSpacePanning=true;
+  const rig=materialRig(scene,setup);
+  const axis=j=>V(...setup.rotation.map(r=>r[j]));
+  const gauges=setup.limits[0].map((_,i)=>{
+    const g=document.createElement("div");
+    g.innerHTML="<span>J"+(i+1)+"</span><b></b><i></i>";
+    $("joints").appendChild(g);
+    return g;
+  });
+  const path=new T.BufferGeometry(),pts=new Float32Array(360),rgb=new Float32Array(360);
+  path.setAttribute("position",new T.BufferAttribute(pts,3));
+  path.setAttribute("color",new T.BufferAttribute(rgb,3));
+  const trace=new T.Line(path,new T.LineBasicMaterial({vertexColors:true,transparent:true,opacity:.93,depthTest:false}));
+  trace.renderOrder=10;trace.frustumCulled=false;rig.fixture.add(trace);
+  $("trail").onclick=()=>{
+    trace.visible=!trace.visible;$("trail").setAttribute("aria-pressed",String(trace.visible));
+    schedule();
+  };
+  const dust=new T.BufferGeometry(),grains=new Float32Array(144);
+  dust.setAttribute("position",new T.BufferAttribute(grains,3));
+  const chips=new T.Points(dust,new T.PointsMaterial({color:0xffcd86,size:2.2,sizeAttenuation:false,transparent:true,opacity:.82}));
+  chips.frustumCulled=false;rig.fixture.add(chips);
+  function effects(f,config,playing) {
+    const {trail,pose}=f,dx=config.originX-config.width/2,dy=config.originY-config.height/2;
+    const shift=pose?.[1]?0:.1;
+    for(let i=0;i<trail.length;i+=3){
+      pts[i]=trail[i]+dx;pts[i+1]=trail[i+1]+dy;pts[i+2]=trail[i+2]+shift;
+      const t=1-i/trail.length;
+      rgb[i]=pose[1]?.13+.32*t:t;rgb[i+1]=.25+.64*t;rgb[i+2]=pose[1]?1:.1+.36*t;
     }
-    return g;
+    path.setDrawRange(0, f.elapsed>=f.duration?0:trail.length/3);
+    path.attributes.position.needsUpdate=path.attributes.color.needsUpdate=true;
+    chips.visible=!!(playing && pose && !pose[1] && f.speed>0 && f.cutting);
+    if(!chips.visible)return;
+    // Small local ballistic arcs. Gravity always points down in the robot base.
+    const grav=V(0,0,-9810).applyQuaternion(rig.fixture.quaternion.clone().invert());
+    for(let j=0;j<grains.length;j+=3){
+      const t=(f.elapsed+j*.01983)%.09,a=j*2.39996;
+      const p=V(pose[5]+dx,pose[6]+dy,pose[7]).addScaledVector(V(180*Math.cos(a),200*Math.sin(a),130+(j%17)*8),t);
+      p.addScaledVector(grav,t*t/2).toArray(grains,j);
+    }
+    dust.attributes.position.needsUpdate=true;
   }
-  function link(length,radius){
-    const g=group(moving);
-    tube(g,radius,radius*.84,12,length-12,white);
-    tube(g,radius*1.04,radius*1.04,72,93,dark);
-    tube(g,radius*1.04,radius*1.04,93,101,blue);
-    tube(g,radius*.9,radius*.9,length-110,length-99,steel);
-    tube(g,radius*.9,radius*.9,length-99,length-91,blue);
-    return g;
-  }
-  const [d1,a2,d4,d6]=setup.arm;
-  tube(scene,154,154,0,18,black);tube(scene,118,98,18,80,white);
-  tube(scene,98,98,80,98,dark);tube(scene,98,98,98,107,blue);
-  tube(scene,96,85,107,d1,white);
-  const shoulder=hub(96),elbow=hub(82),wrist=hub(62),upper=link(a2,69),lower=link(d4,58);
-  const end=group(moving);
-  tube(end,56,46,0,d6-30,white);tube(end,46,46,d6-30,d6-15,blue);
-  tube(end,46,46,d6-15,d6,black);tube(end,38,38,d6,d6+68,steel);
-  const spindle=group(assembly);
-  tube(spindle,1,5,0,28,gold);tube(spindle,10,19,28,47,steel);
-  tube(spindle,20,20,47,68,black);tube(spindle,31,34,68,165,dark);
-  tube(spindle,33,33,78,87,gold);tube(spindle,36,36,142,171,steel);
-  tube(spindle,35,35,171,203,dark);
-  const tip=new T.Mesh(new T.SphereGeometry(6,16,12),new T.MeshBasicMaterial({color:gold,depthTest:false}));
-  tip.renderOrder=5;spindle.add(tip);
-  const grid=new T.GridHelper(3100,31,0x597389,0x3f5367);
-  grid.rotation.x=Math.PI/2;grid.material.transparent=true;grid.material.opacity=.48;scene.add(grid);
-  const light=new T.DirectionalLight(0xfffaf0,1.08);light.position.set(-600,-580,1700);
-  const fill=new T.DirectionalLight(0xa6c8ff,.60);fill.position.set(600,1500,1000);
-  scene.add(new T.HemisphereLight(0xf5faff,0x879dbc,.96),light,fill);
-  let board,cfg,span=1750,pending;
+  let board,cfg,span=1750,pending,mode="robotFit",lastTip,orbitFrame,orbitAt,viewDirection;
+  const buttons=["robotFit","toolCam","orbit"];
   function draw(){
-    if(!board || !host.clientWidth) return;
+    if(!board||!host.clientWidth||!host.clientHeight)return;
     const slope=board.material.uniforms.slope.value;
-    const eye=camera.position.clone().sub(controls.target).applyQuaternion(fixture.quaternion.clone().invert());
+    const eye=camera.position.clone().sub(controls.target).applyQuaternion(rig.fixture.quaternion.clone().invert());
     slope.set(eye.x/Math.max(1,eye.z),eye.y/Math.max(1,eye.z));
-    board.material.uniforms.pixel.value=2*camera.top/(camera.zoom*host.clientHeight);
+    board.material.uniforms.pixel.value=2*camera.top/(camera.zoom*host.clientHeight*renderer.getPixelRatio());
     renderer.render(scene,camera);
   }
   function schedule(){if(!pending)pending=requestAnimationFrame(()=>{pending=0;draw();});}
@@ -111,51 +98,87 @@ function materialArm(host,setup) {
     const w=host.clientWidth,h=host.clientHeight;
     if(!w||!h)return;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,2));renderer.setSize(w,h);
-    camera.top=Math.max(span,span*.86*h/w)/2;camera.bottom=-camera.top;
+    camera.top=Math.max(span*Math.max(1,(h-145>0?h/(h-145)*.79:1)),span*.94*h/w)/2;camera.bottom=-camera.top;
     camera.right=camera.top*w/h;camera.left=-camera.right;
     camera.updateProjectionMatrix();schedule();
   }
-  function fit(){
-    const c=fixture.position.clone();
-    const radial=V(c.x,c.y,0).normalize(),side=V(radial.y,-radial.x,0);
-    const look=side.multiplyScalar(1.25).addScaledVector(radial,-1.62).add(V(0,0,.62));
-    controls.target.set(c.x*.43,c.y*.43,Math.max(610,c.z*.58));
-    camera.position.copy(controls.target).addScaledVector(look,1500);
-    span=Math.max(1520,c.z+cfg.height*.6+360,Math.hypot(c.x,c.y)+cfg.width+450);
-    camera.zoom=1;resize();controls.update();
+  function cameras(active){
+    mode=active;
+    $("robotViewport").classList.toggle("closeup",mode==="toolCam");
+    for(const id of buttons)$(id).classList.toggle("selected",id===mode);
+    cancelAnimationFrame(orbitFrame);
   }
-  function setData(frame,config,stock){
+  function orbit(t){
+    if(mode!=="orbit")return;
+    if(host.clientWidth && !document.hidden){
+      const offset=viewDirection.clone().applyAxisAngle(V(0,0,1),(t-orbitAt)*.00019);
+      camera.position.copy(controls.target).addScaledVector(offset,2500);
+      controls.update();schedule();
+    }
+    orbitFrame=requestAnimationFrame(orbit);
+  }
+  function fit(active="robotFit"){
+    if(!cfg)return;
+    cameras(active);
+    const c=rig.fixture.position.clone();
+    const radial=V(c.x,c.y,0).normalize(),side=V(-radial.y,radial.x,0);
+    viewDirection=side.multiplyScalar(1.34).addScaledVector(radial,-.75).add(V(0,0,.49)).normalize();
+    const height=Math.max(1020,c.z+cfg.height*.55+50);
+    controls.target.set(c.x*.45,c.y*.46,height*.41);
+    span=Math.max(height*1.48, Math.hypot(c.x,c.y)+cfg.width+475);
+    if(active==="toolCam"){
+      controls.target.copy(rig.spindle.position).addScaledVector(rig.n,30);
+      viewDirection=rig.n.clone().multiplyScalar(.76).addScaledVector(axis(0),-1.3).addScaledVector(axis(1),.43).normalize();
+      span=156;
+    }
+    camera.position.copy(controls.target).addScaledVector(viewDirection,2500);
+    camera.zoom=1;resize();controls.update();
+    if(active==="orbit"){
+      orbitAt=performance.now();
+      orbitFrame=requestAnimationFrame(orbit);
+    }
+  }
+  for(const id of buttons)$(id).onclick=()=>fit(id);
+  controls.addEventListener("start",()=>{if(mode==="orbit")cameras("");});
+  function setData(frame,config,stock,playing=false){
     const reset=!cfg || board.geometry!==stock.geometry;
     cfg=config;
-    if(!board) {
-      // Both renderers see the same tessellation and carved texture.
+    if(!board){
       const material=stock.material.clone();
-      material.uniforms.field.value=null;
       board=new T.Mesh(stock.geometry,material);
-      fixture.add(board);
+      rig.fixture.add(board);
     }
     board.geometry=stock.geometry;
     for(const k of ["extent","pitch","field","ceiling","heat","relief","lowZ","highZ"])
       board.material.uniforms[k].value=stock.material.uniforms[k].value;
-    const [ox,oy]=setup.zero;
-    fixture.position.set(cfg.width/2-cfg.originX+ox,cfg.height/2-cfg.originY+oy,0)
-      .applyMatrix4(baseR).add(V(...setup.ucs.slice(0,3))).add(offset);
     board.position.copy(stock.position);
-    if(reset) fit();
-    const pose=frame.pose && materialPose(setup,frame.pose);
-    moving.visible=!!pose;
-    if(pose){
-      const s=V(...pose.shoulder),e=V(...pose.elbow),w=V(...pose.wrist),a=V(...pose.axis);
-      const fore=w.clone().sub(e);
-      align(shoulder,s,a);align(elbow,e,a);align(upper,s,e.clone().sub(s));align(lower,e,fore);
-      const wristAxis=fore.clone().cross(fz);
-      align(wrist,w,wristAxis.lengthSq()<1e-8?a:wristAxis);align(end,w,fz);
-      align(spindle,V(...pose.flange).add(offset),n);
-      tip.material.color.setHex(frame.pose[1]?0x45cfff:0xff773f);
+    const p=frame.pose && materialPose(setup,frame.pose);
+    if(p){
+      const [,,,,,x,y,z]=frame.pose;
+      board.material.uniforms.contact.value.set(x+cfg.originX-cfg.width/2,y+cfg.originY-cfg.height/2,
+        Math.exp(-Math.max(0,z)/9));
+    }else board.material.uniforms.contact.value.z=-1;
+    rig.update(p,cfg,frame);
+    for(let j=0;j<6;j++){
+      const g=gauges[j],q=p?.joints[j]||0,[lo,hi]=setup.limits.map(l=>l[j]);
+      g.querySelector("b").textContent=p?q.toFixed(1).replace(".",",")+"°":"—";
+      const val=Math.max(-50,Math.min(50,q/(hi-lo)*100));
+      g.style.setProperty("--loc",Math.min(50,50+val)+"%");
+      g.style.setProperty("--width",Math.abs(val)+"%");
+      g.classList.toggle("near",Math.min(hi-q,q-lo)<10);
     }
+    if(!p && mode==="toolCam")fit();
+    if(reset) fit();
+    else if(mode==="toolCam" && lastTip && p){
+      const delta=rig.spindle.position.clone().sub(lastTip);
+      camera.position.add(delta);controls.target.add(delta);controls.update();
+    }
+    lastTip=p?rig.spindle.position.clone():null;
+    $("toolCam").disabled=!p;
+    effects(frame,cfg,playing);
     schedule();
-    return !!pose;
+    return !!p;
   }
   controls.addEventListener("change",schedule);new ResizeObserver(resize).observe(host);
-  return {setData,fit,draw,canvas:renderer.domElement};
+  return {setData,fit,draw,canvas:renderer.domElement,freeze:()=>{chips.visible=false;schedule();}};
 }

@@ -74,7 +74,13 @@ class Cycle(unittest.TestCase):
         self.assertEqual(transitions["plunges"]["n"], 1)
         self.assertGreater(transitions["turns"]["max"], 0)
         self.assertEqual(len(result["pauses"]), 1)
-        self.assertIn('"mode":"scan","surface":{"kind":"grid"', preview.read_text(encoding="utf-8"))
+        import json
+        html = preview.read_text(encoding="utf-8")
+        self.assertIn('"mode":"scan","surface":{"kind":"grid"', html)
+        data = json.loads(html.split('id="program-data" type="application/json">')[1].split('</script>')[0])
+        plan = data["playback"]
+        self.assertEqual(plan["count"], result["samples"] - len(result["starts"]) + 1)
+        self.assertAlmostEqual((plan["count"]-1)*plan["period"]/1000, result["plan_s"])
 
     def test_corrupted_filtered_angle_is_rejected_before_first_packet(self):
         take = servo.JointFilter.take

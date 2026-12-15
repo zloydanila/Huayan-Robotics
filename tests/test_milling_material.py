@@ -132,15 +132,18 @@ class Material(unittest.TestCase):
         const arm=require('./material-arm.js'),surf=require('./material-surface.js');
         console.log(JSON.stringify(JSON.parse(require('fs').readFileSync(0,'utf8')).map(c=>{
           const p=arm(c.view,c.pose);
-          return [surf(c.view).height(c.pose[5],c.pose[6]),[p.elbow,p.wrist,p.flange]];
+          return [surf(c.view).height(c.pose[5],c.pose[6]),[p.elbow,p.wrist,p.flange],p.joints];
         })));
         """
         result = subprocess.run(["node","-e",js],input=json.dumps(checks),text=True,capture_output=True,
                                 cwd=Path(__file__).resolve().parents[1]/"apps/mill/static",timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)
-        for case,(z,points) in zip(checks,json.loads(result.stdout),strict=True):
+        for case,(z,points,angles) in zip(checks,json.loads(result.stdout),strict=True):
             self.assertTrue(math.isclose(z,case["z"],abs_tol=1e-10))
             np.testing.assert_allclose(points,case["expect"],atol=1e-6)
+            solved = K.fk_T(angles)
+            np.testing.assert_allclose(solved[:3, 3], points[-1], atol=1e-6)
+            np.testing.assert_allclose(solved[:3, :3], case["view"]["flange"], atol=1e-8)
 
     def test_archive_uses_only_geometry_and_never_resets_saved_zero(self):
         from experiments.milling.material_preview import page
@@ -158,3 +161,44 @@ class Material(unittest.TestCase):
             self.assertIn('"zero":[0.0,0.0,0.0]',html)
             self.assertIn('"zero":[5,30,-2.35]',page(src,config))
             self.assertEqual(json.loads(config.read_text(encoding="utf-8-sig"))["machine"],state)
+
+    def test_servo_clock_and_tip_from_selected_period(self):
+        import base64
+        import numpy as np
+        state = dict(mode="servo", program="part.nc", fixed_rpy=[90, 0, 180],
+                     ucs=[660, 200, 760, 90, 0, -90], zero=[0, 0, 0],
+                     live={"flange": [640, 200, 760, 90, 0, 180]})
+        for dt in (10, 20):
+            plan = P.material_program("part.nc", PROGRAM, digest(PROGRAM), state, period_ms=dt)["playback"]
+            self.assertTrue(plan["liveStart"])
+            self.assertEqual(plan["period"], dt)
+            rows = np.frombuffer(base64.b64decode(plan["data"]), dtype="<i4").reshape((-1, 4))
+            self.assertEqual(len(rows), plan["count"])
+            np.testing.assert_array_equal(rows[0], [1, 0, 0, 200000])
+            np.testing.assert_allclose(rows[-1, 1:]/10000, [15, 5, 5], atol=.0002)
+            self.assertAlmostEqual(rows[:, 3].min()/10000, -.32165, places=3)
+            if dt == 10:
+                fast = plan["data"]
+            else:
+                self.assertEqual(fast, plan["data"])
+        with self.assertRaises(P.ProgramError):
+            P.material_program("part.nc", PROGRAM, digest(PROGRAM), state, period_ms=8, lift_mm=10)
+        air = P.material_program("part.nc", PROGRAM, digest(PROGRAM), state, lift_mm=10)["playback"]
+        self.assertEqual(air["lift"], 10)
+        self.assertGreater(np.frombuffer(base64.b64decode(air["data"]), dtype="<i4")[3::4].min(), 0)
+
+    def test_servo_refusal_still_exposes_unsafe_g0_in_source(self):
+        text = PROGRAM.replace("G2 X15 Y5 I-5 J0", "G0 X16 Y5")
+        d = P.material_program("part.nc", text, digest(text), {"mode": "servo"})
+        self.assertIsNone(d["playback"])
+        self.assertIn("G0", d["setup"]["notice"])
+        self.assertTrue(any(seg[1] and seg[4] < 0 and seg[2] != seg[5] for seg in d["segments"]))
+        self.assertIsNone(P.material_program("part.nc", PROGRAM, digest(PROGRAM))["playback"])
+
+    def test_offline_servo_snapshot_with_dwell(self):
+        text = PROGRAM.replace("G0 X15", "G4 P0.3\nG0 X15")
+        plan = P.material_program("part.nc", text, digest(text), dict(mode="servo", run={"servo": {
+            "period_ms": 20}}))["playback"]
+        self.assertEqual(plan["period"], 20)
+        self.assertFalse(plan["liveStart"])
+        self.assertGreater(plan["count"], 16)

@@ -100,3 +100,47 @@ assert.deepEqual(movie(8).pixels,finalPose.pixels);
 assert.equal(armPose({arm:[260,600,700,168],limits:[[-360,-135,-153],[360,135,153]],ucs:[3000,0,0],zero:[0,0,0],
    rotation:[[1,0,0],[0,1,0],[0,0,1]],flange:[[1,0,0],[0,1,0],[0,0,1]]},finalPose.pose),null);
 console.log("Material Z and playback OK");
+
+// The timeline uses seconds and preserves the stock while a dwell is in progress.
+function timeline(records,period=10) {
+  const values=records.flatMap(([line,rapid,...xyz])=>[line*2+rapid,...xyz.map(t=>Math.round(t*10000))]);
+  return {count:records.length,period,data:Buffer.from(new Int32Array(values).buffer).toString("base64")};
+}
+const movieData={lines:8,segments:[plunge,slot],
+  playback:timeline([[0,1,1,5,1],[1,0,1,5,-.5],[2,0,4,5,-.5],[2,0,4,5,-.5],
+    [3,0,5,5,-.5],[4,1,5,5,1],[5,1,9,5,1]])};
+const timed=makeModel(movieData,mill);
+const complete=timed(8);
+near(complete.duration,.06);
+assert.equal(complete.rapid,0);
+assert.equal(complete.entries.length,1);
+assert(complete.highlight.to>complete.highlight.from);
+near(timed(0,0,.015).pose[5],2.5);
+const beforeHold=timed(0,0,.02);
+const holding=timed(0,0,.025);
+near(holding.volume,beforeHold.volume);near(holding.speed,0);
+assert.deepEqual(complete.pixels,timed(8).pixels);
+const play=makeModel(movieData,mill);
+const pixels=play(0).pixels;
+for(const t of [.004,.01,.015,.05,.06]) {
+  const patch=play(0,0,t,true);
+  const [x,y,w,h]=patch.patch;
+  for(let j=0;j<h;j++) pixels.set(patch.pixels.subarray(j*w,(j+1)*w),(y+j)*patch.nx+x);
+}
+assert.deepEqual(pixels,complete.pixels);
+assert.equal(play(0,0,0,true).patch,undefined);
+assert.throws(()=>timed(0,0,NaN));
+assert.throws(()=>makeModel({...movieData,playback:{...movieData.playback,count:2}},mill));
+const horizontal=makeModel({...movieData,playback:timeline([[0,1,1,5,-.5],[7,1,7,5,-.5]])},mill)(8);
+assert.equal(horizontal.rapid,7);assert.equal(horizontal.volume,0);
+const onSlope=makeModel({...cut,playback:timeline([[0,1,1,5,-.3],[4,0,9,5,.5]])},mill)(6);
+near(onSlope.peak,endFrame.peak);near(onSlope.volume,endFrame.volume);
+const simple=makeModel({lines:3,segments:[slot],rates:{2:3}},mill);
+near(simple(3).duration,2);near(simple(0,0,1).pose[5],3);
+const corners=[[0,1,1,1,0],[1,0,1,1,-1],[1,0,1,2,-1],[1,0,1,3,-1],[1,0,2,3,-1],[1,0,2,1,-1]];
+const multi=makeModel({...movieData,playback:timeline(corners)},mill);
+const swept=multi(8);
+multi(0);
+for(let i=1;i<=5;i++)multi(0,0,i/100);
+assert.deepEqual(multi(8).pixels,swept.pixels);
+console.log("Servo time, dwell, G0 hazard, Z and patch reconstruction OK");

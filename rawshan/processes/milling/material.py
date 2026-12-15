@@ -74,3 +74,81 @@ def setup(name, digest, machine, *, archive=False, ucs_zero=False):
         correction = Twist(*pts)
         data["surface"] = dict(kind="twist", **correction.to_dict())
     return data, correction
+
+
+def playback(prog, scene, correction, machine, period_ms, lift_mm=0.):
+    """Sample the same fixed-orientation ServoEsJ plan, with no controller or IK calls.
+
+    Each record is four little-endian int32s: (line * 2 + rapid), X, Y, Z.
+    XY are program coordinates, Z is already corrected in UCS. Quantize at 0.1 µm.
+    Collapse only shared endpoints between chunks, preserving explicit timed holds.
+    """
+    import base64
+    from rawshan.processes.milling import servo, stream
+
+    if period_ms not in (10, 20):
+        raise ValueError("Неверный период потока")
+    if not math.isfinite(lift_mm) or lift_mm < 0:
+        raise ValueError("Неверная высота прогона")
+    frame, zero = scene["ucs"], scene["zero"]
+    rpy = K.R_to_rpy(scene["flange"])
+    live = (machine.get("live") or {}).get("flange") if scene["measured"] else None
+    if live:
+        start = _vector(live, 6)
+        if not np.allclose(ucs.rot(*start[3:]), scene["flange"], atol=.005):
+            raise ValueError("Начальная ориентация отличается от рабочей")
+    else:
+        start = [*ucs.from_ucs(frame, [zero[0], zero[1], max(20., zero[2]+20.)]), *rpy]
+    lim = machine.get("limits") or {}
+    pct = machine.get("speed_pct", 100.)
+    cmds, pauses = stream.build(
+        prog, ucs=frame, zero=zero, rpy=rpy, tcp=(0., 0., 0.), current_tip=start[:3],
+        max_feed=lim.get("feed", stream.RUN_MAX_MM_S), rapid=lim.get("rapid", stream.RUN_RAPID_MM_S),
+        blend=lim.get("blend", stream.BLEND_MM), merge_tol=lim.get("merge", stream.MERGE_TOL_MM),
+        zcorr=correction, lift_mm=lift_mm)
+    dt = period_ms / 1000.
+    # Limit the size of the in-browser timeline independently of the execution limit.
+    budget = 1_000_000
+    minimum = sum(c.get("length", 0) / max(c.get("speed", 0), .001) for c in cmds)
+    if minimum > budget * servo.DT_S * pct / 100:
+        raise ValueError("Слишком длинная программа для покадрового просмотра")
+    stages = servo.chunks(cmds, pauses, start, lim.get("acc", stream.ACC_MM_S2), pct, playback_dt=dt)
+    count = 1 + round(sum(ch["seconds"] for ch in stages)/dt)
+    if count < 2 or count > budget:
+        raise ValueError("Длина плана вне диапазона просмотра")
+    tags = np.array([2*c["line"] + int(bool(c.get("rapid") or c.get("approach") or c.get("dwell_s")))
+                     for c in cmds], dtype="<i4")
+    packed = np.empty((count, 4), dtype="<i4")
+    packed[0] = (1, 0, 0, 0)
+    rot = np.array(scene["rotation"])
+    offset = np.array([*zero[:2], 0.])
+
+    def local(points):
+        xyz = np.rint(((points - frame[:3]) @ rot - offset) * 10000)
+        if not np.isfinite(xyz).all() or np.abs(xyz).max() > np.iinfo(np.int32).max:
+            raise ValueError("Вне диапазона 3D")
+        return xyz
+
+    packed[0, 1:] = local(np.array(start[:3]))
+    at = 1
+    for ch in stages:
+        samples = ch["poses"][:, :3]
+        n = round(ch["seconds"]/dt)
+        if len(samples) not in (n, n+1):
+            raise ValueError("Несогласованное время плана")
+        packed[at:at+n, 1:] = local(samples[-n:])
+        packed[at:at+n, 0] = tags[ch["cmd"][-n:]]
+        at += n
+    # The first sample of a vertical G0 withdrawal may still include the last
+    # fraction of a cutting chord. Only that mixed interval belongs to the cut.
+    # An actual sideways G0 (including one below the surface) stays a rapid.
+    retract = {m.line for m in prog.moves if m.kind == "rapid" and len(m.pts) == 2
+               and tuple(m.pts[0][:2]) == tuple(m.pts[1][:2]) and m.pts[1][2] > m.pts[0][2]}
+    rapid = packed[:, 0] & 1
+    edges = np.flatnonzero((rapid[1:] == 1) & (rapid[:-1] == 0)) + 1
+    for i in edges:
+        if ((packed[i, 0] >> 1) in retract and (packed[i, 3] < packed[i-1, 3]
+                or (packed[i, 1:3] != packed[i-1, 1:3]).any())):
+            packed[i, 0] = packed[i-1, 0]
+    return dict(period=period_ms, count=count, speed=pct, liveStart=bool(live), lift=lift_mm,
+                data=base64.b64encode(packed.tobytes()).decode("ascii"))
