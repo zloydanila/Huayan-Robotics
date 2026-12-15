@@ -417,6 +417,24 @@ def look_point(m, pose):
     return o + t * z if 50 < t < 600 else None
 
 
+def _look_diag(m, pose):
+    """Для сообщения: куда смотрит камера (угол к нормали UCS, расстояние по оси до плоскости)."""
+    try:
+        from rawshan.calib.to_base import calibration
+        cal = calibration()
+        if cal is None:
+            return "нет calib/hand_eye.json или color_depth.json"
+        T = np.eye(4)
+        T[:3, :3], T[:3, 3] = U.rot(*pose[3:6]), pose[:3]
+        cam = T @ np.asarray(cal[0], float) @ np.asarray(cal[1], float)
+        n = U.rot(*m.ucs[3:6])[:, 2]
+        den = float(n @ cam[:3, 2])
+        t = float(n @ (np.asarray(m.ucs[:3], float) - cam[:3, 3])) / den if abs(den) > 1e-9 else float("inf")
+        return f"угол к нормали {math.degrees(math.acos(min(1.0, abs(den)))):.0f}°, до плоскости {t:.0f} мм"
+    except Exception as exc:      # noqa: BLE001 -- только подсказка в тексте ошибки
+        return str(exc)
+
+
 def _axis_rot(a, deg):
     a = np.asarray(a, float) / np.linalg.norm(a)
     k = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
@@ -430,8 +448,8 @@ def tilt_pose(m, pose, deg=AUTO_TILT_DEG):
     TURN_TIP_CLEAR; из них -- с наибольшим наклоном, затем с кончиком дальше от детали."""
     P = look_point(m, pose)
     if P is None:
-        raise RuntimeError("Автонаклон: камера не смотрит на плоскость UCS или нет калибровки камеры. "
-                           "Наклоните камеру вручную на 10-15° и снимите кадр 0")
+        raise RuntimeError("Автонаклон: камера не смотрит на плоскость UCS или нет калибровки камеры "
+                           f"({_look_diag(m, pose)}). Наклоните камеру вручную на 10-15° и снимите кадр 0")
     Ru = U.rot(*m.ucs[3:6])
     tip = tip_flange()
     best = None
