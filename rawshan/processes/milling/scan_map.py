@@ -40,6 +40,9 @@ USABLE = 0.7               # для плана -- середина кадра (�
 MAX_FRAMES = 40
 TILT_MAX_DEG = 25.0        # наклон камеры к ориентации фрезы при скане
 MIN_DEPTH = 0.35           # доля пикселей с глубиной в кадре 0; меньше -- засвет (2026-12-15: при 20 % дыры у траектории)
+MAX_DEPTH_MM = 305.0       # глубина дальше -- не берётся: у Ferret с ~31 см ошибка растёт (2026-12-15: дальний
+                           # край наклонённого кадра на 310-325 мм давал ложный подъём до +5 мм)
+DEPTH_RANGE = (180.0, 290.0)   # медиана глубины кадра 0, мм: камера в этом диапазоне от детали
 MAX_ABS_Z = 30.0           # узлы дальше от плоскости UCS -- не деталь (стена, стол за краем)
 NODE_SPREAD = 1.2          # разброс высоты в узле внутри кадра (10-90 %), мм
 JUMP = 2.0                 # выброс: отличие узла от медианы 5x5, мм
@@ -64,7 +67,7 @@ def tip_flange():
 
 def sample_heights(shot, xs, ys, offset, maxz=MAX_ABS_Z):
     """Высоты кадра в узлах (оси UCS, мм) минус offset (вектор фланец->кончик). NaN -- нет данных."""
-    v, u = np.nonzero(shot.depth > 0)
+    v, u = np.nonzero((shot.depth > 0) & (shot.depth <= MAX_DEPTH_MM))
     nx, ny = len(xs), len(ys)
     out = np.full(nx * ny, np.nan)
     if not len(u):
@@ -88,7 +91,7 @@ def sample_heights(shot, xs, ys, offset, maxz=MAX_ABS_Z):
 
 def footprint(shot):
     """Что кадр видит на самой детали (без фона за ней): (lo, hi) в осях UCS, мм, или None."""
-    v, u = np.nonzero(shot.depth > 0)
+    v, u = np.nonzero((shot.depth > 0) & (shot.depth <= MAX_DEPTH_MM))
     if len(u) < 1000:
         return None
     pick = np.random.default_rng(0).choice(len(u), min(len(u), 20000), replace=False)
@@ -270,7 +273,13 @@ class ScanSurvey:
             fp = footprint(shot)
             if shot.blocked or fp is None or good < MIN_DEPTH:
                 raise RuntimeError(f"В кадре 0 мало глубины ({good:.0%}): засвет или далеко. Наклоните камеру на "
-                                   "10-15° и/или поставьте её в 240-280 мм от детали, снимите снова")
+                                   "10-15° и/или поставьте её в 220-280 мм от детали, снимите снова")
+            dist = float(np.median(shot.depth[shot.depth > 0]))
+            if not DEPTH_RANGE[0] <= dist <= DEPTH_RANGE[1]:
+                far = dist > DEPTH_RANGE[1]
+                raise RuntimeError(f"Камера {'далеко' if far else 'близко'}: до детали {dist:.0f} мм, нужно "
+                                   f"{DEPTH_RANGE[0]:.0f}-{DEPTH_RANGE[1]:.0f}. Сдвиньте руку по Z{'−' if far else '+'} "
+                                   f"детали на {abs(dist - 250):.0f} мм и снимите снова")
             self.fp, self.start_pose = fp, list(pose)
         H = np.full((len(self.ye), len(self.xe)), np.nan) if shot.blocked else \
             sample_heights(shot, self.xe, self.ye, self.offset)

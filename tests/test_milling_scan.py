@@ -223,6 +223,17 @@ class ScanTest(unittest.TestCase):
         np.testing.assert_allclose(self.arm.p, home, atol=1e-6)
         self.assertEqual(self.m.survey.views, 0)
 
+    def test_far_camera_is_refused_on_frame0(self):
+        self.go_start()
+        far = FakeShot(50, 40)
+        far.depth[:] = 320.0                     # 2026-12-15: 285-325 мм -- ложный подъём на краю кадра
+        self.cmd("mode", mode="scan")
+        with patch.object(surface_camera, "capture", return_value=far):
+            self.cmd("scan")
+            self.assertTrue(self.t.ticks(lambda: self.m.scanning is None, 3))
+        self.assertEqual(self.m.survey.views, 0)
+        self.assertIn("далеко", self.m.surface_notice)
+
     def test_needs_tip_calibration(self):
         with patch.object(SM, "tip_flange", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "milling_camera_tip"):
