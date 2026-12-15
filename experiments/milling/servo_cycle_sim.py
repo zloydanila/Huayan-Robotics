@@ -95,7 +95,12 @@ class ReplayArm(sim.SimArm):
         super().servo_begin(dt_s, lookahead_s)
 
 
-def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False):
+def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_ms=10):
+    # The panel downloads /mill/api/state. Older captures only contain its machine field.
+    state = state.get("machine", state)
+    if (len(state.get("points", [])) != 4 or any(p is None for p in state["points"])
+            or not (state.get("live") or {}).get("flange")):
+        raise ValueError("Для повтора нужны четыре касания UCS и поза фланца в снимке состояния")
     clock = Clock()
     with tempfile.TemporaryDirectory() as tmp, patch.object(paths, "MILLING_DIR", tmp), \
             patch.object(M, "time", clock), patch.object(sim, "time", clock):
@@ -135,7 +140,8 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False):
             if not m.check or m.check["unchecked"]:
                 raise RuntimeError("Неполная проверка")
             return dict(j6=m.check["j6"], digest=m.check["digest"], counts=m.check["counts"], worst=m.check["worst"],
-                        seed_j6=seed_j6, lift=lift, zero=m.zero)
+                        seed_j6=seed_j6, lift=lift, zero=m.zero, period_ms=period_ms,
+                        calls=m.check["calls"])
 
         result = teach_and_check()
         if auto_j6 and result["j6"].get("best"):
@@ -153,15 +159,15 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False):
                 raise RuntimeError("При повторе касаний модель не вышла на выбранный оборот J6")
         if result["worst"] == "bad":
             try:
-                m.command("run", lift=lift)
+                m.command("run", lift=lift, period_ms=period_ms)
             except RuntimeError as exc:
                 if "красные" in str(exc) and not arm.count and not m.job:
                     return dict(result, blocked=True)
                 raise
             raise AssertionError("Нет блокировки красной проверки")
-        m.command("run", lift=lift)
+        m.command("run", lift=lift, period_ms=period_ms)
         if m._confirm:
-            m.command("run", lift=lift)
+            m.command("run", lift=lift, period_ms=period_ms)
         job = m.job
         chunks = job["servo"]["chunks"]
         planned = sum(len(c["poses"]) for c in chunks)
@@ -193,7 +199,9 @@ if __name__ == "__main__":
     parser.add_argument("--state", required=True, type=Path, help="JSON machine snapshot with four contacts")
     parser.add_argument("--seed-j6", type=float, default=0.0, help="simulated IK seed only")
     parser.add_argument("--auto-j6", action="store_true", help="repeat setup on the selected simulated winding")
+    parser.add_argument("--period-ms", type=int, choices=(10, 20), default=10)
     parser.add_argument("--lift", type=float, default=0.0)
     args = parser.parse_args()
     snapshot = json.loads(args.state.read_text(encoding="utf-8-sig"))
-    print(json.dumps(replay(args.program, snapshot, args.seed_j6, args.lift, auto_j6=args.auto_j6), ensure_ascii=False))
+    print(json.dumps(replay(args.program, snapshot, args.seed_j6, args.lift, auto_j6=args.auto_j6,
+                            period_ms=args.period_ms), ensure_ascii=False))

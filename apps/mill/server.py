@@ -174,6 +174,8 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
             if not args or set(body) != set(args) or not required.issubset(args):
                 return _err(f"Неполные или некорректные параметры команды «{name}»")
         if name == "run":
+            if "period_ms" in args and args["period_ms"] not in (10, 20):
+                return _err("Период ServoEsJ должен быть 10 или 20 мс")
             line = args.get("from_line", 0)
             force = args.get("force", 0)
             if not 0 <= args["lift"] <= 100 or force not in (0, 1) or force and not args["lift"]:

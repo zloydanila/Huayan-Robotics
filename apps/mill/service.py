@@ -15,7 +15,7 @@ from rawshan.processes.milling.machine import Machine, COMMANDS
 
 log = logging.getLogger("rawshan.mill")
 TICK_S = 0.05               # такт 20 раз в секунду
-CHECK_TICK_S = 0.005        # пауза такта во время «Проверить»
+CHECK_TICK_S = 0.005        # пауза, пока есть расчёты проверки или потока
 HEARTBEAT_TIMEOUT_S = 2.0   # страница молчит дольше -- СТОП (если рука движется)
 
 # джог: «держу кнопку» -- страница повторяет jog каждые 100 мс, SpeedL сам остановит руку через JOG_WATCHDOG_S
@@ -115,7 +115,7 @@ class MillService:
             if self.status == "ready" and not self._stopping.is_set():
                 try:
                     self._watchdog()
-                    self.machine.tick()
+                    self.machine.tick(jogging=bool(self._jog_until or self._orient_fix))
                 except ElfinError as e:
                     self.msg(f"Ошибка робота: {e}", "error")
                     self._stop_after_error("ошибка робота")
@@ -125,8 +125,8 @@ class MillService:
                     if self.machine.guiding or self.machine.job is not None:   # программа не идёт дальше на сломанном такте
                         self._stop_after_error("внутренняя ошибка")
             self._update_snapshot()
-            # идёт «Проверить» -- почти без паузы: такт и так занят расчётами (machine.CHECK_TICK_BUDGET_S)
-            time.sleep(CHECK_TICK_S if self.machine._check_job is not None else TICK_S)
+            # IK already consumes a bounded time slice. Do not sleep another 50 ms with work pending.
+            time.sleep(CHECK_TICK_S if self.machine.calculation_pending else TICK_S)
         self._disconnect()
 
     def _stop_after_error(self, reason):

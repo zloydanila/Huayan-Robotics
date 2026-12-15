@@ -103,6 +103,147 @@ class Cycle(unittest.TestCase):
         self.assertIn("запас", self.messages[-1])
         self.assertIsNone(self.m.resume_at)
 
+    def test_service_cadence_keeps_up_with_five_ms_ik(self):
+        self.check_cadence(10, .005)
+
+    def test_explicit_slow_stream_handles_fifteen_ms_ik(self):
+        self.check_cadence(20, .015)
+
+    def test_full_transport_latency_with_slow_stream(self):
+        from apps.mill.service import CHECK_TICK_S, TICK_S
+        self.m.set_speed(20)
+        self.m.run(lift=10, period_ms=20)
+
+        def wrap(fn):
+            def delayed(*args, **kwargs):
+                self.clock.sleep(.012)
+                return fn(*args, **kwargs)
+            return delayed
+
+        for name in ("read_tcp_pose", "read_joint_pose", "inverse_kin", "servo_can_push",
+                     "servo_push", "servo_prepare", "servo_begin"):
+            setattr(self.arm, name, wrap(getattr(self.arm, name)))
+        for _ in range(5000):
+            self.clock.sleep(CHECK_TICK_S if self.m.calculation_pending else TICK_S)
+            self.m.tick()
+            if not self.m.job:
+                break
+        self.assertIn("Прогон в воздухе завершён", self.messages[-1])
+        self.assertIsNone(self.m.last_servo_error)
+        self.assertEqual(len(self.arm.starts), 6)
+
+    def test_period_change_requires_fresh_long_move_confirmation(self):
+        with patch.object(M, "LONG_MOVE_MM", 0):
+            self.m.command("run", lift=10, period_ms=10)
+            self.assertIsNone(self.m.job)
+            self.m.command("run", lift=10, period_ms=20)
+            self.assertIsNone(self.m.job)
+            self.m.command("run", lift=10, period_ms=20)
+            self.assertEqual(self.m.job["servo"]["dt"], .02)
+
+    def test_invalid_period_cannot_fall_back_to_another_speed(self):
+        with self.assertRaisesRegex(RuntimeError, "Период"):
+            self.m.command("run", lift=10, period_ms=5)
+        self.m.set_mode("queue")
+        with self.assertRaisesRegex(RuntimeError, "Период"):
+            self.m.command("run", lift=10, period_ms=20)
+        self.assertIsNone(self.m.job)
+
+    def test_slow_stream_also_rejects_insufficient_rate(self):
+        from apps.mill.service import CHECK_TICK_S
+        self.m.set_speed(5)
+        self.m.command("run", lift=10, period_ms=20)
+        original = self.arm.inverse_kin
+
+        def slow(*args):
+            self.clock.sleep(.024)
+            return original(*args)
+
+        self.arm.inverse_kin = slow
+        for _ in range(100):
+            self.clock.sleep(CHECK_TICK_S)
+            self.m.tick()
+            if not self.m.job:
+                break
+        self.assertIn("нужно больше 50", self.messages[-1])
+        self.assertEqual(self.m.last_servo_error["period_ms"], 20)
+        self.assertFalse(self.arm.starts)
+
+    def check_cadence(self, period_ms, delay):
+        from apps.mill.service import CHECK_TICK_S, TICK_S
+        self.m.command("run", lift=10, period_ms=period_ms)
+        self.assertEqual(self.m.snapshot()["run"]["servo"]["period_ms"], period_ms)
+        solve = self.arm.inverse_kin
+        reads = []
+        can_push = self.arm.servo_can_push
+
+        def delayed(*args):
+            self.clock.sleep(delay)
+            return solve(*args)
+
+        def poll(size):
+            reads.append(self.clock.now)
+            return can_push(size)
+
+        start = self.arm.servo_begin
+        def launch(dt, lookahead):
+            self.assertEqual(dt, period_ms / 1000)
+            start(dt, lookahead)
+        self.arm.servo_begin = launch
+        self.arm.inverse_kin, self.arm.servo_can_push = delayed, poll
+        for _ in range(1500):
+            self.clock.sleep(CHECK_TICK_S if self.m.calculation_pending else TICK_S)
+            self.m.tick()
+            if not self.m.job:
+                break
+        self.assertIn("Прогон в воздухе завершён", self.messages[-1])
+        self.assertIsNone(self.m.last_servo_error)
+        self.assertGreater(min(b-a for a, b in zip(reads, reads[1:])), .020)
+        self.assertFalse(self.m.calculation_pending)
+
+    def test_missing_last_batch_prevents_start(self):
+        self.m.run()
+        original = self.arm.servo_push
+        def drop(points):
+            original(points)
+            sv = self.m.job["servo"]
+            if self.arm.count >= min(100, len(sv["chunks"][0]["poses"])):
+                self.arm.transport.accepted -= 1
+        self.arm.servo_push = drop
+        self.until(lambda: not self.m.job)
+        self.assertFalse(self.arm.starts)
+        self.assertEqual(self.m.last_servo_error["phase"], "verify")
+        self.assertIn("ReadServoEsJState", self.m.last_servo_error["reason"])
+
+    def test_pending_push_expires_during_state_read(self):
+        self.m.run(lift=10)
+        poll = self.arm.servo_can_push
+        def delay(size):
+            ready = poll(size)
+            if self.m.job["servo"]["started"] is not None:
+                self.clock.sleep(3)
+            return ready
+        self.arm.servo_can_push = delay
+        self.until(lambda: not self.m.job)
+        self.assertIn("за время опроса", self.messages[-1])
+        self.assertEqual(self.m.last_servo_error["phase"], "ReadServoEsJState")
+        self.assertTrue(self.m.last_servo_error["started"])
+
+    def test_preflight_and_controller_errors_have_different_diagnostics(self):
+        self.m.check = None
+        with self.assertRaisesRegex(RuntimeError, "Проверить"):
+            self.m.command("run")
+        self.assertEqual(self.m.last_servo_error["phase"], "preflight")
+        self.m.start_check()
+        self.until(lambda: not self.m._check_job)
+        self.m.command("run")
+        with patch.object(self.arm, "servo_begin", side_effect=RuntimeError("StartServoEsJ failed: code=40014")):
+            self.until(lambda: not self.m.job)
+        err = self.m.snapshot()["last_servo_error"]
+        self.assertEqual((err["phase"], err["code"]), ("StartServoEsJ", 40014))
+        self.assertGreater(err["accepted"], 0)
+        self.assertIsNone(self.m.resume_at)
+
     def test_slow_inverse_kinematics_does_not_start_long_chunk(self):
         self.m.set_speed(5)
         self.m.run()
@@ -154,6 +295,10 @@ class Cycle(unittest.TestCase):
         self.arm.servo_push = reject
         self.until(lambda: not self.m.job)
         self.assertEqual(self.m.last_servo_error["first_index"], 25)
+        with self.assertRaisesRegex(RuntimeError, "Проверить"):
+            self.m.command("run")
+        self.assertEqual(self.m.last_servo_error["code"], 40072)
+        self.assertEqual(self.m.last_servo_error["phase"], "PushServoEsJ")
         self.assertEqual(self.arm.count, 25)
         self.assertFalse(self.arm.starts)
 

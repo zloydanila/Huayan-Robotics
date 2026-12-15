@@ -861,6 +861,21 @@ class MachineTest(unittest.TestCase):
         self.m.command("program", program="mid.nc")               # ноль в середине рисунка -- вручную
         self.assertFalse(self.m.ucs_targets()["ok"])
 
+    def test_ucs_j6_at_limit_is_reported_before_any_approach(self):
+        self.m.command("program", program="sq.nc")
+        self._wall_point1()
+        q = self.arm.read_joint_pose()
+        self.arm.read_joint_pose = lambda: (*q[:5], 357.)
+        self.m._j6_next = 0
+        self.m.tick()
+        self.assertTrue(self.m.snapshot()["j6_live"]["blocked"])
+        with self.assertRaisesRegex(RuntimeError, "запас 3.00°"):
+            self.m.command("ucs_goto", n=2)
+        self.assertIsNone(self.m.job)
+        self.assertFalse(self.arm.moves or self.arm.queued or self.arm.servo_log)
+        self.m.on_disconnect()
+        self.assertIsNone(self.m.snapshot()["j6_live"])
+
     def test_ucs_goto_corners_on_a_wall(self):
         self.m.command("program", program="sq.nc")
         with self.assertRaises(RuntimeError):

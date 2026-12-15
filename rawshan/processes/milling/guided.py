@@ -5,7 +5,7 @@ import time
 import numpy as np
 
 from rawshan.motion.arm_route import route_check
-from rawshan.processes.milling import check as C, ucs as U
+from rawshan.processes.milling import check as C, ucs as U, wrist
 from rawshan.processes.milling.surface import MAX_Z
 
 TRANSFER = 20.0       # relative to the taught plane, never inferred from unverified camera Z
@@ -152,6 +152,7 @@ class Guide:
         if m._parse()[1] != self.digest:
             raise RuntimeError("Программа изменилась. Пересоберите карту")
         pose = self._stationary(m)
+        wrist.require_start(m.arm.read_joint_pose(), m.limits, guided=True)
         self._begin(m, pose)
         self.last_seen = time.monotonic()
         self.owner = owner
@@ -204,6 +205,7 @@ class Guide:
         joints = m.arm.read_joint_pose()
         if len(joints) != 6 or not np.isfinite(joints).all():
             raise RuntimeError("Не удалось прочитать положение суставов")
+        wrist.require_start(joints, m.limits, guided=True)
         self.check = route_check(self.route, ik,
                                  pose, joints, m.limits, m.vmax, m.space,
                                  start_speed=self.route[0][1] if self.route else 1., step_mm=5.)

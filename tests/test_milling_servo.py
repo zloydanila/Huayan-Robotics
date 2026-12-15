@@ -58,6 +58,13 @@ class Servo(unittest.TestCase):
         self.assertGreaterEqual(len(hold["poses"]), 48)
         self.assertLess(float(np.ptp(hold["poses"], axis=0).max()), 1e-9)    # суставы стоят на месте
         self.assertAlmostEqual(hold["seconds"], 0.5, delta=0.02)
+        slow = SV.chunks(cmds, {}, (0.0, 0, 0, 180, 0, 0), 2500.0, 100, playback_dt=.02)
+        for i in (0, 2):
+            np.testing.assert_array_equal(slow[i]["poses"], ch[i]["poses"])
+            np.testing.assert_array_equal(slow[i]["cmd"], ch[i]["cmd"])
+            self.assertEqual(slow[i]["seconds"], 2 * ch[i]["seconds"])
+        self.assertEqual(slow[1]["seconds"], .5)
+        self.assertEqual(len(slow[1]["poses"]), 25)
         self.assertTrue(np.allclose(hold["poses"][0], before["poses"][-1]))   # пауза -- в точке стыка
         self.assertTrue(np.allclose(after["poses"][0], hold["poses"][0]))
         self.assertAlmostEqual(sum(c["seconds"] for c in ch), before["seconds"] + after["seconds"] + 0.5,

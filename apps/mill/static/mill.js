@@ -72,6 +72,7 @@
       args.expected = {program:m.program, digest:preview && preview.digest};
       if (cmd === "run") {
         args.expected.mode = m.mode;
+        if (m.mode === "servo") args.period_ms = +$("servo-period").value;
       }
     }
     if (cmd !== "jog_stop") cmdError("");
@@ -270,6 +271,13 @@
       v.map(function (d, i) { return "XYZ"[i] + " " + fx(10 * d, 2); }).join(", ") + " мм.";
   }
 
+  function servoNotice() {
+    if ((state.machine || {}).mode !== "servo") return "";
+    return $("servo-period").value === "20" ?
+      "ServoEsJ 20 мс. Все перемещения вдвое медленнее заданной скорости.\n" :
+      "ServoEsJ 10 мс. Скорость по ползунку.\n";
+  }
+
   $("b-air").addEventListener("click", function () {
     if (!$("lift").reportValidity()) return;
     var c = (state.machine || {}).check, lift = +$("lift").value;
@@ -285,7 +293,7 @@
     send("run", { lift: lift });
   });
   $("b-start").addEventListener("click", function () {
-    if (window.confirm(outward(state.machine || {}) + "\nСтарт резки: рука пойдёт по программе на детали.\nШпиндель включите, когда панель попросит (перед M3). " +
+    if (window.confirm(servoNotice() + outward(state.machine || {}) + "\nСтарт резки: рука пойдёт по программе на детали.\nШпиндель включите, когда панель попросит (перед M3). " +
         "Держите руку на «СТОП». Начать?")) send("run", { lift: 0 });
   });
 
@@ -296,7 +304,7 @@
     var lift = r && r.program === m.program ? +r.lift || 0 : 0, c = m.check;
     var txt = lift ? "Прогон в воздухе (+" + lift + " мм) со строки " + n : "Резка со строки " + n;
     var warning = lift && c && c.worst === "bad" ? "Проверка нашла красные точки (" + c.counts.bad + ").\n" : "";
-    if (!window.confirm(warning + txt + " программы «" + m.program + "».\nРука отойдёт по +Z детали и перейдёт к началу строки " + n +
+    if (!window.confirm(servoNotice() + warning + txt + " программы «" + m.program + "».\nРука отойдёт по +Z детали и перейдёт к началу строки " + n +
         " и спустится на подаче" + (lift ? "" : " (перед спуском попросит включить шпиндель)") +
         ", дальше — по программе.\nДержите руку на «СТОП». Начать?")) return;
     var kw = { lift: lift, from_line: n };
@@ -382,7 +390,9 @@
       (q.wrap ? ' · скачок угла' : ' · запас ' + degrees(q.margin)) + '</div>';
     if (best) {
       text += '<div class="wrist-alt"><b>Расчётный вариант · J6 ' + degrees(best.start) +
-        '</b><div>Запас по пути ' + degrees(best.margin) + ' · красных 0 · жёлтых ' + best.warnings + '</div></div>' +
+        '</b><div>Запас по пути ' + degrees(best.margin) +
+        (best.estimated ? ' · оценка, сверено с контроллером точек: ' + best.probes :
+          ' · красных 0 · жёлтых ' + best.warnings) + '</div></div>' +
         '<div>Только прогноз для другого исходного оборота. Рука осталась на месте. ' +
         'Не поворачивайте у детали. Зазоры оснастки и кабели не проверены. После смены положения снова нажмите «Проверить».</div>';
     } else if (j.status === "no_fit") {
@@ -415,6 +425,24 @@
     else if (chk) { rt.style.display = ""; rt.className = "rs-tag hd"; rt.textContent = "проверка " + chk.pct + "%"; }
     else if (s.jogging) { rt.style.display = ""; rt.className = "rs-tag hd"; rt.textContent = "джог"; }
     else rt.style.display = "none";
+
+    var j6 = m.j6_live, notice = $("j6-notice"), failure = m.last_servo_error;
+    notice.hidden = !ready || busy || !!chk || s.jogging || !j6 || !j6.warning;
+    if (!notice.hidden) {
+      notice.classList.toggle("blocked", j6.blocked);
+      notice.textContent = "J6 сейчас " + fx(j6.angle, 2) + "° · запас " + fx(j6.margin, 2) + "°. " +
+        (j6.blocked ? "Подвоз заблокирован. Минимальный запас 5°. " : "") +
+        "Для автообхода нужно от 10°. Проверьте исходную позу. Не поворачивайте J6 у детали.";
+    }
+    $("servo-error").hidden = !failure || !!run;
+    if (failure && !run) {
+      $("servo-reason").textContent = failure.time + " · " + failure.program + " · " + (failure.phase || "PushServoEsJ") +
+        (failure.period_ms ? " · " + failure.period_ms + " мс" : "") +
+        (failure.chunk ? " · участок " + failure.chunk : "") +
+        (failure.accepted != null ? " · принято " + failure.accepted : "") +
+        (failure.ik_per_s ? " · " + failure.ik_per_s + " точек/с" : "") +
+        " — " + (failure.reason || "код " + failure.code);
+    }
 
     // сообщения: новые сверху
     var msgs = s.messages || [];
@@ -490,7 +518,14 @@
     $("b-ccancel").style.display = chk ? "" : "none";
     var stale = m.check && (!same || m.check.digest !== preview.digest);
     var c = stale ? null : m.check, h = stale ? "Файл и проверка различаются. Откройте актуальную программу и проверьте заново." : "";
-    if (chk) h = '<div class="rs-muted">' + (chk.phase === "j6" ? "Проверяю другой оборот J6 для «" : "Проверяю «") + esc(chk.program) + "»… " + chk.pct + "%</div>" + bar(chk.pct);
+    if (chk) {
+      var checking = chk.phase === "j6_estimate" ? "Оцениваю другой оборот J6 для «" :
+        chk.phase === "j6" ? "Проверяю другой оборот J6 для «" : "Проверяю «";
+      var eta = chk.phase === "route" && chk.done && chk.elapsed >= 3 ?
+        " · осталось примерно " + Math.ceil(chk.elapsed * (chk.total - chk.done) / chk.done) + " с" : "";
+      h = '<div class="rs-muted">' + checking + esc(chk.program) + "»… " + chk.pct + "% · " +
+        chk.done + "/" + chk.total + eta + "</div>" + bar(chk.pct);
+    }
     else if (c && c.program === m.program) {
       var col = c.worst === "ok" ? C.green : c.worst === "warn" ? C.orange : C.red;
       h = '<div style="color:' + col + '">' + (c.worst === "ok" ? "Проверка: вся траектория в порядке ✓" :
@@ -530,9 +565,10 @@
         (run.prompt ? '<div style="color:' + C.orange + '">' + esc(run.prompt) + "</div>" : "");
       if (run.servo) {
         var sv = run.servo, phase = {ik:"расчёт углов", prefill:"заполнение буфера", running:"поток", pause:"пауза"};
-        rh += '<div class="rs-muted">ServoEsJ · участок ' + sv.chunk + "/" + sv.chunks + " · " +
+        rh += '<div class="rs-muted">ServoEsJ · ' + sv.period_ms + ' мс · участок ' + sv.chunk + "/" + sv.chunks + " · " +
           phase[sv.phase] + " · рассчитано " + sv.solved + ", принято " + sv.accepted + " из " + sv.points +
-          " точек. Прогресс движения оценочный.</div>";
+          " точек" + (sv.ik_per_s ? " · при подготовке " + sv.ik_per_s + " точек/с" : "") +
+          ". Прогресс движения оценочный.</div>";
       }
       if (view && same && run.line && run.line !== runLine) {
         runLine = run.line;
@@ -552,8 +588,14 @@
     // скорость и ограничения
     if (document.activeElement !== $("ovr") && m.speed_pct) { $("ovr").value = m.speed_pct; $("ovr-v").textContent = m.speed_pct + "%"; }
     segOn("mode-seg", "data-mode", m.mode || "queue");
-    $("mode-note").textContent = m.mode === "servo" ? "Поток — проба: первый раз прогоном в воздухе, рука на СТОП. " +
-      "Изменение скорости действует со следующего запуска, пауза = СТОП с продолжением со строки." : "";
+    $("queue-note").hidden = m.mode === "servo";
+    $("period-row").hidden = m.mode !== "servo";
+    $("servo-period").disabled = busy || !!pending.run;
+    if (run && run.servo) $("servo-period").value = String(run.servo.period_ms);
+    var slow = $("servo-period").value === "20";
+    $("mode-note").textContent = m.mode === "servo" ?
+      (slow ? "Те же точки, половинная скорость (" + fx(m.speed_pct / 2, 1) + "%). " : "") +
+      "Сначала проверьте в воздухе. Ползунок действует со следующего запуска. Пауза останавливает поток." : "";
     var lim = m.limits || {}, rng = m.limits_range;
     if (rng && JSON.stringify(rng) !== limRangeKey) {          // верх полей -- с учётом скорости контроллера
       limRangeKey = JSON.stringify(rng);

@@ -247,8 +247,11 @@ def check_entry(arm, pose, cmds, limits, vmax, space, stopped):
         route.append((c["to"], c["speed"], c["approach"]))
     if not route:
         return
+    from rawshan.processes.milling import wrist
+    joints = arm.read_joint_pose()
+    wrist.require_start(joints, limits)
     job = route_check(route, lambda p, seed: arm.inverse_kin(p, seed, (0.0,) * 6),
-                      pose, arm.read_joint_pose(), limits, vmax, space, start_speed=route[0][1])
+                      pose, joints, limits, vmax, space, start_speed=route[0][1])
     try:
         while not stopped():
             next(job)
@@ -257,6 +260,8 @@ def check_entry(arm, pose, cmds, limits, vmax, space, stopped):
         rep = result.value
     if rep["worst"] == "bad":
         reason = next(text for status, text in rep["issues"] if status == "bad")
+        if "J6 в " in reason:
+            reason += ". Ограничение на пути. Проверьте исходную позу. Не поворачивайте J6 у детали."
         raise RuntimeError(f"Подход недоступен. {reason}")
 
 

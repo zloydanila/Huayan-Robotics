@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rawshan · Фрезеровщик</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/mill/static/mill.css">
+<link rel="stylesheet" href="/mill/static/mill.css?v=servo2">
 </head>
 <body class="rs-ui">
 
@@ -21,10 +21,17 @@
   <button class="rs-b stop" data-cmd="stop">СТОП</button>
 </div>
 <div role="alert" id="cmd-error" class="rs-err" hidden></div>
+<div role="status" id="j6-notice" hidden></div>
 <div class="rs-body">
 
   <!-- ===== слева: сообщения, инструмент, UCS ===== -->
   <div class="rs-col" id="col-left">
+    <div class="rs-box" id="servo-error" hidden>
+      <div class="h">Последний отказ ServoEsJ</div>
+      <div class="in"><div id="servo-reason"></div>
+        <a class="rs-b small" href="/mill/api/state" download="mill_state.json">Скачать диагностику</a>
+      </div>
+    </div>
     <div class="rs-box"><div class="h">Сообщения</div>
       <div class="in log" id="log"></div></div>
 
@@ -299,11 +306,17 @@
     </div>
 
     <div class="rs-box" id="speed-box"><div class="h">Скорость и ускорение</div><div class="in">
-      <div class="rs-row" style="margin-top:0"><span class="rs-muted">Скорость, на ходу</span>
+      <div class="rs-row" style="margin-top:0"><span class="rs-muted">Скорость</span>
         <input type="range" id="ovr" min="1" max="100" value="30" style="flex:1"><b id="ovr-v">30%</b></div>
-      <div class="rs-muted">Ползунок меняет скорость контроллера (override) сразу, в том числе во время программы.</div>
-      <div class="rs-row"><span class="rs-muted" title="очередь: команды MoveL / MoveC, на коротких отрезках CAM рука почти встаёт на каждом стыке; поток: путь рассчитан заранее, суставы через каждые 10 мс (ServoEsJ) -- скорость не зависит от длины отрезков, углы не срезаются">Движение</span>
+      <div id="queue-note" class="rs-muted">Ползунок меняет скорость контроллера (override) сразу, в том числе во время программы.</div>
+      <div class="rs-row"><span class="rs-muted" title="очередь: команды MoveL / MoveC, на коротких отрезках CAM рука почти встаёт на каждом стыке; поток: путь рассчитан заранее, точки через каждые 10 или 20 мс (ServoEsJ)">Движение</span>
         <span class="rs-seg" id="mode-seg"><button data-mode="queue">Очередь MoveL</button><button data-mode="servo">Поток (проба)</button></span></div>
+      <label id="period-row" class="rs-row" hidden>Период потока
+        <select id="servo-period" class="rs-inp" autocomplete="off">
+          <option value="10">10 мс · 100 точек/с</option>
+          <option value="20">20 мс · 50 точек/с · ½ скорости</option>
+        </select>
+      </label>
       <div class="rs-muted" id="mode-note"></div>
       <table class="lim">
         <tr><td>Подача, не быстрее</td><td><input class="rs-inp num" id="lim-feed" type="number" min="1" max="100" step="1"></td><td class="rs-muted">мм/с</td>
@@ -326,6 +339,6 @@
 </div>
 
 <iframe title="Снятие материала в 3D" id="material-frame" hidden style="position:fixed;inset:auto 0 0;width:100%;border:0;z-index:8;height:calc(100% - 54px)"></iframe>
-<script src="/mill/static/mill.js?v=stock1"></script>
+<script src="/mill/static/mill.js?v=servo3"></script>
 </body>
 </html>

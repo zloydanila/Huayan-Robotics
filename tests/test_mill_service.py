@@ -202,11 +202,14 @@ class MillServiceTest(unittest.TestCase):
         commands = []
         self.svc.command = lambda *a, **kw: commands.append((a, kw))
         with TestClient(create_app(service=self.svc, pendant=False)) as client:
-            for body in ({}, {"lift": "10"}, {"lift": None}, {"lift": 10, "from_line": "bad"}):
+            for body in ({}, {"lift": "10"}, {"lift": None}, {"lift": 10, "from_line": "bad"},
+                         {"lift": 10, "period_ms": 5}, {"lift": 10, "period_ms": "20"}):
                 self.assertEqual(client.post("/mill/api/cmd/run", json=body).status_code, 400)
             self.assertFalse(commands)
             self.assertEqual(client.post("/mill/api/cmd/run", json={"lift": 10}).status_code, 200)
             self.assertEqual(commands, [(("run",), {"lift": 10})])
+            self.assertEqual(client.post("/mill/api/cmd/run", json={"lift": 10, "period_ms": 20}).status_code, 200)
+            self.assertEqual(commands[-1], (("run",), {"lift": 10, "period_ms": 20}))
 
     def test_duplicate_run_does_not_confirm_a_long_move(self):
         import threading

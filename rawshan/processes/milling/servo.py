@@ -150,9 +150,13 @@ def sample(P, v, feed, acc, dt=DT_S, *, available=MAX_SAMPLES):
     return pos, seg, frac, ticks * dt
 
 
-def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S):
+def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S, *, playback_dt=None):
     """Весь запуск -> куски между остановками: [dict(poses (M, 6) фланца, cmd (M,) индекс команды каждой точки,
     seconds, pause_k -- индекс команды, перед которой этот кусок начинается с просьбы (или None))]."""
+    # Keep the original spatial sampling even in slow playback. Holds use wall time.
+    playback_dt = dt if playback_dt is None else playback_dt
+    if not math.isfinite(playback_dt) or playback_dt < dt:
+        raise RuntimeError("Некорректный период воспроизведения ServoEsJ")
     P, R, F, K = polyline(cmds, start_pose)
     if len(P) < 2:
         return []
@@ -172,7 +176,8 @@ def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S):
             return
         p, f, r = P[start:end + 1], F[start:end], R[start:end + 1]
         v = speeds(p, f, acc)
-        pos, seg, frac, total = sample(p, v, f, acc, dt, available=remaining)
+        pos, seg, frac, _ = sample(p, v, f, acc, dt, available=remaining)
+        total = (len(pos) - 1) * playback_dt
         poses = np.empty((len(pos), 6))
         poses[:, :3] = pos
         for lo in range(0, len(pos), SAMPLE_BLOCK):
@@ -184,10 +189,10 @@ def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S):
 
     def hold(k, seconds):
         nonlocal pause_k, remaining
-        n = _ticks(float(seconds), dt, remaining)
+        n = _ticks(float(seconds), playback_dt, remaining)
         poses = np.empty((n, 6))
         poses[:, :3], poses[:, 3:] = P[start], R[start]
-        out.append(dict(poses=poses, cmd=np.full(n, k), seconds=n * dt, pause_k=pause_k))
+        out.append(dict(poses=poses, cmd=np.full(n, k), seconds=n * playback_dt, pause_k=pause_k))
         pause_k, remaining = None, remaining - n
 
     for k, c in enumerate(cmds):

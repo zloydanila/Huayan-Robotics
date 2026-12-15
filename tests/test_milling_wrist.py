@@ -14,9 +14,9 @@ LIMITS = ((-360,)*6, (360,)*6)
 POSE = (0, 0, 0, 180, 0, 0)
 
 
-def analyse(j6, ik, limits=LIMITS):
+def analyse(j6, ik, limits=LIMITS, length=30):
     progress = {"phase": "route"}
-    route = [((30, *POSE[1:]), 10, "test")]
+    route = [((length, *POSE[1:]), 10, "test")]
     job = wrist.check(route, ik, POSE, (0, 0, 0, 0, 60, j6), limits,
                       None, None, 10, 5, progress)
     try:
@@ -39,6 +39,27 @@ class WristTest(unittest.TestCase):
             self.assertEqual(rep["j6"]["best"]["shift"], -sign*360)
             self.assertEqual(rep["j6"]["best"]["margin"], 353)
             self.assertEqual(rep["calls"], 14)
+
+    def test_large_program_probes_alternative_without_changing_current_report(self):
+        calls = []
+        def ik(p, q):
+            calls.append((p[0], q[5]))
+            return q
+        rep = analyse(357, ik, length=40000)
+        self.assertEqual(rep["calls"], len(calls))
+        self.assertEqual(len([v for x, v in calls if v == 357]), 8001)
+        self.assertLess(rep["calls"], 8070)
+        self.assertEqual(rep["worst"], "bad")
+        self.assertTrue(rep["j6"]["best"]["estimated"])
+        self.assertEqual(rep["j6"]["best"]["probes"], len(calls)-8001)
+        self.assertEqual(calls[-1], (40000, -3))
+
+    def test_probe_mismatch_does_not_suggest_rotation(self):
+        def ik(p, q):
+            return (*q[:5], 357) if p[0] == 640 else q
+        rep = analyse(357, ik, length=1000)
+        self.assertNotIn("best", rep["j6"])
+        self.assertEqual(rep["worst"], "bad")
 
     def test_no_extra_check_with_adequate_clearance(self):
         rep = analyse(30, lambda p, q: q)
@@ -102,7 +123,8 @@ class WristTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp, "job.nc")
             file.write_text(PROGRAM, encoding="utf-8")
-            result = replay(file, state, -355, log=lambda text: None, auto_j6=True)
+            result = replay(file, {"machine": state}, -355, log=lambda text: None, auto_j6=True)
+            self.assertGreater(result["original"]["calls"], result["calls"])
             self.assertEqual(result["original"]["worst"], "bad")
             self.assertEqual(result["original"]["j6"]["best"]["shift"], 360)
             self.assertEqual(result["worst"], "ok")

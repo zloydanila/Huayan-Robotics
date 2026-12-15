@@ -3,7 +3,7 @@ import math
 
 import numpy as np
 
-from rawshan.processes.milling import check as C, ucs as U
+from rawshan.processes.milling import check as C, ucs as U, wrist
 from rawshan.processes.milling.guided import Guide, TRANSFER, WAIT_Z, itinerary
 from rawshan.processes.milling.surface import MAX_Z, Survey
 
@@ -22,6 +22,7 @@ class SetupGuide(Guide):
         self.clearance = float(clearance)
         self.size = size
         pose = self._initial_pose(m)
+        wrist.require_start(m.arm.read_joint_pose(), m.limits, guided=True)
         self.axes = m._part_axes(pose)
         rot = self.axes["rot"]
         z = rot[:, 2]

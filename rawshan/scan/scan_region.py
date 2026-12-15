@@ -135,6 +135,8 @@ def _rot_matrix(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
 def rotation_diff_deg(pose_a, pose_b) -> float:
     """Angle (deg) of the rotation between two TCP poses [X, Y, Z, Rx, Ry, Rz] --
     one number, independent of which Euler triple the controller happened to report."""
+    if tuple(pose_a[3:6]) == tuple(pose_b[3:6]):
+        return 0.0
     r = _rot_matrix(*pose_a[3:6]).T @ _rot_matrix(*pose_b[3:6])
     return math.degrees(math.acos(max(-1.0, min(1.0, (np.trace(r) - 1.0) / 2.0))))
 
@@ -277,6 +279,8 @@ def _lerp_pose(a, b, t: float) -> Tuple[float, ...]:
     (2026-12-03, milling a vertical part, Ry -82): Rx / Rz swing by tens of degrees for a tiny real turn and
     the check saw a "sharp J4 turn" the arm never makes. Same orientation -> a's angles unchanged."""
     out = [a[i] + (b[i] - a[i]) * t for i in range(3)]
+    if tuple(a[3:6]) == tuple(b[3:6]):
+        return tuple(out + [float(v) for v in a[3:6]])
     ra, rb = _rot_matrix(*a[3:6]), _rot_matrix(*b[3:6])
     rel = ra.T @ rb
     ang = math.acos(max(-1.0, min(1.0, (np.trace(rel) - 1.0) / 2.0)))

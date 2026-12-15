@@ -35,7 +35,7 @@ from rawshan.processes.milling import twist as T
 from rawshan.processes.milling.surface import Survey
 from rawshan.processes.milling.guided import Guide
 from rawshan.processes.milling.setup_walk import SetupGuide
-from rawshan.processes.milling import ucs as U
+from rawshan.processes.milling import ucs as U, wrist
 
 CHECK_CALLS_PER_TICK = 400          # расчётов кинематики за такт -- не больше, и не дольше CHECK_TICK_BUDGET_S
 CHECK_TICK_BUDGET_S = 0.08           # (было 20 за такт + пауза 50 мс: ~210 в секунду, TEST_RELIEF2 -- 2,5 мин;
@@ -79,7 +79,7 @@ COMMANDS = {
     "program": {"program"},
     "check": set(),
     "check_cancel": set(),
-    "run": {"lift", "force", "from_line"},  # lift > 0: прогон в воздухе, вся программа выше на столько мм;
+    "run": {"lift", "force", "from_line", "period_ms"},  # lift > 0: прогон в воздухе, вся программа выше на столько мм;
                                     # force=1 -- прогон в воздухе несмотря на красные точки проверки;
                                     # from_line > 0 -- продолжить со строки (подъём, подход, дальше по программе)
     "pause": set(),
@@ -187,6 +187,8 @@ class Machine:
         self.zero = [0.0, 0.0, 0.0]       # ноль программы в UCS
         self.program = ""
         self.last_servo_error = None
+        self.j6_live = None
+        self._j6_next = 0.
         self.check = None                 # отчёт последней проверки
         self._check_job = None            # идущая проверка
         self.job = None                   # идущая программа (очередь команд)
@@ -219,6 +221,8 @@ class Machine:
             self.lin_vmax = None
 
     def on_disconnect(self):
+        self.j6_live = None
+        self._j6_next = 0.
         self.part_axes = None
         self._drop_map()
         self.job = None
@@ -331,6 +335,14 @@ class Machine:
             self.surface_notice = ""
             self._changed()
             return
+        if name == "run" and self.job is None and self._store.get("mode") == "servo":
+            try:
+                return self.run(**kw)
+            except (RuntimeError, ValueError) as exc:
+                # A second click after an abort must not erase the failed controller operation.
+                if not self.last_servo_error or self.last_servo_error.get("phase") == "preflight":
+                    self._servo_failure(str(exc))
+                raise
         return getattr(self, {"program": "open_program", "speed": "set_speed", "mode": "set_mode",
                               "check": "start_check", "limits": "set_limits",
                               "tool_axis": "set_tool_axis"}.get(name, name))(**kw)
@@ -773,6 +785,7 @@ class Machine:
             return
         arm = self.arm
         seed = list(arm.read_joint_pose()) if hasattr(arm, "read_joint_pose") else [0.0] * 6
+        wrist.require_start(seed, self.limits)
         if hasattr(arm, "inverse_kin"):
             for c in cmds:
                 q = arm.inverse_kin(c["to"], seed, self._tcp())
@@ -1110,7 +1123,6 @@ class Machine:
             C.require_cut_area(prog, self.zero, self.twist)
 
     def start_check(self):
-        from rawshan.processes.milling import wrist
         if self.ucs is None:
             raise RuntimeError("сначала задайте UCS детали")
         if not self.program:
@@ -1176,10 +1188,11 @@ class Machine:
         text = {"ok": "все точки в порядке", "warn": f"жёлтых {counts['warn']} (близко к пределу)",
                 "bad": f"красных {counts['bad']}, жёлтых {counts['warn']} -- запускать нельзя"}[rep["worst"]]
         self.msg(f"Проверка «{j['program']}»: {text}", "info" if rep["worst"] == "ok" else "warn")
-        wrist = rep.get("j6") or {}
-        if wrist.get("best"):
-            self.msg(f"J6: найден другой оборот с запасом {wrist['best']['margin']:.1f}° по пути. "
-                     "Только расчёт. Положение руки и допуск не изменены", "warn")
+        best = (rep.get("j6") or {}).get("best")
+        if best:
+            kind = "выборочная оценка" if best.get("estimated") else "расчёт"
+            self.msg(f"J6: {kind} другого оборота, запас {best['margin']:.1f}° по пути. "
+                     "Положение руки и допуск не изменены", "warn")
         for st, t in rep["issues"][:5]:
             self.msg(("Красное: " if st == "bad" else "Жёлтое: ") + t, "warn")
 
@@ -1198,7 +1211,11 @@ class Machine:
         self._confirm = None
         return True
 
-    def run(self, lift=0.0, force=0, from_line=0):
+    def run(self, lift=0.0, force=0, from_line=0, period_ms=None):
+        servo = self._store.get("mode") == "servo"
+        if period_ms is not None and (not servo or period_ms not in (10, 20)):
+            raise RuntimeError("Период 10 или 20 мс доступен только для ServoEsJ")
+        dt = SV.DT_S if period_ms is None else period_ms / 1000.
         lift = float(lift)
         line_number = float(from_line)
         if not line_number.is_integer() or line_number < 0:
@@ -1255,15 +1272,14 @@ class Machine:
             raise RuntimeError("в программе нет перемещений")
         far = max((c["to"] for c in cmds[:3] if c.get("approach")),
                   key=lambda p: math.dist(p[:3], pose[:3]), default=cmds[0]["to"])
-        action = (digest, lift, force, from_line, self._store.get("mode"))
+        action = (digest, lift, force, from_line, self._store.get("mode"), dt)
         if not self._long_move_ok(far, "к началу программы", action):
             return
         C.check_entry(arm, pose, cmds, self.limits, self.vmax, self.space, self.stop_requested)
-        servo = self._store.get("mode") == "servo"
         if servo:
             if not all(hasattr(arm, name) for name in ("servo_prepare", "servo_begin", "servo_can_push", "servo_push")):
                 raise RuntimeError("эта рука не умеет поток (ServoEsJ) -- режим «очередь»")
-            chunks = SV.chunks(cmds, pauses, pose, lim["acc"], self._speed_pct)
+            chunks = SV.chunks(cmds, pauses, pose, lim["acc"], self._speed_pct, playback_dt=dt)
             if not chunks:
                 raise RuntimeError("в программе нет перемещений")
         arm.stop()
@@ -1284,7 +1300,7 @@ class Machine:
                         prompt="", program=self.program, lift=lift, from_line=from_line,
                         plan=None if servo else _plan_times(cmds, lim["acc"]), t_move=0.0, t_tick=time.monotonic())
         if servo:
-            self.job["servo"] = dict(chunks=chunks, ci=0, joints=[], k_ik=0, k_push=0, started=None, t_read=0.0,
+            self.job["servo"] = dict(chunks=chunks, dt=dt, ci=0, joints=[], k_ik=0, k_push=0, started=None, t_read=0.0,
                                      seed=list(seed), jump=SV.jump_limits(self.vmax), pct=self._speed_pct)
         self.resume_at = None
         n_arc = sum(1 for c in cmds if c["kind"] == "C")
@@ -1293,9 +1309,10 @@ class Machine:
             what += f" со строки {from_line}"
         if servo:
             tot = sum(c["seconds"] for c in self.job["servo"]["chunks"])
-            what += f" ПОТОКОМ (ServoEsJ, {len(self.job['servo']['chunks'])} кусков, по расчёту {tot / 60:.1f} мин)"
+            what += f" ПОТОКОМ (ServoEsJ, {dt*1000:g} мс, {len(self.job['servo']['chunks'])} кусков, по расчёту {tot / 60:.1f} мин)"
+        effective_pct = self._speed_pct * SV.DT_S / dt
         self.msg(f"{what}: «{self.program}», {len(cmds)} команд ({len(cmds) - n_arc} прямых, {n_arc} дуг), "
-                 f"скорость {self._speed_pct}%. СТОП -- красная кнопка. Сначала отход по +Z детали и переход "
+                 f"скорость {effective_pct:g}%. СТОП -- красная кнопка. Сначала отход по +Z детали и переход "
                  "к первой точке")
 
     def pause(self):
@@ -1331,8 +1348,14 @@ class Machine:
     def abort(self, reason):
         """A fault leaves the last reached command uncertain, regardless of motion mode."""
         if self.job:
+            job = self.job
             self._changed()
-            self.stop(reason, remember=False)
+            try:
+                self.stop(reason, remember=False)
+            finally:
+                # Diagnostics must never delay the stop or mask the original exception.
+                if job.get("servo"):
+                    self._servo_failure(reason, job)
         else:
             self.stop(reason)
 
@@ -1438,6 +1461,33 @@ class Machine:
                 return False
         return s["sent"] >= n and idle and now - s["t_last"] > 0.5
 
+    def _servo_failure(self, reason, job=None):
+        code = re.search(r"code=(\d+)", reason)
+        info = dict(reason=reason, time=time.strftime("%Y-%m-%d %H:%M:%S"),
+                    program=self.program, phase="preflight", started=False,
+                    code=int(code[1]) if code else None)
+        if job:
+            sv = job["servo"]
+            info.update(period_ms=round(sv["dt"] * 1000), chunk=sv["ci"]+1, solved=sv["k_ik"], accepted=sv["k_push"],
+                        started=sv["started"] is not None, phase=sv.get("operation", "ik"),
+                        state_before=sv.get("feedback"), ik_per_s=sv.get("ik_per_s"))
+            info.update(sv.get("rejection", {}))
+        self.last_servo_error = info
+
+    @staticmethod
+    def _servo_target(sv, n):
+        return min(n, sv["k_push"] + int(SV.AHEAD_S / sv["dt"]) + SV.BATCH)
+
+    @property
+    def calculation_pending(self):
+        if self._check_job is not None:
+            return True
+        sv = self.job and self.job.get("servo")
+        if not sv or self.job["paused"] or sv["ci"] >= len(sv["chunks"]):
+            return False
+        n = len(sv["chunks"][sv["ci"]]["poses"])
+        return sv["k_ik"] < self._servo_target(sv, n)
+
     def _servo_solve(self, s, sv, ch, n):
         """Keep a bounded lookahead and validate the actual sampled motion, including lift and resume."""
         arm = self.arm
@@ -1448,7 +1498,7 @@ class Machine:
             sv["initial_joints"] = tuple(sv["seed"])
             sv["calc_start"] = time.monotonic()
         # суставы наперёд
-        want = min(n, sv["k_push"] + int(SV.AHEAD_S / SV.DT_S) + SV.BATCH)
+        want = self._servo_target(sv, n)
         t_end = time.monotonic() + SV.IK_BUDGET_S
         tcp = self._tcp()
         while sv["k_ik"] < want and time.monotonic() < t_end:
@@ -1469,6 +1519,7 @@ class Machine:
             delta = np.abs(np.subtract(q, sv["seed"]))
             if not k and max(delta) > 0.5:
                 raise RuntimeError("Начальные углы ServoEsJ не совпадают с текущими")
+            # Apply the same conservative adjacent-point jump check in both modes.
             rate = delta / SV.DT_S
             if k > 0 and (rate > sv["jump"]).any():
                 j = int(np.argmax(rate / sv["jump"]))
@@ -1482,6 +1533,7 @@ class Machine:
         """Поток (servo.py): суставы -- IK контроллера на AHEAD_S вперёд, пачками в ServoEsJ; кусок за куском,
         перед куском с просьбой (M3 / M0) -- ждёт «Продолжить». True -- всё пройдено и рука стоит."""
         arm, sv = self.arm, s["servo"]
+        dt = sv["dt"]
         if s["paused"] or self.stop_requested():
             return False
         ch = sv["chunks"][sv["ci"]]
@@ -1491,38 +1543,50 @@ class Machine:
                 s.update(paused=True, pause_k=ch["pause_k"], prompt=s["pauses"][ch["pause_k"]])
                 self.msg(s["pauses"][ch["pause_k"]], "warn")
             return False
+        sv["operation"] = "ik"
         self._servo_solve(s, sv, ch, n)
         if self.stop_requested():
             return False
         now = time.monotonic()
-        prefill = min(n, int(SV.PREFILL_S / SV.DT_S))
+        prefill = min(n, int(SV.PREFILL_S / dt))
         if sv.get("prepared") is None:
             if sv["k_ik"] < prefill:
                 return False
-            # A long chunk needs sustained IK while the controller consumes 100 points/s.
+            # A long chunk needs sustained IK while the controller consumes one point per dt.
             elapsed = now - sv["calc_start"]
-            if sv["k_ik"] < n and elapsed >= sv["k_ik"] * SV.DT_S:
+            sv["ik_per_s"] = round(sv["k_ik"] / elapsed, 1) if elapsed > 0 else None
+            if sv["k_ik"] < n and elapsed >= sv["k_ik"] * dt:
+                hint = " Доступен отдельный режим 20 мс с половинной скоростью." if dt == SV.DT_S else ""
                 raise RuntimeError(f"Расчёт ServoEsJ слишком медленный ({sv['k_ik']/elapsed:.0f} точек/с, "
-                                   f"нужно больше {1/SV.DT_S:g}). Участок не запущен")
+                                   f"нужно больше {1/dt:g}). Участок не запущен." + hint)
+            sv["operation"] = "InitServoEsJ"
             arm.servo_prepare()
             sv["prepared"] = now = time.monotonic()
         running = sv["started"] is not None
+        sv["operation"] = "running" if running else "prefill"
         if not running and now - sv["prepared"] > 5.0:
             raise RuntimeError("ServoEsJ: за 5 с буфер не подготовлен")
         if running:
             elapsed = now - sv["started"]
             if elapsed > ch["seconds"] + 10:
                 raise RuntimeError("ServoEsJ: нет подтверждения завершения участка")
-            if sv["k_push"] < n and elapsed >= sv["k_push"] * SV.DT_S:
+            if sv["k_push"] < n and elapsed >= sv["k_push"] * dt:
                 raise RuntimeError("ServoEsJ: закончился расчётный запас точек, дальнейшая отправка отменена")
         # Never launch an empty controller buffer. Limit the lead and discard acknowledged points.
-        ahead = sv["k_push"] * SV.DT_S - (elapsed if running else 0.0)
-        if sv["joints"] and ahead < SV.AHEAD_S and now - sv["t_read"] >= SV.READ_EVERY_S:
-            batch = sv.get("batch", SV.BATCH)
-            m = min(batch, len(sv["joints"]))
+        ahead = sv["k_push"] * dt - (elapsed if running else 0.0)
+        # A status round trip plus a push per tiny fragment can consume all the IK time.
+        # Coalesce while there is lead. Flush the tail and any low-buffer fragment.
+        batch = sv.get("batch", SV.BATCH)
+        m = min(batch, len(sv["joints"]))
+        batch_ready = m == batch or sv["k_ik"] == n or ahead <= batch * dt
+        if (m and batch_ready and (running or sv["k_push"] < prefill) and ahead < SV.AHEAD_S
+                and now - sv["t_read"] >= SV.READ_EVERY_S):
+            sv["operation"] = "ReadServoEsJState"
             ready = arm.servo_can_push(m)
             sv["t_read"] = time.monotonic()
-            state = getattr(arm, "servo_state_before", None)
+            state = sv["feedback"] = getattr(arm, "servo_state_before", None)
+            if running and sv["t_read"] - sv["started"] >= sv["k_push"] * dt:
+                raise RuntimeError("ServoEsJ: за время опроса закончился запас точек")
             if state and len(state) == 3 and getattr(arm, "servo_count_verified", False):
                 index = int(state[1])
                 if not running and index:
@@ -1530,25 +1594,20 @@ class Machine:
                 if running and index >= sv["k_push"]:
                     raise RuntimeError("ServoEsJ: контроллер исчерпал запас точек")
             if ready and not self.stop_requested():
+                sv["operation"] = "PushServoEsJ"
                 try:
                     arm.servo_push(sv["joints"][:m])
                 except RuntimeError as e:
-                    if "code=40072" in str(e):
-                        k = sv["k_push"]
+                    # Only shrink a rejected initial packet. The next tick checks nCount again.
+                    k = sv["k_push"]
+                    if (k or m <= 1 or "PushServoEsJ failed: code=20007" not in str(e)
+                            or not getattr(arm, "servo_count_verified", False)):
                         cmd = s["cmds"][int(ch["cmd"][k])]
                         stage = cmd.get("approach") or f"строка {cmd['line']}"
-                        self.last_servo_error = dict(
-                            code=40072, time=time.strftime("%Y-%m-%d %H:%M:%S"),
-                            program=s["program"], chunk=sv["ci"] + 1, stage=stage,
-                            first_index=k, size=m, chunk_points=n,
-                            state_before=getattr(arm, "servo_state_before", None),
-                            started=running, first_joints=sv["joints"][0], last_joints=sv["joints"][m-1])
+                        sv["rejection"] = dict(stage=stage, first_index=k, size=m, chunk_points=n,
+                                               first_joints=sv["joints"][0], last_joints=sv["joints"][m-1])
                         raise RuntimeError(f"{e}. Участок {sv['ci']+1} ({stage}), индексы {k}…{k+m-1}, "
                                            f"точек в пакете {m}, ранее подтверждено на участке {k}") from e
-                    # Only shrink a rejected initial packet. The next tick checks nCount again.
-                    if (sv["k_push"] or m <= 1 or "PushServoEsJ failed: code=20007" not in str(e)
-                            or not getattr(arm, "servo_count_verified", False)):
-                        raise
                     sv["batch"] = m // 2
                     self.msg(f"Поток: контроллер не принял пачку из {m} точек (20007) -- шлю по {sv['batch']}",
                              "warn")
@@ -1556,14 +1615,26 @@ class Machine:
                 if not sv["k_push"]:
                     sv["first_push_at"] = time.monotonic()
                     sv["first_batch"] = m
+                sv["last_push_at"] = time.monotonic()
                 sv["k_push"] += m
                 del sv["joints"][:m]
         if not running:
             if sv["k_push"] < prefill or self.stop_requested():
                 return False
+            sv["operation"] = "verify"
+            # Verify the last preloaded batch as well, even for one-packet segments.
+            # A legacy controller with just nState cannot confirm a count.
+            if sv.get("feedback") and len(sv["feedback"]) == 3 and getattr(arm, "servo_count_verified", False):
+                if time.monotonic() - sv["t_read"] < SV.READ_EVERY_S:
+                    return False
+                arm.servo_can_push(1)
+                sv["t_read"] = time.monotonic()
+                sv["feedback"] = arm.servo_state_before
+                if tuple(map(int, sv["feedback"][1:])) != (0, sv["k_push"]):
+                    raise RuntimeError("ServoEsJ: контроллер не подтвердил заполнение буфера до старта")
             sent_after_first = sv["k_push"] - sv["first_batch"]
             if (sv["k_push"] < n and sent_after_first and
-                    time.monotonic() - sv["first_push_at"] >= sent_after_first * SV.DT_S):
+                    sv["last_push_at"] - sv["first_push_at"] >= sent_after_first * dt):
                 raise RuntimeError("Передача ServoEsJ медленнее расхода точек. Участок не запущен")
             C.require_frame(arm)
             S.verify_target(arm, dict(to=ch["poses"][0], approach="перед стартом ServoEsJ"))
@@ -1574,10 +1645,14 @@ class Machine:
                 raise RuntimeError("Суставы сдвинулись до старта ServoEsJ")
             if self.stop_requested():
                 return False
-            arm.servo_begin(SV.DT_S, SV.LOOKAHEAD_S)
+            if time.monotonic() - sv["prepared"] > 5.0:
+                raise RuntimeError("ServoEsJ: истекло время проверки буфера перед стартом")
+            sv["operation"] = "StartServoEsJ"
+            arm.servo_begin(dt, SV.LOOKAHEAD_S)
             sv["started"] = time.monotonic()
+            sv["operation"] = "running"
             return False
-        i = min(int((now - sv["started"]) / SV.DT_S), sv["k_push"] - 1, n - 1)
+        i = min(int((now - sv["started"]) / dt), sv["k_push"] - 1, n - 1)
         s["cur"] = int(ch["cmd"][max(i, 0)])
         # кусок пройден
         if sv["k_push"] >= n and now - sv["started"] > ch["seconds"] + 0.3 and arm.is_motion_done():
@@ -1587,7 +1662,8 @@ class Machine:
             arm.wait_until_ready()                        # ... и дождаться StandBy: следующий кусок / MoveL
             if ch["pause_k"] is not None:
                 s["asked"].discard(ch["pause_k"])
-            sv.update(ci=sv["ci"] + 1, joints=[], k_ik=0, k_push=0, started=None, prepared=None)
+            sv.update(ci=sv["ci"] + 1, joints=[], k_ik=0, k_push=0, started=None, prepared=None,
+                      feedback=None, ik_per_s=None, operation="ik")
             if sv["ci"] >= len(sv["chunks"]):
                 self._set_override(self._speed_pct)
                 return True
@@ -1603,8 +1679,9 @@ class Machine:
         total = sum(c["seconds"] for c in sv["chunks"]) or 1.0
         phase = ("pause" if s["paused"] else "running" if sv["started"] is not None
                  else "prefill" if sv.get("prepared") is not None else "ik")
-        stream = dict(chunk=sv["ci"] + 1, chunks=len(sv["chunks"]), phase=phase,
-                      points=len(sv["chunks"][sv["ci"]]["poses"]), solved=sv["k_ik"], accepted=sv["k_push"])
+        stream = dict(period_ms=round(sv["dt"]*1000), chunk=sv["ci"] + 1, chunks=len(sv["chunks"]), phase=phase,
+                      points=len(sv["chunks"][sv["ci"]]["poses"]), solved=sv["k_ik"], accepted=sv["k_push"],
+                      ik_per_s=sv.get("ik_per_s"))
         return dict(remaining_s=round(left), plan_pct=round(100.0 * (1 - left / total), 1), slow=None,
                     servo=stream)
 
@@ -1643,7 +1720,7 @@ class Machine:
 
     # --- такт ----------------------------------------------------------------------------------------
 
-    def tick(self):
+    def tick(self, *, jogging=False):
         """Из цикла сервиса (~20 раз в секунду): поза, очередь запуска, шаги проверки. Ошибка очереди --
         рука останавливается, программа снимается, причина -- в сообщениях."""
         if self.arm is None:
@@ -1651,11 +1728,19 @@ class Machine:
         try:
             self.pose = self._read_pose()
         except Exception:
-            self.pose = None
+            self.pose = self.j6_live = None
             self._changed()
             if self.job or self.guiding or self.scanning:
                 self.abort("Потеряно чтение позы фланца")
             raise
+        if jogging or self.job or self.guiding or self.scanning or self._check_job:
+            self.j6_live = None
+            self._j6_next = 0.
+        elif self.limits is not None and time.monotonic() >= self._j6_next:
+            self._j6_next = time.monotonic() + 1.
+            self.j6_live = None
+            if hasattr(self.arm, "read_joint_pose"):
+                self.j6_live = wrist.position(self.arm.read_joint_pose(), self.limits)
         if self.job is None and self._discard_stale_program_state():
             return
         if self.scanning:
@@ -1718,7 +1803,7 @@ class Machine:
         pa = self.part_axes
         return dict(connected=self.arm is not None, run=run,
                     ucs_retract=True, tool_axis_verified=self.tool_axis_verified, part_axes=None if pa is None else dict(kind=pa["kind"], rot=np.round(pa["rot"], 4).tolist()),
-                    last_servo_error=self.last_servo_error,
+                    last_servo_error=self.last_servo_error, j6_live=self.j6_live,
                     ucs_targets=self._targets_snapshot(), resume_at=self.resume_at, speed_pct=self._speed_pct,
                     mode=self._store.get("mode", "queue"), limits=self.limits_run,
                     limits_range=self.limits_range, lin_vmax=self.lin_vmax,
@@ -1735,4 +1820,5 @@ class Machine:
                     program=self.program, live=live, check=self.check, surface=surface,
                     checking=None if j is None else dict(program=j["program"], phase=j["progress"]["phase"],
                                                          done=j["done"], total=j["total"],
+                                                         elapsed=round(time.monotonic()-j["t0"]),
                                                          pct=round(100 * j["done"] / j["total"]) if j["total"] else 0))
