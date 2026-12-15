@@ -59,11 +59,12 @@ class PureTest(unittest.TestCase):
         Z = np.zeros((len(ys), len(xs)))
         Z[:, 12:] = np.nan                                 # x >= 60 -- нет данных
         far = np.array([[10., 10.], [20., 30.]])
-        out, bad = SM.fill(Z, xs, ys, far)
+        out, bad, _ = SM.fill(Z, xs, ys, far)
         self.assertEqual(bad, 0)
         self.assertTrue(np.isfinite(out).all())
-        _, bad = SM.fill(Z, xs, ys, np.array([[95., 30.]]))
+        _, bad, dist = SM.fill(Z, xs, ys, np.array([[95., 30.]]))
         self.assertGreater(bad, 0)
+        self.assertGreater(dist, SM.FILL_REACH)
 
 
 class ScanTest(unittest.TestCase):

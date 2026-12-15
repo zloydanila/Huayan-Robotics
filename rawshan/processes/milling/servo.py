@@ -21,6 +21,8 @@ import numpy as np
 
 DT_S = 0.01             # dServoTime: точка суставов каждые 10 мс
 LOOKAHEAD_S = 0.05      # dLookaheadTime
+SMOOTH_S = 0.05         # сглаживание скорости (ограничение рывка): скользящее среднее по времени, с (2026-12-15:
+                        # на 2500 мм/с² длинная рука тряслась на каждом изломе); рывок <= acc / SMOOTH_S
 JUNCTION_MM = 0.01      # параметр расчёта скорости на изломе, без гарантии точности руки
 ARC_TOL_MM = 0.005      # стрела хорды дуги
 MIN_SEG_MM = 1e-4       # отрезки короче -- одна точка
@@ -184,7 +186,22 @@ def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S, *, playback_dt=Non
             block = slice(lo, lo + SAMPLE_BLOCK)
             i = seg[block]
             poses[block, 3:] = r[i] + (r[i + 1] - r[i]) * frac[block, None]
-        out.append(dict(poses=poses, cmd=K[start + seg + 1], seconds=total, pause_k=pause_k))
+        cmd = K[start + seg + 1]
+        n = max(1, int(round(SMOOTH_S / dt)))
+        if n > 1 and len(poses) > 1 and remaining >= len(poses) + n - 1:
+            # Сглаживание по пути (рывок): точки на той же ломаной, другое только время прохода.
+            Lseg = np.linalg.norm(np.diff(p, axis=0), axis=1)
+            cum = np.r_[0.0, np.cumsum(Lseg)]
+            s2 = smooth_path(cum[seg] + frac * Lseg[seg], n)
+            i2 = np.clip(np.searchsorted(cum, s2, side="right") - 1, 0, len(Lseg) - 1)
+            f2 = np.clip((s2 - cum[i2]) / np.maximum(Lseg[i2], 1e-12), 0.0, 1.0)
+            poses = np.empty((len(s2), 6))
+            poses[:, :3] = p[i2] + (p[i2 + 1] - p[i2]) * f2[:, None]
+            poses[:, 3:] = r[i2] + (r[i2 + 1] - r[i2]) * f2[:, None]
+            poses[-1, :3], poses[-1, 3:] = p[-1], r[-1]
+            cmd = K[start + i2 + 1]
+            total = (len(poses) - 1) * playback_dt
+        out.append(dict(poses=poses, cmd=cmd, seconds=total, pause_k=pause_k))
         start, pause_k, remaining = end, None, remaining - len(poses)
 
     def hold(k, seconds):
@@ -212,6 +229,21 @@ def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S, *, playback_dt=Non
     motion(len(P) - 1)
     if pause_k is not None:
         raise RuntimeError("После паузы ServoEsJ нет движения. Проверьте конец программы")
+    return out
+
+
+def smooth_path(s, n):
+    """Скользящее среднее n точек по времени для пройденного пути s (мм): разгон и торможение S-образные,
+    рывок <= acc * dt / (n * dt). Геометрия не меняется -- точки остаются на той же ломаной, меняется только
+    когда рука в них. Края дополняются: участок начинается и кончается стоя, ровно в тех же точках.
+    -> s длиной M + n - 1 (неубывающий)."""
+    if n <= 1 or len(s) < 2:
+        return np.asarray(s, float)
+    s = np.asarray(s, float)
+    pad = np.concatenate([np.full(n - 1, s[0]), s, np.full(n - 1, s[-1])])
+    c = np.concatenate([[0.0], np.cumsum(pad)])
+    out = (c[n:] - c[:-n]) / n
+    out[0], out[-1] = s[0], s[-1]
     return out
 
 

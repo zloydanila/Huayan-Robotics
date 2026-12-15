@@ -44,6 +44,8 @@ MAX_ABS_Z = 30.0           # узлы дальше от плоскости UCS -
 NODE_SPREAD = 1.2          # разброс высоты в узле внутри кадра (10-90 %), мм
 JUMP = 2.0                 # выброс: отличие узла от медианы 5x5, мм
 FILL_REACH = 15.0          # дыры заполняются, если данные ближе этого ...
+FILL_PATH_MAX = 30.0       # у траектории дыра дальше FILL_REACH допустима, если данные не дальше этого ...
+FILL_PATH_NODES = 0.02     # ... и таких узлов не больше этой доли узлов карты (с предупреждением)
 PATH_REACH = 8.0           # ... или до траектории фрезы дальше этого, мм
 MAX_LOO = 0.5              # допуск проверки «по очереди» на касаниях UCS, мм
 MAX_SEAM = 3.0             # поправка кадра по Z больше -- кадры не сходятся
@@ -182,19 +184,20 @@ def fill(Z, xs, ys, path):
     X, Y = np.meshgrid(xs, ys)
     pts = np.c_[X[known], Y[known]]
     holes = np.argwhere(~known)
-    bad = 0
+    bad, far = 0, 0.0
     for j, i in holes:
         near = np.min(np.hypot(pts[:, 0] - xs[i], pts[:, 1] - ys[j]))
         if near > FILL_REACH and path is not None and len(path):
             if np.min(np.hypot(path[:, 0] - xs[i], path[:, 1] - ys[j])) < PATH_REACH:
                 bad += 1
+                far = max(far, float(near))
     out = np.where(known, Z, np.nanmean(Z))
     for _ in range(400):
         avg = out.copy()
         avg[1:-1, 1:-1] = (out[:-2, 1:-1] + out[2:, 1:-1] + out[1:-1, :-2] + out[1:-1, 2:]) / 4
         avg[0, :], avg[-1, :], avg[:, 0], avg[:, -1] = avg[1, :], avg[-2, :], avg[:, 1], avg[:, -2]
         out = np.where(known, Z, avg)
-    return out, bad
+    return out, bad, far
 
 
 class ScanSurvey:
@@ -368,11 +371,14 @@ class ScanSurvey:
             X, Y = np.meshgrid(xs, ys)
             Zfit = Z - (plane[0] + plane[1] * X + plane[2] * Y)
             cover = float(np.isfinite(self._crop(Zfit)).mean())
-            filled, bad = fill(Zfit, xs, ys, self.path)
+            filled, bad, far = fill(Zfit, xs, ys, self.path)
             filled = self._crop(filled)
+            if bad and (far > FILL_PATH_MAX or bad > FILL_PATH_NODES * filled.size):
+                raise RuntimeError(f"У траектории фрезы {bad} узлов без данных, до данных до {far:.0f} мм (засвет, "
+                                   "кромка, недостижимые кадры). Переснимите с другим наклоном камеры или выберите «Точный»")
             if bad:
-                raise RuntimeError(f"У траектории фрезы {bad} узлов без данных (засвет, кромка, недостижимые кадры). "
-                                   "Переснимите с другим наклоном камеры или выберите «Точный»")
+                notes.append(f"У траектории {bad} узлов без данных заполнены по соседям (данные не дальше {far:.0f} мм). "
+                             "Проверьте там высоту касанием")
             self.bias, self.errors = float(plane[0]), [t.get("loo", 0.0) for t in have[1:]]
             self.result = dict(touches=touches, tilt=round(tilt, 2), shift=round(float(plane[0]), 2),
                                seams=[round(float(v), 2) for v in dz], cover=round(100 * cover, 1),

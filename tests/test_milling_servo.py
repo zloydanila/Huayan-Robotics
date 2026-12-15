@@ -7,7 +7,33 @@ import numpy as np
 from rawshan.processes.milling import servo as SV
 
 
+def _raw(cmds):
+    P = np.array([[0.0, 0, 0], [50, 0, 0], [50, 50, 0]])
+    feed = np.array([60.0, 60.0])
+    return P, SV.speeds(P, feed, 2500.0), feed
+
+
 class Servo(unittest.TestCase):
+    def test_jerk_is_limited_and_path_kept(self):
+        """2026-12-15: на 2500 мм/с² длинная рука тряслась. Скорость по пути -- S-образная, точки -- на ломаной."""
+        cmds = [dict(kind="L", to=(50.0, 0, 0, 180, 0, 0), speed=60.0, line=1),
+                dict(kind="L", to=(50.0, 50, 0, 180, 0, 0), speed=60.0, line=2)]
+        ch = SV.chunks(cmds, {}, (0.0, 0, 0, 180, 0, 0), 2500.0)
+        poses = np.concatenate([c["poses"] for c in ch])
+        d = np.min(np.stack([np.abs(poses[:, 1]), np.abs(poses[:, 0] - 50)]), axis=0)
+        self.assertLess(d.max(), 1e-9)                               # геометрия не тронута
+        np.testing.assert_allclose(poses[0, :3], [0, 0, 0])
+        np.testing.assert_allclose(poses[-1, :3], [50, 50, 0])
+        s = poses[:, 0] + poses[:, 1]                                # путь по ломаной (не по хордам у угла)
+        dt = SV.DT_S
+        acc = np.diff(s, 2) / dt ** 2
+        jerk = np.abs(np.diff(acc)) / dt
+        self.assertLess(np.abs(acc).max(), 2500 * 1.05)
+        self.assertLess(jerk.max(), 2500 / SV.SMOOTH_S * 1.3)        # без сглаживания -- скачок 2500 за такт
+        pos = SV.sample(*_raw(cmds), 2500.0)[0]
+        raw = np.abs(np.diff(np.diff(np.diff(pos[:, 0] + pos[:, 1])))) / dt ** 3
+        self.assertGreater(raw.max(), jerk.max() * 2)
+
     def test_a_corner_is_passed_slowly_and_exactly(self):
         P = np.array([[0.0, 0, 0], [50, 0, 0], [50, 50, 0]])
         feed = np.array([30.0, 30.0])
