@@ -937,7 +937,7 @@
       $("wz-recalc").disabled = !have3;
     }
   }
-  var sfNames = { fast: "Быстрый", precise: "Точный", auto: "Автоматический" };
+  var sfNames = { fast: "Быстрый", precise: "Точный", auto: "Автоматический", scan: "Скан камерой" };
   var sfPixel = null, sfImageRev = null, sfMarks = [];
   function sfSend(cmd, args) {
     args = args || {};
@@ -954,7 +954,10 @@
   $("walk-start").onclick = function () {
     var p = state.machine.surface;
     if (!p.guide || p.guide.setup || p.guide.active || !walkVisible()) return;
-    if (window.confirm("Запустить автоматические перемещения? Проверьте весь маршрут, в том числе вылет камеры и фрезы. " +
+    if (window.confirm(p.mode === "scan" ?
+        "Запустить скан? Рука проедет по кадрам на текущей высоте и с текущим наклоном, в конце вернётся в старт " +
+        "и повернёт фрезу к ориентации UCS. Шпиндель выключен, вокруг руки, камеры, фрезы и проводов свободно." :
+        "Запустить автоматические перемещения? Проверьте весь маршрут, в том числе вылет камеры и фрезы. " +
         "Шпиндель выключен, в рабочей зоне нет людей и препятствий. Подтверждение касания запускает следующий переход.")) {
       walkMine = true;
       sfSend("start", {owner:owner});
@@ -969,6 +972,7 @@
     var g = p.guide, active = !!(g && g.active);
     var canPlan = !p.image && !p.scanning && !p.error && !p.applicable && !p.ready && (p.mode === "precise" || p.views > 0);
     $("walk-plan").hidden = active || !canPlan;
+    $("walk-height").hidden = $("walk-height-label").hidden = p.mode === "scan";
     $("walk-calc").disabled = !free;
     $("walk-list").hidden = !g;
     $("walk-preview").hidden = !g || active;
@@ -977,7 +981,7 @@
     var list = '<div><b>№</b><b>В UCS</b><b>X</b><b>Y</b><b>Z</b></div>';
     list += [["start", g.start]].concat(g.stops).map(function (q,i) {
       return '<div class="' + (active && i === g.index+1 ? "now" : "") + '"><span>'+(i || "·")+'</span><span>'+
-        ({start:"Старт",frame:"Кадр",contact:"Касание"})[q[0]]+'</span>'+
+        ({start:"Старт",frame:"Кадр",contact:"Касание",orient:"Возврат"})[q[0]]+'</span>'+
         q[1].map(function(v){ return "<span>"+fx(v,1)+"</span>"; }).join("")+"</div>";
     }).join("");
     var table = $("walk-list");
@@ -987,7 +991,9 @@
       var row = table.querySelector(".now");
       if (row) table.scrollTop = row.offsetTop - table.firstElementChild.offsetTop - 48;
     }
-    $("walk-summary").textContent = "Кадров до "+frames+" · касаний "+(g.stops.length-frames)+
+    if (p.mode === "scan") $("walk-summary").textContent = "Кадров "+frames+(g.unreachable ? " (недостижимо "+g.unreachable+" — там будут дыры)" : "")+
+      ". Позиции фланца в осях UCS. Рука едет на той же высоте и с тем же наклоном, в конце вернётся в старт и повернёт фрезу к ориентации UCS.";
+    else $("walk-summary").textContent = "Кадров до "+frames+" · касаний "+(g.stops.length-frames)+
       ". Переход на Z от +"+g.clearance+" мм. Ожидание на +"+g.wait_z+" мм от плоскости UCS. Сверьте маршрут и свободное пространство.";
     $("walk-start").disabled = !free || +$("walk-height").value !== g.clearance;
     if (!active) return;
@@ -1129,7 +1135,7 @@
     if (tab !== "surface") return;
     if (p.guide && p.guide.setup) p = Object.assign({}, p, {guide:null});
     var g = p.guide, active = !!(g && g.active);
-    var auto = p.mode === "auto", ok = !!(m.ucs && m.program), work = ok && !!p.z;
+    var auto = p.mode === "auto", scan = p.mode === "scan", ok = !!(m.ucs && m.program), work = ok && !!p.z;
     $("sf-file").textContent = m.program || "G-code не выбран";
     document.querySelectorAll("[data-sf]").forEach(function (b) {
       var active = b.dataset.sf === p.mode;
@@ -1152,8 +1158,8 @@
     var total = p.x.length*p.y.length, found = total-p.missing, t = p.target, raw = lv.raw;
     var photo = !!p.image, targetOk = false, hint = "", title = "";
     $("sf-meta").textContent = p.x.length+" × "+p.y.length+"  ·  "+found+" из "+total+" узлов" +
-      (auto ? "  ·  кадров " + p.views : "  ·  из UCS " + (found-p.count));
-    $("sf-size").hidden = auto;
+      (auto || scan ? "  ·  кадров " + p.views : "  ·  из UCS " + (found-p.count));
+    $("sf-size").hidden = auto || scan;
     document.querySelectorAll("[data-size]").forEach(function (b) {
       b.classList.toggle("on", +b.dataset.size === p.size);
       b.disabled = !free || +b.dataset.size === p.size;
@@ -1182,6 +1188,14 @@
       title = "Идёт съёмка Ferret…"; hint = "Прогрев 3 с, затем сбор 24 кадров ИК и глубины. Не двигайте руку. Для отмены нажмите СТОП.";
     } else if (photo) {
       title = "Привязка Ferret"; hint = "Выберите номер касания UCS. На снимке нажмите точно на ту же метку и подтвердите. Красным отмечены пропуски глубины.";
+    } else if (scan && !p.views && !g) {
+      title = "Кадр 0";
+      hint = "Шпиндель выключен. Поставьте руку так, чтобы камера была в 240–280 мм от детали и смотрела в середину рисунка. " +
+        "Против засвета наклоните камеру на 10–15° (до 25°) — карта всё равно считается под ориентацию фрезы из UCS. " +
+        "Касания UCS должны попасть в кадры. Нажмите «Снять кадр 0».";
+    } else if (scan && !g && !p.error && !p.applicable && !p.ready) {
+      title = "Кадр 0 снят";
+      hint = "Рассчитайте обход: кадры над траекторией фрезы, сдвигами на этой же высоте. Расчёт без движения.";
     } else if (auto && p.missing) {
       title = p.views ? "Осталось узлов — " + p.missing : "Первый кадр Ferret";
       hint = p.views ? "Сместите камеру к серой зоне. Оставьте в кадре минимум три уже измеренных узла." :
@@ -1230,11 +1244,16 @@
     setHtml($("sf-progress"), bar(100*found/total));
     $("sf-warning").textContent = p.error || p.notice || (!g && frame === 0 && !p.scanning ?
       "Джойстик в осях базы. Цель и смещения указаны в осях детали." : "");
-    $("sf-errors").textContent = auto && p.count ? "Сдвиг Z "+fx(p.bias,2)+" мм (до 1 мм)\nОтклонения "+(p.errors.map(function(e){return fx(e,2);}).join(" / ") || "—")+" мм (до ±0,50)" : "";
-    $("sf-scan").hidden = active || !auto || !p.missing || p.scanning;
-    $("sf-three").hidden = $("sf-scan").hidden || !!p.views || (photo && p.mark_mode) || p.mark_mode === undefined;
+    var sr = scan && p.scan && p.scan.touches ? p.scan : null;
+    $("sf-errors").textContent = sr ? "Наклон к касаниям "+fx(sr.tilt,2)+"°, сдвиг Z "+fx(sr.shift,2)+" мм, покрыто "+fx(sr.cover,1)+"%\n" +
+      sr.touches.map(function (q) { return "Касание "+q.n+": "+(q.raw == null ? "нет данных" :
+        "карта − касание "+fx(q.raw,2)+" мм"+(q.loo == null ? "" : ", по очереди "+fx(q.loo,2)+" мм")); }).join("\n") +
+      (sr.notes && sr.notes.length ? "\n" + sr.notes.join("\n") : "") :
+      auto && p.count ? "Сдвиг Z "+fx(p.bias,2)+" мм (до 1 мм)\nОтклонения "+(p.errors.map(function(e){return fx(e,2);}).join(" / ") || "—")+" мм (до ±0,50)" : "";
+    $("sf-scan").hidden = active || p.scanning || (scan ? !!p.views || !!g : !auto || !p.missing);
+    $("sf-three").hidden = scan || $("sf-scan").hidden || !!p.views || (photo && p.mark_mode) || p.mark_mode === undefined;
     $("sf-three").disabled = !free;
-    $("sf-scan").textContent = photo ? (p.mark_mode ? "Переснять по 3 меткам" : "Переснять") : p.views ? "Добавить кадр" : "Снять кадр";
+    $("sf-scan").textContent = scan ? "Снять кадр 0" : photo ? (p.mark_mode ? "Переснять по 3 меткам" : "Переснять") : p.views ? "Добавить кадр" : "Снять кадр";
     $("sf-touch").hidden = active || !t;
     $("sf-undo").hidden = active || !p.count;
     $("sf-apply").hidden = active || !p.applicable || p.ready;

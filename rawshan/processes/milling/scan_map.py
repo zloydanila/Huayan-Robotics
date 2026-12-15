@@ -1,0 +1,502 @@
+"""Карта Z сканом камерой: рука проводит Ferret над траекторией программы, кадры сшиваются в одну карту.
+
+Проверено пробой experiments/milling/surface_scan_try.py (2026-12-15, стена, пенопласт): сшивка кадров до
+0,03 мм, наклон карты к касаниям UCS 0,4°, повторные касания в углах сходятся с картой до 0,4 мм.
+
+Порядок:
+  1. ScanSurvey -- режим «Скан камерой» вкладки «Поверхность Z». Кадр 0 снимается там, где стоит рука:
+     камера 240-280 мм от детали, можно наклонить до TILT_MAX_DEG (против засвета проектора);
+  2. ScanGuide -- объезд: только сдвиги параллельно детали на той же высоте и с той же ориентацией,
+     кадры над траекторией фрезы; в конце -- возврат в старт и поворот к ориентации фрезы из UCS;
+  3. ScanSurvey.solve -- сшивка по перекрытиям (сдвиг Z на кадр), подгонка плоскостью к касаниям UCS
+     (убирает наклон от погрешности hand-eye и длину фрезы), проверка «по очереди», карта -> surface.Grid.
+
+Где кончик фрезы относительно камеры вбок, касания UCS не дают (все с одной ориентацией). Это свойство
+кронштейна: calib/milling_camera_tip.json, кончик во фланце, находится один раз кликом по метке
+(experiments/milling/surface_scan_try.py --click). Z всегда берётся по касаниям текущей UCS.
+"""
+import json
+import math
+import os
+import time
+import warnings
+
+import numpy as np
+
+from rawshan.core.paths import DATA_DIR, calib_file
+from rawshan.processes.milling import check as C, ucs as U
+from rawshan.processes.milling import guided as G
+from rawshan.processes.milling.guided import Guide, legs
+from rawshan.processes.milling.surface import Grid
+
+TIP_FILE = calib_file("milling_camera_tip.json")
+OUT = os.path.join(DATA_DIR, "milling", "surface_scan")
+STEP = 5.0                 # шаг карты, мм
+EXT = 3                    # узлов запаса вокруг программы для касаний UCS
+MARGIN = 10.0              # запас вокруг программы для плана кадров, мм
+OVERLAP = 0.6
+MAX_FRAMES = 40
+TILT_MAX_DEG = 25.0        # наклон камеры к ориентации фрезы при скане
+MIN_DEPTH = 0.20           # доля пикселей с глубиной в кадре 0; меньше -- засвет или далеко
+MAX_ABS_Z = 30.0           # узлы дальше от плоскости UCS -- не деталь (стена, стол за краем)
+NODE_SPREAD = 1.2          # разброс высоты в узле внутри кадра (10-90 %), мм
+JUMP = 2.0                 # выброс: отличие узла от медианы 5x5, мм
+FILL_REACH = 15.0          # дыры заполняются, если данные ближе этого ...
+PATH_REACH = 8.0           # ... или до траектории фрезы дальше этого, мм
+MAX_LOO = 0.5              # допуск проверки «по очереди» на касаниях UCS, мм
+MAX_SEAM = 3.0             # поправка кадра по Z больше -- кадры не сходятся
+TURN_TIP_CLEAR = 15.0      # при повороте к ориентации фрезы кончик не ближе к плоскости UCS, мм
+
+
+def tip_flange():
+    if not os.path.isfile(TIP_FILE):
+        return None
+    with open(TIP_FILE, encoding="utf-8") as f:
+        t = np.asarray(json.load(f)["tip_flange"], float)
+    return t if t.shape == (3,) and np.isfinite(t).all() else None
+
+
+def sample_heights(shot, xs, ys, offset, maxz=MAX_ABS_Z):
+    """Высоты кадра в узлах (оси UCS, мм) минус offset (вектор фланец->кончик). NaN -- нет данных."""
+    v, u = np.nonzero(shot.depth > 0)
+    nx, ny = len(xs), len(ys)
+    out = np.full(nx * ny, np.nan)
+    if not len(u):
+        return out.reshape(ny, nx)
+    x, y, z = (shot._project(u, v, shot.depth[v, u]) - offset).T
+    dx, dy = xs[1] - xs[0], ys[1] - ys[0]
+    i, j = np.rint((x - xs[0]) / dx).astype(int), np.rint((y - ys[0]) / dy).astype(int)
+    r = min(2.5, .45 * dx, .45 * dy)
+    ok = (i >= 0) & (j >= 0) & (i < nx) & (j < ny) & ((x - xs[0] - i * dx) ** 2 + (y - ys[0] - j * dy) ** 2 < r * r)
+    ids, heights = (j * nx + i)[ok], z[ok]
+    order = np.argsort(ids)
+    keys, pos, counts = np.unique(ids[order], return_index=True, return_counts=True)
+    for key, start, count in zip(keys, pos, counts):
+        if count < 10:
+            continue
+        lo, med, hi = np.percentile(heights[order[start:start + count]], [10, 50, 90])
+        if abs(med) <= maxz and hi - lo <= NODE_SPREAD:
+            out[key] = med
+    return out.reshape(ny, nx)
+
+
+def footprint(shot):
+    """Что кадр видит на самой детали (без фона за ней): (lo, hi) в осях UCS, мм, или None."""
+    v, u = np.nonzero(shot.depth > 0)
+    if len(u) < 1000:
+        return None
+    pick = np.random.default_rng(0).choice(len(u), min(len(u), 20000), replace=False)
+    xyz = shot._project(u[pick], v[pick], shot.depth[v[pick], u[pick]])
+    near = np.abs(xyz[:, 2] - np.median(xyz[:, 2])) < 20
+    if near.sum() > 500:
+        xyz = xyz[near]
+    lo, hi = np.percentile(xyz[:, :2], [5, 95], axis=0)
+    return lo, hi
+
+
+def plan_centers(lo, hi, fp, path, overlap=OVERLAP):
+    """Центры кадров (оси UCS) змейкой с перекрытием; без кадров, в середину которых не попадает траектория."""
+    size = fp[1] - fp[0]
+    step = np.maximum(size * (1 - overlap), 10.0)
+    axes = []
+    for a in range(2):
+        span = hi[a] - lo[a]
+        if span <= size[a]:
+            axes.append([(lo[a] + hi[a]) / 2])
+        else:
+            n = int(math.ceil((span - size[a]) / step[a])) + 1
+            axes.append(np.linspace(lo[a] + size[a] / 2, hi[a] - size[a] / 2, n).tolist())
+    centers = [(x, y) for j, y in enumerate(axes[1]) for x in (axes[0] if j % 2 == 0 else axes[0][::-1])]
+    if path is not None and len(path):
+        half = 0.4 * size + 1e-9
+        keep = [c for c in centers if np.any(np.all(np.abs(path - np.asarray(c)) <= half, axis=1))]
+        centers = keep or centers
+    return centers
+
+
+def stitch(H, anchor=0):
+    """Сдвиг Z каждого кадра, чтобы перекрытия совпали (взвешенные наименьшие квадраты). -> (dz, пары)."""
+    K = len(H)
+    rows, rhs, pairs = [], [], []
+    for i in range(K):
+        for j in range(i + 1, K):
+            both = np.isfinite(H[i]) & np.isfinite(H[j])
+            n = int(both.sum())
+            if n < 5:
+                continue
+            d = float(np.median(H[j][both] - H[i][both]))
+            pairs.append((i, j, n, d))
+            r = np.zeros(K)
+            r[i], r[j] = 1, -1
+            rows.append(r * math.sqrt(n))
+            rhs.append(d * math.sqrt(n))
+    r = np.zeros(K)
+    r[anchor] = 1e3
+    rows.append(r)
+    rhs.append(0.0)
+    dz = np.linalg.lstsq(np.array(rows), np.array(rhs), rcond=None)[0] if pairs else np.zeros(K)
+    return dz, pairs
+
+
+def despeckle(Z, jump=JUMP):
+    out = Z.copy()
+    for j, i in zip(*np.nonzero(np.isfinite(Z))):
+        win = Z[max(0, j - 2):j + 3, max(0, i - 2):i + 3]
+        if np.isfinite(win).sum() < 6 or abs(Z[j, i] - np.nanmedian(win)) > jump:
+            out[j, i] = np.nan
+    return out
+
+
+def map_at(Z, xs, ys, x, y, reach=2):
+    """Z карты у точки: узел или медиана ближайшего кольца с данными (до reach узлов). -> (z, мм) / (None, None)."""
+    step = xs[1] - xs[0]
+    i, j = int(round((x - xs[0]) / step)), int(round((y - ys[0]) / step))
+    for r in range(reach + 1):
+        win = Z[max(0, j - r):max(0, j + r + 1), max(0, i - r):max(0, i + r + 1)]
+        if win.size and np.isfinite(win).any():
+            return float(np.nanmedian(win)), r * step
+    return None, None
+
+
+def fit_plane(pts):
+    """a + b*x + c*y по расхождениям [(x, y, r)]; при 1-2 точках -- без наклона поперёк."""
+    A = np.array([[1.0, x, y] for x, y, _ in pts])
+    r = np.array([v for _, _, v in pts])
+    if len(pts) == 1:
+        return np.array([r[0], 0.0, 0.0])
+    c = A[:, 1:].mean(axis=0)
+    sol = np.linalg.lstsq(A - np.r_[0, c], r, rcond=None)[0]
+    return np.array([sol[0] - sol[1] * c[0] - sol[2] * c[1], sol[1], sol[2]])
+
+
+def fill(Z, xs, ys, path):
+    """Дыры карты: гладкое заполнение по соседям. Узел без данных ближе FILL_REACH, но у траектории
+    фрезы (ближе PATH_REACH) -- отказ: там угадывать нельзя. -> (Z, сколько у траектории без данных)."""
+    known = np.isfinite(Z)
+    if not known.any():
+        raise RuntimeError("В карте нет данных")
+    X, Y = np.meshgrid(xs, ys)
+    pts = np.c_[X[known], Y[known]]
+    holes = np.argwhere(~known)
+    bad = 0
+    for j, i in holes:
+        near = np.min(np.hypot(pts[:, 0] - xs[i], pts[:, 1] - ys[j]))
+        if near > FILL_REACH and path is not None and len(path):
+            if np.min(np.hypot(path[:, 0] - xs[i], path[:, 1] - ys[j])) < PATH_REACH:
+                bad += 1
+    out = np.where(known, Z, np.nanmean(Z))
+    for _ in range(400):
+        avg = out.copy()
+        avg[1:-1, 1:-1] = (out[:-2, 1:-1] + out[2:, 1:-1] + out[1:-1, :-2] + out[1:-1, 2:]) / 4
+        avg[0, :], avg[-1, :], avg[:, 0], avg[:, -1] = avg[1, :], avg[-2, :], avg[:, 1], avg[:, -2]
+        out = np.where(known, Z, avg)
+    return out, bad
+
+
+class ScanSurvey:
+    """Карта одной UCS, программы и нуля. Интерфейс -- как у surface.Survey для machine и страницы."""
+
+    mode = "scan"
+    size = 0
+    tolerance = 0.0
+    mark_mode = False
+    registration = None
+    shot = None
+
+    def __init__(self, prog, digest, zero, corners, ucs, cut_rpy, tip):
+        if tip is None:
+            raise RuntimeError("Нет смещения фрезы от камеры (calib/milling_camera_tip.json). Один раз: "
+                               "experiments/milling/surface_scan_try.py --click по чёткой метке касания")
+        if cut_rpy is None:
+            raise RuntimeError("Нужна UCS «по фрезе» (ориентация фрезы из точки 1)")
+        self.digest, self.zero, self.ucs = digest, list(zero), list(ucs)
+        self.corners = corners
+        self.cut_rpy = list(cut_rpy)
+        self.offset = U.rot(*ucs[3:6]).T @ U.rot(*cut_rpy) @ tip         # фланец -> кончик, оси UCS
+        xy = np.array([p[:2] for m in prog.moves for p in m.pts]) + np.asarray(zero[:2])
+        cut = np.array([p[:2] for m in prog.moves if m.kind == "cut" for p in m.pts]) + np.asarray(zero[:2])
+        if not len(xy) or not np.isfinite(xy).all():
+            raise RuntimeError("Нет ходов в программе")
+        self.prog_lo, self.prog_hi = xy.min(axis=0), xy.max(axis=0)
+        if min(self.prog_hi - self.prog_lo) < 10:
+            raise RuntimeError("Для карты нужен участок программы от 10 мм по X и Y")
+        self.path = cut if len(cut) else xy
+        n = [int(math.ceil((b - a) / STEP)) + 1 for a, b in zip(self.prog_lo, self.prog_hi)]
+        if max(n) > 160 or n[0] * n[1] > 20000:
+            raise RuntimeError("Слишком большая программа для скана. Разделите её")
+        self.x = np.linspace(self.prog_lo[0], self.prog_hi[0], n[0]).tolist()
+        self.y = np.linspace(self.prog_lo[1], self.prog_hi[1], n[1]).tolist()
+        # Узлы с запасом EXT вокруг программы: касания UCS обычно чуть за её краем. Карта (Grid) -- без запаса.
+        dx, dy = self.x[1] - self.x[0], self.y[1] - self.y[0]
+        self.xe = np.r_[self.x[0] - dx * np.arange(EXT, 0, -1), self.x, self.x[-1] + dx * np.arange(1, EXT + 1)]
+        self.ye = np.r_[self.y[0] - dy * np.arange(EXT, 0, -1), self.y, self.y[-1] + dy * np.arange(1, EXT + 1)]
+        self.shots, self.poses, self.H = [], [], []
+        self.start_pose = self.fp = None
+        self.folder = None
+        self.grid = self.candidate = None
+        self.error, self.bias, self.errors, self.controls = "", 0.0, [], []
+        self.result = {}
+        self.missing = len(self.x) * len(self.y)
+        self.preview = [[None] * len(self.x) for _ in self.y]
+
+    @property
+    def views(self):
+        return len(self.shots)
+
+    def target(self):
+        return None
+
+    def touch(self, p):
+        raise RuntimeError("В режиме скана касаний нет: Z берётся по касаниям UCS")
+
+    def undo(self):
+        raise RuntimeError("Нечего отменять. Для нового скана нажмите «Начать заново»")
+
+    # --- съёмка ---
+
+    def add_shot(self, shot, pose):
+        if self.grid is not None or self.candidate is not None:
+            raise RuntimeError("Карта уже посчитана. Для нового скана нажмите «Начать заново»")
+        first = not self.shots
+        if first:
+            good = float(np.count_nonzero(shot.depth)) / shot.depth.size
+            fp = footprint(shot)
+            if shot.blocked or fp is None or good < MIN_DEPTH:
+                raise RuntimeError(f"В кадре 0 мало глубины ({good:.0%}): засвет или далеко. Наклоните камеру на "
+                                   "10-15° и/или поставьте её в 240-280 мм от детали, снимите снова")
+            self.fp, self.start_pose = fp, list(pose)
+        H = np.full((len(self.ye), len(self.xe)), np.nan) if shot.blocked else \
+            sample_heights(shot, self.xe, self.ye, self.offset)
+        self.shots.append(shot)
+        self.poses.append(list(pose))
+        self.H.append(H)
+        self._save(shot, pose)
+        self._merge()
+
+    def _save(self, shot, pose):
+        try:
+            if self.folder is None:
+                self.folder = os.path.join(OUT, time.strftime("%Y%m%d_%H%M%S") + "_mill")
+                os.makedirs(self.folder, exist_ok=True)
+            d = os.path.join(self.folder, f"shot_{len(self.shots) - 1:02d}")
+            os.makedirs(d, exist_ok=True)
+            np.savez_compressed(os.path.join(d, "depth.npz"), depth=np.round(shot.depth * 20).astype(np.uint16))
+            k = shot.intr
+            T = np.eye(4)
+            T[:3, :3], T[:3, 3] = shot.R, shot.t
+            with open(os.path.join(d, "meta.json"), "w", encoding="utf-8") as f:
+                json.dump(dict(flange=list(pose), transform=T.tolist(), info=shot.info, blocked=shot.blocked,
+                               intr=dict(width=k.width, height=k.height, fx=k.fx, fy=k.fy, cx=k.cx, cy=k.cy)), f)
+        except Exception:      # noqa: BLE001 -- журнал кадров только для разбора, карту не останавливает
+            pass
+
+    def _merge(self):
+        dz, _ = stitch(self.H) if len(self.H) > 1 else (np.zeros(1), [])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)       # узлы, которых не видел ни один кадр
+            Z = np.nanmedian(np.stack([h + d for h, d in zip(self.H, dz)]), axis=0)
+        self.merged = despeckle(Z)
+        crop = self._crop(self.merged)
+        self.missing = int(np.isnan(crop).sum())
+        self.preview = [[round(float(v), 3) if np.isfinite(v) else None for v in row] for row in crop]
+        return dz
+
+    def _crop(self, Z):
+        return Z[EXT:EXT + len(self.y), EXT:EXT + len(self.x)]
+
+    def plan_stops(self):
+        """Позиции фланца (оси UCS) для кадров: сдвиг от кадра 0 параллельно детали, высота та же."""
+        if self.fp is None:
+            raise RuntimeError("Сначала снимите кадр 0")
+        lo, hi = self.prog_lo - MARGIN, self.prog_hi + MARGIN
+        c0 = np.mean(self.fp, axis=0)
+        start = np.asarray(U.to_ucs(self.ucs, self.start_pose[:3]))
+        centers = plan_centers(lo, hi, self.fp, self.path)
+        if len(centers) > MAX_FRAMES:
+            raise RuntimeError(f"Нужно {len(centers)} кадров (больше {MAX_FRAMES}). Отведите камеру дальше")
+        return [("frame", [float(start[0] + c[0] - c0[0]), float(start[1] + c[1] - c0[1]), float(start[2])])
+                for c in centers]
+
+    # --- расчёт ---
+
+    def solve(self):
+        """Сшивка, подгонка к касаниям UCS, проверка, заполнение -> candidate или error."""
+        self.error = ""
+        self.candidate = None
+        try:
+            if len(self.H) < 2:
+                raise RuntimeError("Мало кадров для карты")
+            dz = self._merge()
+            Z = self.merged
+            xs, ys = self.xe, self.ye
+            notes = []
+            if np.max(np.abs(dz)) > MAX_SEAM:
+                raise RuntimeError(f"Кадры расходятся по Z на {np.max(np.abs(dz)):.1f} мм. Проверьте калибровку "
+                                   "камеры (hand-eye) и что рука стояла неподвижно")
+            touches = []
+            for n, c in enumerate(self.corners, 1):
+                if c is None:
+                    continue
+                z, dist = map_at(Z, xs, ys, c[0], c[1])
+                touches.append(dict(n=n, xy=[round(c[0], 1), round(c[1], 1)],
+                                    raw=None if z is None else round(z - c[2], 3), dist=dist))
+            have = [t for t in touches if t["raw"] is not None]
+            if not have:
+                raise RuntimeError("Ни у одного касания UCS нет данных карты -- Z не к чему привязать. "
+                                   "Касания должны попасть в кадры (не в засвет и не на кромку)")
+            plane = fit_plane([(t["xy"][0], t["xy"][1], t["raw"]) for t in have])
+            tilt = math.degrees(math.atan(math.hypot(plane[1], plane[2])))
+            for t in have:
+                others = [q for q in have if q is not t]
+                if len(others) >= 3:
+                    pl = fit_plane([(q["xy"][0], q["xy"][1], q["raw"]) for q in others])
+                    t["loo"] = round(t["raw"] - (pl[0] + pl[1] * t["xy"][0] + pl[2] * t["xy"][1]), 3)
+            loo = [abs(t["loo"]) for t in have if "loo" in t]
+            if len(have) < 3:
+                notes.append(f"Касаний с данными {len(have)} -- наклон карты не исправлен и не проверен")
+            elif len(have) == 3:
+                notes.append("Касаний с данными 3 -- плоскость проходит через них, независимой проверки нет")
+            if loo and max(loo) > MAX_LOO:
+                raise RuntimeError(f"Карта расходится с касаниями UCS до {max(loo):.2f} мм (допуск {MAX_LOO}). "
+                                   "Проверьте касания или переснимите")
+            X, Y = np.meshgrid(xs, ys)
+            Zfit = Z - (plane[0] + plane[1] * X + plane[2] * Y)
+            cover = float(np.isfinite(self._crop(Zfit)).mean())
+            filled, bad = fill(Zfit, xs, ys, self.path)
+            filled = self._crop(filled)
+            if bad:
+                raise RuntimeError(f"У траектории фрезы {bad} узлов без данных (засвет, кромка, недостижимые кадры). "
+                                   "Переснимите с другим наклоном камеры или выберите «Точный»")
+            self.bias, self.errors = float(plane[0]), [t.get("loo", 0.0) for t in have[1:]]
+            self.result = dict(touches=touches, tilt=round(tilt, 2), shift=round(float(plane[0]), 2),
+                               seams=[round(float(v), 2) for v in dz], cover=round(100 * cover, 1),
+                               loo=round(max(loo), 3) if loo else None, notes=notes, folder=self.folder)
+            self.preview = [[round(float(v), 3) for v in row] for row in filled]
+            self.missing = 0
+            self.candidate = Grid(self.x, self.y, filled)
+        except RuntimeError as e:
+            self.error = str(e)
+
+    def snapshot(self):
+        z = self.grid.z if self.grid is not None else self.preview
+        return dict(frame_info=self.shots[-1].info if self.shots else "", preview_only=False, mark_mode=False,
+                    fit_mm=None, mode=self.mode, size=0, x=self.x, y=self.y, digest=self.digest, z=z,
+                    target=None, tolerance=0, missing=self.missing, views=self.views, image=False, count=0,
+                    bias=self.bias, errors=self.errors, error=self.error, applicable=self.candidate is not None,
+                    ready=self.grid is not None, scan=dict(self.result, frames=self.views,
+                                                          first=self.start_pose is not None))
+
+
+class ScanGuide(Guide):
+    """Объезд кадров скана. Движения -- сдвиги на высоте кадра 0; в конце возврат и поворот к ориентации фрезы."""
+
+    def __init__(self, m, clearance=20):
+        s = m.survey
+        self.clearance = float(clearance)
+        pose = m._scan_pose()
+        if s.start_pose is None:
+            raise RuntimeError("Сначала снимите кадр 0")
+        if math.dist(pose[:3], s.start_pose[:3]) > .5 or U.axis_angle_deg(pose, s.start_pose) > .1:
+            raise RuntimeError("Рука сдвинулась после кадра 0. Начните скан заново")
+        stops = s.plan_stops()
+        good, bad, seed = [], 0, m.arm.read_joint_pose()
+        for kind, xyz in stops:
+            q = m.arm.inverse_kin((*U.from_ucs(m.ucs, xyz), *pose[3:6]), seed, m._tcp())
+            if q is None or len(q) != 6 or not np.isfinite(q).all():
+                bad += 1
+                continue
+            good.append((kind, xyz))
+            seed = q
+        if not good:
+            raise RuntimeError("Ни одна позиция скана не достижима рукой. Сдвиньте старт")
+        self.unreachable = bad
+        self.final_rpy = list(s.cut_rpy)
+        start = U.to_ucs(m.ucs, pose[:3])
+        good.append(("orient", list(start)))
+        self._init_route(good, pose, m.ucs, s.digest)
+        self.rpy = tuple(pose[3:6])
+        self.turn_target = None
+        self._check_turn(m, pose)
+
+    def _check_turn(self, m, pose):
+        if U.axis_angle_deg(pose, (0, 0, 0, *self.final_rpy)) <= .05:
+            return
+        tip = U.rot(*m.ucs[3:6]).T @ U.rot(*self.final_rpy) @ np.asarray(tip_flange())
+        flange = np.asarray(U.to_ucs(m.ucs, pose[:3]))
+        if flange[2] + tip[2] < TURN_TIP_CLEAR:
+            raise RuntimeError("После поворота к ориентации фрезы кончик окажется ближе "
+                               f"{TURN_TIP_CLEAR:g} мм к детали. Начните скан выше")
+
+    def snapshot(self):
+        d = super().snapshot()
+        d.update(scan=True, unreachable=self.unreachable)
+        return d
+
+    def _stationary(self, m):
+        pose = m._scan_pose()
+        C.require_orientation(pose, self.rpy)
+        if math.dist(pose[:3], self.expected[:3]) > self.tol:
+            raise RuntimeError("Поза изменилась. Начните скан заново")
+        return pose
+
+    def _advance(self, m):
+        if self.index < len(self.stops):
+            kind, destination = self.stops[self.index]
+            pose = self._stationary(m)
+            self._prepare(m, pose, legs(U.to_ucs(self.frame, pose[:3]), destination, -1e9), kind)
+        else:
+            self._finish(m)
+
+    def _arrive(self, m):
+        self._stationary(m)
+        m.surface_rev += 1
+        if self.kind == "frame":
+            self.phase, self.label = "scan", f"Съёмка кадра {self.index + 1}"
+            self.deadline = time.monotonic() + 35
+            m.surface_scan()
+        elif self.kind == "orient":
+            pose = m._scan_pose()
+            if U.axis_angle_deg(pose, (0, 0, 0, *self.final_rpy)) <= .05:
+                self.index += 1
+                self._finish(m)
+                return
+            target = (*pose[:3], *self.final_rpy)
+            q = m.arm.inverse_kin(target, m.arm.read_joint_pose(), m._tcp())
+            if q is None or len(q) != 6 or not np.isfinite(q).all():
+                raise RuntimeError("Поворот к ориентации фрезы недоступен. Верните ориентацию вручную")
+            m.arm.move_to_pose(target, speed_mm_s=5., acc_mm_s2=min(50., m.limits_run["acc"]), radius_mm=0.)
+            self.turn_target = target
+            self.phase, self.label = "turning", "Поворот к ориентации фрезы"
+            self.sent = time.monotonic()
+            self.deadline = self.sent + 30
+        else:
+            self._finish(m)
+
+    def _finish(self, m):
+        m.guide = None
+        m.survey.solve()
+        s = m.survey
+        if s.error:
+            m.surface_notice = s.error
+            m.msg("Скан: " + s.error, "warn")
+        else:
+            r = s.result
+            m.msg(f"Скан готов: кадров {s.views}, покрыто {r['cover']}% карты, наклон к касаниям {r['tilt']}°" +
+                  (f", проверка по касаниям до {r['loo']:.2f} мм" if r["loo"] is not None else "") +
+                  ". Проверьте карту и примените")
+
+    def tick(self, m):
+        if self.phase != "turning":
+            return super().tick(m)
+        if m.stop_requested() or not self.alive():
+            raise RuntimeError("Обход прерван. Потеряна связь со страницей или нажат СТОП")
+        if time.monotonic() > self.deadline:
+            raise RuntimeError("Поворот не закончился за 30 с")
+        if time.monotonic() - self.sent < G.SETTLE or not m.arm.is_motion_done():
+            return
+        pose = m._scan_pose()
+        if U.axis_angle_deg(pose, (0, 0, 0, *self.final_rpy)) > .1 or math.dist(pose[:3], self.turn_target[:3]) > .5:
+            raise RuntimeError("Ориентация фрезы не восстановилась. Проверьте руку")
+        self.index += 1
+        self._finish(m)
+

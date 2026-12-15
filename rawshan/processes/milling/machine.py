@@ -34,6 +34,7 @@ from rawshan.processes.milling import stream as S
 from rawshan.processes.milling import twist as T
 from rawshan.processes.milling.surface import Survey
 from rawshan.processes.milling.guided import Guide
+from rawshan.processes.milling import scan_map as SM
 from rawshan.processes.milling.setup_walk import SetupGuide
 from rawshan.processes.milling import ucs as U, wrist
 
@@ -828,7 +829,7 @@ class Machine:
         self.guide = SetupGuide(self, kind, size, clearance)
 
     def surface_plan(self, clearance=20):
-        self.guide = Guide(self, clearance)
+        self.guide = SM.ScanGuide(self, clearance) if self.survey.mode == "scan" else Guide(self, clearance)
 
     def surface_setup_start(self, owner=None, kind="", size=None, clearance=None):
         g = self.guide
@@ -882,7 +883,10 @@ class Machine:
             prog, digest = self._parse()
             self._check_cut_area(prog)
             corners = [U.to_ucs(self.ucs, p) if p else None for p in self.points]
-            survey = Survey(mode, size, prog, digest, self.zero, corners)
+            if mode == "scan":
+                survey = SM.ScanSurvey(prog, digest, self.zero, corners, self.ucs, self.fixed_rpy, SM.tip_flange())
+            else:
+                survey = Survey(mode, size, prog, digest, self.zero, corners)
         self.survey, self.surface_method = survey, mode
 
     def surface_touch(self):
@@ -926,6 +930,9 @@ class Machine:
             self._capture_thread.join(timeout=.01)
             if self._capture_thread.is_alive():
                 raise RuntimeError("Предыдущая съёмка Ferret ещё завершается. Дождитесь освобождения камеры")
+        if survey.mode == "scan":
+            self._scan_capture(survey)
+            return
         if survey.mode != "auto" or not survey.missing:
             raise RuntimeError("Для новой съёмки начните автоматический режим заново")
         pose, ucs = tuple(self._working_pose()), list(self.ucs)
@@ -973,12 +980,19 @@ class Machine:
                 raise RuntimeError("Ferret не завершила съёмку за 30 с. Кадр отменён, проверьте соединение и SDK")
             if not result.done():
                 return
-            self._working_pose()
+            if self.survey.mode == "scan":
+                self._scan_pose()
+            else:
+                self._working_pose()
             try:
                 shot, fallback = result.result()
             except Exception as exc:
                 raise RuntimeError(f"Ferret. {exc}") from exc
-            if self.survey.views:
+            if self.survey.mode == "scan":
+                self.survey.add_shot(shot, list(pose))
+                if shot.blocked:
+                    self.msg(f"Скан: кадр {self.survey.views - 1} без глубины ({shot.blocked}) -- пропущен", "warn")
+            elif self.survey.views:
                 self.survey.add_view(shot)
             else:
                 if fallback:
@@ -994,6 +1008,38 @@ class Machine:
             self.msg(self.surface_notice, "warn")
         self.scanning = None
         self.surface_rev += 1
+
+    def _scan_pose(self):
+        """Поза для скана камерой: рука стоит, кадры базы; камеру можно наклонить к ориентации фрезы
+        до SM.TILT_MAX_DEG (против засвета). Карта всё равно считается под ориентацию фрезы из UCS."""
+        C.require_frame(self.arm)
+        if not self.arm.is_motion_done():
+            raise RuntimeError("Рука ещё движется")
+        pose = self._read_pose()
+        if self.fixed_rpy is not None and U.axis_angle_deg(pose, (0, 0, 0, *self.fixed_rpy)) > SM.TILT_MAX_DEG:
+            raise RuntimeError(f"Камера наклонена к ориентации фрезы больше чем на {SM.TILT_MAX_DEG:g}°")
+        return pose
+
+    def _scan_capture(self, survey):
+        from rawshan.processes.milling import surface_camera
+        if survey.candidate is not None or survey.grid is not None:
+            raise RuntimeError("Карта уже посчитана. Для нового скана нажмите «Начать заново»")
+        if survey.views and not self.guiding:
+            raise RuntimeError("Кадр 0 уже снят. Рассчитайте обход или начните заново")
+        pose, ucs = tuple(self._scan_pose()), list(self.ucs)
+        cancel, result = threading.Event(), Future()
+
+        def worker():
+            try:
+                result.set_result((surface_camera.capture(ucs, pose, cancel), ""))
+            except Exception as exc:
+                result.set_exception(exc)
+
+        thread = threading.Thread(target=worker, daemon=True, name="mill-ferret-scan")
+        thread.start()
+        self._capture_thread = thread
+        self.scanning = pose, cancel, result
+        self._scan_deadline = time.monotonic() + 30
 
     def _zcorr(self, digest=None):
         if self.surface_method == "fast":
@@ -1044,7 +1090,7 @@ class Machine:
         self.fixed_rpy = list(d["fixed_rpy"])
         self.point_poses = list(d.get("point_poses", [None] * 4))
         self.twist = twist
-        if d.get("surface_method") in ("fast", "precise", "auto"):
+        if d.get("surface_method") in ("fast", "precise", "scan"):
             self.surface_method = d["surface_method"]
         self._changed()
         self.msg(f"UCS «{name}» загружен (от {d.get('created', '?')}). Проверьте: поводите руку -- "

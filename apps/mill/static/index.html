@@ -177,7 +177,7 @@
         <div id="sf-modes">
           <button data-sf="fast">Быстрый<small>Плоскость UCS · 3–4 точки</small></button>
           <button data-sf="precise">Точный<small>Касания по сетке · 3×3 или 5×5</small></button>
-          <button data-sf="auto">Автоматический<small>Ferret + 4 касания · опытный</small></button>
+          <button data-sf="scan">Скан камерой<small>Ferret · объезд над траекторией</small></button>
         </div>
         <div id="sf-guide"></div>
         <div class="rs-row" id="sf-links">
@@ -215,7 +215,7 @@
               <strong id="sf-title"></strong>
               <div id="sf-progress"></div>
               <div id="walk-plan" hidden>
-                <div class="rs-row"><label for="walk-height">Переход Z, мм</label>
+                <div class="rs-row"><label for="walk-height" id="walk-height-label">Переход Z, мм</label>
                   <input id="walk-height" type="number" class="rs-inp num" min="20" max="80" value="20" step="1">
                   <button class="rs-b" id="walk-calc">Рассчитать обход</button></div>
                 <div class="rs-muted">Расчёт без движения. Перед запуском сверьте позиции в таблице.</div>

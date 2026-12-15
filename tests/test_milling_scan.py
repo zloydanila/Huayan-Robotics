@@ -1,0 +1,179 @@
+"""Карта Z сканом камерой (scan_map): план кадров, сшивка, подгонка к касаниям UCS, объезд без робота и камеры."""
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+
+import test_milling_machine as fixture
+from rawshan.processes.milling import guided, scan_map as SM, surface_camera, ucs as U
+from rawshan.processes.milling import programs as P
+
+BIG = "G21 G90\nG0 Z5\nG0 X0 Y0\nG1 Z-1 F600\nG1 X100\nY80\nX0\nY0\nG0 Z5\nM30\n"
+
+
+def surface(x, y):
+    """Истинная поверхность в осях UCS: наклон (как от погрешности hand-eye) + бугор 0,8 мм в середине."""
+    return 0.3 + 0.004 * x - 0.003 * y + 0.8 * np.exp(-((x - 50) ** 2 + (y - 40) ** 2) / 400)
+
+
+class FakeShot:
+    """Кадр 80 x 60 мм, 1 пиксель = 1 мм, центр -- под фланцем. bias -- ошибка кадра по Z (сшивка её убирает)."""
+
+    def __init__(self, cx, cy, bias=0.0, blocked=""):
+        self.depth = np.full((60, 80), 250.0, np.float32)
+        self.cx, self.cy, self.bias = cx, cy, bias
+        self.intr = SimpleNamespace(width=80, height=60, fx=250., fy=250., cx=40., cy=30.)
+        self.R, self.t = np.eye(3), np.zeros(3)
+        self.info, self.blocked = "ИК 24/24 · глубина 24/24", blocked
+
+    def _project(self, u, v, d):
+        x = self.cx + (np.asarray(u, float) - 40)
+        y = self.cy + (np.asarray(v, float) - 30)
+        return np.c_[x, y, surface(x, y) + self.bias]
+
+
+class PureTest(unittest.TestCase):
+    def test_plan_skips_frames_without_path(self):
+        path = np.array([[x, 10.0] for x in np.linspace(0, 200, 50)])
+        fp = (np.array([0., 0.]), np.array([80., 60.]))
+        all_ = SM.plan_centers(np.array([0., 0.]), np.array([200., 200.]), fp, None)
+        kept = SM.plan_centers(np.array([0., 0.]), np.array([200., 200.]), fp, path)
+        self.assertLess(len(kept), len(all_))
+        self.assertTrue(all(abs(c[1] - 10) <= 0.4 * 60 for c in kept))
+
+    def test_stitch_and_fit(self):
+        Z = np.zeros((10, 10))
+        H = [Z.copy(), Z + 0.5, Z - 0.3]
+        H[1][:, :3] = np.nan
+        dz, pairs = SM.stitch(H)
+        np.testing.assert_allclose(dz, [0, -0.5, 0.3], atol=1e-6)
+        self.assertEqual(len(pairs), 3)
+        pl = SM.fit_plane([(0, 0, 1.0), (100, 0, 2.0), (0, 50, 0.5), (100, 50, 1.5)])
+        np.testing.assert_allclose(pl, [1.0, 0.01, -0.01], atol=1e-9)
+
+    def test_fill_refuses_holes_on_the_path(self):
+        xs, ys = np.arange(0, 100, 5.), np.arange(0, 60, 5.)
+        Z = np.zeros((len(ys), len(xs)))
+        Z[:, 12:] = np.nan                                 # x >= 60 -- нет данных
+        far = np.array([[10., 10.], [20., 30.]])
+        out, bad = SM.fill(Z, xs, ys, far)
+        self.assertEqual(bad, 0)
+        self.assertTrue(np.isfinite(out).all())
+        _, bad = SM.fill(Z, xs, ys, np.array([[95., 30.]]))
+        self.assertGreater(bad, 0)
+
+
+class ScanTest(unittest.TestCase):
+    def setUp(self):
+        self.t = fixture.MachineTest()
+        self.t.setUp()
+        self.addCleanup(self.t.tearDown)
+        P.save("big.nc", BIG)
+        self.t.wall(0.)
+        self.arm, self.m = self.t.arm, self.t.m
+        self.m.open_program("big.nc")
+        self.owner = 41
+        self.arm.move_to_pose = self.move
+        for p in (patch.object(guided, "SETTLE", 0), patch.object(SM, "OUT", tempfile.mkdtemp()),
+                  patch.object(SM, "tip_flange", return_value=np.zeros(3))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def move(self, pose, speed_mm_s, acc_mm_s2, radius_mm):
+        self.assertEqual(radius_mm, 0)
+        self.assertLessEqual(speed_mm_s, 20)
+        self.arm.moves.append(tuple(pose))
+        self.arm.p[:] = pose
+
+    def cmd(self, name, **args):
+        self.m.command("surface_" + name, rev=self.m.surface_rev, **args)
+
+    def capture(self, bias_per_shot=0.2):
+        n = [0]
+
+        def cap(ucs, pose, cancel):
+            x, y, _ = U.to_ucs(ucs, pose[:3])
+            n[0] += 1
+            return FakeShot(x, y, bias=bias_per_shot * (n[0] - 1))
+        return cap
+
+    def go_start(self, rpy=(0, 90, 0)):
+        # Фланец над серединой программы, 150 мм от стены (+Z UCS = -X базы, +Y UCS = +Z базы).
+        self.arm.p[:] = (*U.from_ucs(self.m.ucs, [50, 40, 150]), *rpy)
+        self.m.tick()
+
+    def run_scan(self):
+        self.cmd("mode", mode="scan")
+        with patch.object(surface_camera, "capture", side_effect=self.capture()):
+            self.cmd("scan")
+            self.assertTrue(self.t.ticks(lambda: self.m.scanning is None, 3))
+            self.assertEqual(self.m.survey.views, 1, self.m.surface_notice)
+            self.cmd("plan", clearance=20)
+            frames = [s for s in self.m.guide.stops if s[0] == "frame"]
+            self.assertGreater(len(frames), 1)
+            self.assertEqual(self.m.guide.stops[-1][0], "orient")
+            for _, xyz in frames:
+                self.assertAlmostEqual(xyz[2], 150, places=6)       # только сдвиги на высоте кадра 0
+            self.cmd("start", owner=self.owner)
+            for _ in range(2000):
+                g = self.m.guide
+                if not g:
+                    break
+                g.heartbeat(self.owner)
+                self.m.tick()
+                if self.m.scanning:
+                    time.sleep(.002)
+        self.assertIsNone(self.m.guide, self.m.surface_notice)
+        return self.m.survey
+
+    def test_scan_fit_and_apply(self):
+        self.go_start()
+        s = self.run_scan()
+        self.assertEqual(s.error, "")
+        self.assertIsNotNone(s.candidate)
+        r = s.result
+        self.assertEqual(len([t for t in r["touches"] if t["raw"] is not None]), 4)
+        self.assertLess(r["loo"], 0.05)
+        for x, y in ((50, 40), (20, 60), (90, 10)):                  # карта = бугор без наклона
+            bump = 0.8 * np.exp(-((x - 50) ** 2 + (y - 40) ** 2) / 400)
+            self.assertAlmostEqual(s.candidate(x, y), bump, delta=0.05)
+        np.testing.assert_allclose(self.arm.p[:3], U.from_ucs(self.m.ucs, [50, 40, 150]), atol=1e-6)
+        self.cmd("apply", reset_z=1)
+        self.assertIs(self.m._zcorr(), s.grid)
+        self.assertTrue(self.m.snapshot()["surface"]["ready"])
+
+    def test_tilted_camera_returns_to_cutter_orientation(self):
+        self.go_start(rpy=(0, 78, 0))                               # 12° против засвета
+        s = self.run_scan()
+        self.assertEqual(s.error, "")
+        self.assertLess(U.axis_angle_deg(self.arm.p, (0, 0, 0, *self.m.fixed_rpy)), .05)
+        self.m._working_pose()                                      # фрезеровка снова принимает позу
+
+    def test_too_much_tilt_and_dark_first_frame(self):
+        self.go_start(rpy=(0, 60, 0))
+        self.cmd("mode", mode="scan")
+        with self.assertRaisesRegex(RuntimeError, "наклонена"):
+            self.cmd("scan")
+        self.go_start()
+        dark = FakeShot(50, 40)
+        dark.depth[:] = 0
+        dark.depth[:5, :5] = 250
+        with patch.object(surface_camera, "capture", return_value=dark):
+            self.cmd("scan")
+            self.assertTrue(self.t.ticks(lambda: self.m.scanning is None, 3))
+        self.assertEqual(self.m.survey.views, 0)
+        self.assertIn("мало глубины", self.m.surface_notice)
+        with self.assertRaises(RuntimeError):
+            self.cmd("plan", clearance=20)
+
+    def test_needs_tip_calibration(self):
+        with patch.object(SM, "tip_flange", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "milling_camera_tip"):
+                self.cmd("mode", mode="scan")
+
+
+if __name__ == "__main__":
+    unittest.main()
