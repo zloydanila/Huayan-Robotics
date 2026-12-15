@@ -371,6 +371,26 @@ class ElfinArm:
         return self.cps.HRIF_MoveC(self.box_id, self.rbt_id, list(start[:6]), list(via[:6]), list(end[:6]),
                                    0, 1, 0, speed_mm_s, acc_mm_s2, radius_mm, "TCP", "Base", str(int(cmd_id)))
 
+    # --- control box outputs (docs/tool_io.md: valves, spindle start -- 24 V PNP outputs of the box) ---------
+
+    def set_box_do(self, bit: int, on: bool):
+        """Box digital output `bit` on / off now (HRIF_SetBoxDO)."""
+        self._check(self.cps.HRIF_SetBoxDO(self.box_id, int(bit), 1 if on else 0), "SetBoxDO")
+
+    def read_box_do(self, bit: int) -> bool:
+        result = []
+        self._check(self.cps.HRIF_ReadBoxDO(self.box_id, int(bit), result), "ReadBoxDO")
+        return bool(int(float(result[0]))) if result else False
+
+    def box_do_before_target(self, bit: int, on: bool, dist_mm: float):
+        """Box DO `bit` switched by the controller itself dist_mm before the end of a move
+        (HRIF_SetIOBeforeTarget, mode 1 = distance, 1..1000 mm; the robot standing -- at once). WHICH move
+        (the one running or the next queued) is not checked on the robot yet -- docs/tool_io.md."""
+        m = 1 << int(bit)
+        d = int(round(min(1000.0, max(1.0, float(dist_mm)))))
+        self._check(self.cps.HRIF_SetIOBeforeTarget(self.box_id, self.rbt_id, 0, 0, m, m if on else 0, 0, 0,
+                                                    0, 0, 0, 0, 0.0, 0.0, 1, d), "SetIOBeforeTarget")
+
     def current_cmd_id(self) -> int:
         """cmd_id of the queued command being executed now (-1 when the queue is empty)."""
         result = []
