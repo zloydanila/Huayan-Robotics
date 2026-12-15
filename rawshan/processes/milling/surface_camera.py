@@ -133,6 +133,8 @@ def average(cam, cancel, frames=24, warmup=3.0, *, stats=None):
         if time.monotonic()-start > warmup + 10:
             break
         f = cam.read(timeout_ms=200)
+        if f is None and getattr(cam, "done", False) is True:
+            break
         if f is None or time.monotonic()-start < warmup:
             continue
         if ni < frames and f.ir_gray is not None:
@@ -205,6 +207,18 @@ def capture(ucs, pose, cancel, *, raw=False):
             transform = transform_for(ucs, pose, calibration())
         except (RuntimeError, ValueError, OSError, KeyError, TypeError, ImportError) as exc:
             raise CalibrationError(str(exc)) from exc
+    from rawshan.hw.camera.ferret_bridge import Bridge, endpoint
+    path = endpoint()
+    if path:
+        stats = {}
+        if cancel.is_set():
+            raise RuntimeError("Съёмка отменена")
+        with Bridge(path, cancel) as cam:
+            depth, ir = average(cam, cancel, warmup=0, stats=stats)
+            intr = cam.intrinsics
+        depth = apply_pattern(depth)
+        stats["info"] = "USB-сервис · " + stats["info"]
+        return Shot(depth, intr, transform, _preview(depth, ir), **stats)
     try:
         from pyorbbecsdk import OBDepthPrecisionLevel
         from rawshan.hw.camera.ferret_camera import FerretCamera

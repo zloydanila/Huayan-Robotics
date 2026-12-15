@@ -1,4 +1,10 @@
-# Rawshan · состояние на 15 декабря 2026
+# Rawshan · состояние на 16 декабря 2026
+
+**Архив ветки `codex/mill-servoesj-fix`**. В [Gerb_A4](../Gerb_A4/README.md)
+сохранены исходный герб, фрагмент короны, изображения и ZIP. Снимок `58644a6f`
+содержит примеры до добавления [экспериментального сервиса Ferret](mac.md#экспериментальный-сервис-ferret).
+Стабильный захват глубины на Mac не подтверждён. Последующие эксперименты с картой
+и симулятором находятся отдельно в [codex/mill-telemetry-lab](https://github.com/zloydanila/Huayan-Robotics/tree/codex/mill-telemetry-lab).
 
 **[ServoEsJ и проверка J6](../rawshan/processes/milling/README.md#полный-цикл-servoesj)**.
 Ветка `codex/mill-servoesj-fix` от `claude/rawshan-dev`. В панели 8100 доступны
