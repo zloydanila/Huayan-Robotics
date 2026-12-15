@@ -146,8 +146,10 @@ class Guide:
     def _stationary(self, m):
         pose = m._working_pose()
         C.require_orientation(pose, self.rpy)
-        if math.dist(pose[:3], self.expected[:3]) > self.tol:
-            raise RuntimeError("Исходная поза изменилась. Рассчитайте маршрут заново")
+        drift = math.dist(pose[:3], self.expected[:3])
+        if drift > self.tol:
+            raise RuntimeError(f"Исходная поза изменилась на {drift:.3f} мм (допуск {self.tol:g} мм, "
+                               f"этап «{self.label}»). Рассчитайте маршрут заново")
         return pose
 
     def start_motion(self, m, owner):
@@ -257,7 +259,7 @@ class Guide:
             raise RuntimeError("Проверьте направление и скорость подвода")
         now = time.monotonic()
         if self.phase == "hold":
-            if (direction, speed) == (self.hold_dir, self.hold_speed) and not self.hold_stopped:
+            if (direction, speed) == (self.hold_dir, self.hold_speed) and not self.hold_stopped and now <= self.hold_until:
                 self.hold_until = now + HOLD_WATCHDOG
             return                                  # другое направление -- после остановки
         if self.phase != "wait":
@@ -285,6 +287,7 @@ class Guide:
             if "code=20018" in str(e) or "code=49606" in str(e):
                 return
             raise
+        self.hold_rev = m.surface_rev
         self.hold_dir, self.hold_speed, self.hold_stopped = direction, speed, False
         self.hold_until = now + HOLD_WATCHDOG
         self.sent = now
@@ -293,8 +296,12 @@ class Guide:
         m.surface_rev += 1
 
     def release(self, m, owner):
-        if self.phase == "hold" and owner == self.owner:
-            self.hold_until = 0.
+        if owner == self.owner:
+            if self.phase == "hold":
+                self.hold_until = 0.
+            elif self.phase == "wait":
+                # Отпускание могло обогнать первый запрос на подвод.
+                m.surface_rev += 1
 
     def _hold_tick(self, m, now):
         p = U.to_ucs(self.frame, m.pose[:3])
@@ -315,9 +322,12 @@ class Guide:
         m.surface_rev += 1
 
     def _arrive(self, m):
-        self._stationary(m)
+        pose = self._stationary(m)
         m.surface_rev += 1
         if self.kind == "contact":
+            # Командную точку уже проверили, теперь фиксируем фактическую позу один раз.
+            self.expected = tuple(pose)
+            self.tol = POSE_TOL
             self.phase, self.label = "wait", "Ожидаю ручное касание"
         elif self.kind == "frame":
             self.phase, self.label = "scan", "Съёмка Ferret"
@@ -342,8 +352,10 @@ class Guide:
                 self._advance(m)
             return
         if self.phase == "wait":
-            if math.dist(m.pose[:3], self.expected[:3]) > POSE_TOL or not m.arm.is_motion_done():
-                raise RuntimeError("Внешнее движение во время ожидания. Обход отменён")
+            drift = math.dist(m.pose[:3], self.expected[:3])
+            if drift > POSE_TOL or not m.arm.is_motion_done():
+                raise RuntimeError(f"Внешнее движение во время ожидания. Точка {self.index+1}, "
+                                   f"смещение {drift:.3f} мм, допуск {POSE_TOL:g} мм. Обход отменён")
             return
         if self.phase == "hold":
             self._hold_tick(m, now)

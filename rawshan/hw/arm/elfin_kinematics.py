@@ -149,11 +149,6 @@ def fk(q_deg, tcp=None):
 
 
 # --- inverse -----------------------------------------------------------------------------------------------
-def _signed_angle(a, b, axis):
-    """Angle (rad) turning unit vector a into b about axis (a, b perpendicular to axis)."""
-    return math.atan2(float(np.dot(np.cross(a, b), axis)), float(np.dot(a, b)))
-
-
 def _wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
 
@@ -185,34 +180,23 @@ def ik_all(pose, tcp=None, q4_hint=0.0, q6_hint=0.0):
             # in the arm's plane: x = -A2 sin q2 + D4 sin(q3 - q2), z = A2 cos q2 + D4 cos(q3 - q2)
             phi = math.atan2(x, zs) - math.atan2(D4 * math.sin(q3), A2 + D4 * math.cos(q3))
             q2 = -phi
-            base = [math.degrees(q1), math.degrees(q2), math.degrees(q3), 0.0, 0.0, 0.0]
-            F = joint_frames(base)
-            z4, z6 = F[3][:3, 2], R[:, 2]
-            y5_0 = F[4][:3, 2]                                  # J5's axis with q4 = 0
-            n = np.cross(z4, z6)
-            nn = float(np.linalg.norm(n))
-            wrists = []
-            if nn < 1e-9:                                       # J5 = 0 or 180: J4 free
-                wrists.append(math.radians(q4_hint))
+            # The first three URDF rotations up to the J4 axis reduce to Rz(q1) Ry(q3-q2).
+            # The spherical wrist is Rz(q4) Ry(q5) Rz(q6) in this frame. Decompose once per
+            # elbow instead of rebuilding all seven joint frames for each possible wrist flip.
+            W = _rpy_rad(0., q3 - q2, q1).T @ R
+            sin5 = math.hypot(W[0, 2], W[1, 2])
+            if sin5 < 1e-9:
+                q4 = math.radians(q4_hint)
+                q5 = 0. if W[2, 2] >= 0 else math.pi
+                axis = _rpy_rad(0., q5, q4).T @ W[:, 0]
+                wrists = [(q4, q5, math.atan2(axis[1], axis[0]))]
             else:
-                n /= nn
-                for s in (1, -1):
-                    wrists.append(_signed_angle(y5_0, s * n, z4))
-            for q4 in wrists:
-                q = base[:]
-                q[3] = math.degrees(q4)
-                F = joint_frames(q)
-                # q5: turns J6's axis (as it is with q5 = 0) into the flange's z, about J5's axis
-                z5 = F[4][:3, 2]
-                z6_0 = joint_frames(q[:4] + [0.0, 0.0])[5][:3, 2]
-                q5 = _signed_angle(z6_0, z6, z5)
-                q[4] = math.degrees(q5)
-                F = joint_frames(q)
-                x6_0 = F[6][:3, 0]                              # the flange's x with q6 = 0
-                q6 = _signed_angle(x6_0, R[:, 0], R[:, 2])
-                q[5] = math.degrees(_wrap(q6))
-                q = [math.degrees(_wrap(math.radians(v))) for v in q]
-                out.append(q)
+                q4 = math.atan2(W[1, 2], W[0, 2])
+                q5 = math.atan2(sin5, W[2, 2])
+                q6 = math.atan2(W[2, 1], -W[2, 0])
+                wrists = [(q4, q5, q6), (q4 + math.pi, -q5, q6 + math.pi)]
+            for wrist in wrists:
+                out.append([math.degrees(_wrap(v)) for v in (q1, q2, q3, *wrist)])
     return out
 
 

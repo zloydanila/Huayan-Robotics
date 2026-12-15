@@ -14,12 +14,14 @@
 | Покраска, карта слоя, движение | [Модель](rawshan/processes/paint/README.md) · [Интерфейс](docs/simulation.md#покраска-3d) | `apps/web/paint/`, `experiments/paint/`, `rawshan/processes/paint/` |
 | Скан детали, стол, качество сетки | [Скан объекта](docs/object_scan.md) | `rawshan/scan/object/` |
 | Фрезеровка, UCS, G-code | [Подход](rawshan/processes/milling/README.md) · [Карта Z](docs/milling_surface.md) | `apps/mill/` (8100), `rawshan/processes/milling/` |
+| ServoEsJ, тряска, скан и пять касаний | [Цикл в модели](rawshan/processes/milling/README.md#герб-а4-со-сканом-и-пятью-касаниями) · [Скан камерой](docs/milling_surface.md#скан-камерой) | `rawshan/processes/milling/{servo,scan_map,guided,machine}.py`, `experiments/milling/{servo_cycle_sim,scan_cycle_sim}.py`, `tests/test_milling_{cycle,scan,servo}.py` |
 | Снятие материала, робот и карта Z в 3D | [Модель заготовки](rawshan/processes/milling/README.md#снятие-материала-в-3d) | `apps/mill/static/material*`, `rawshan/processes/milling/{material,programs}.py`, `experiments/milling/material_preview.py`, `tests/test_milling_material.py` |
 | Штукатурка и стена | [Симулятор](docs/simulation.md#штукатурка) · [Смесь и вся стена](rawshan/processes/plaster/README.md#свежая-смесь) · [Скан](rawshan/scan/README.md) | `apps/web/plaster/`, `experiments/sim/plaster_{cycle,motion,preview,physics,whole}.py`, `tests/test_plaster_*.py`, `rawshan/processes/plaster/`, `rawshan/scan/` |
 | Оборудование | [Рука](rawshan/hw/arm/README.md) · [Камера](rawshan/hw/camera/README.md) · [Привязка](docs/handeye.md) · [QuickLink](docs/quicklink.md) | `rawshan/hw/`, `rawshan/calib/`, [движение](rawshan/motion/README.md) |
 | Проверки | [Тесты по задаче](tests/README.md) · [Запуск Mac](docs/mac.md) · [Выезд](docs/robot_test_checklist.md) | `tests/`, `rawshan/station/sim/` |
 
 - Общайся по-русски. Рабочая ветка проекта на GitHub — `claude/rawshan-dev`.
+  Для фрезеровки исходная ветка — `mill-camera-scan`.
   Проверяй фактические ветку и адрес перед отправкой. В `master` без прямой просьбы не сливай.
 - По умолчанию работай в симуляторе. На Mac для покраски есть `./Paint-sim.command`.
   На экране покраски есть переход к симуляции слоя штукатурки. Для скана стены используй `python apps/web/server.py --sim wall` в окружении проекта.

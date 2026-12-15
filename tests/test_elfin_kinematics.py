@@ -42,6 +42,15 @@ class Kinematics(unittest.TestCase):
             got = K.ik(K.fk(q), q + rng.normal(0.0, 2.0, 6))
             np.testing.assert_allclose(got, q, atol=1e-4)
 
+    def test_wrist_singularities_preserve_hint_and_tcp(self):
+        for angle in (0., 180., -180.):
+            q = [26., 11., 95., 47., angle, -39.]
+            tcp = [30., -23., 110., 20., -13., 3.]
+            solutions = K.ik_all(K.fk(q, tcp), tcp, q4_hint=q[3])
+            self.assertTrue(any(abs(x[3] - q[3]) < 1e-7 for x in solutions))
+            for x in solutions:
+                np.testing.assert_allclose(K.fk_T(x, tcp), K.fk_T(q, tcp), atol=1e-6)
+
     def test_eight_solutions_in_the_open(self):
         self.assertEqual(len(K.ik_all(K.fk([10, 20, 60, 30, 40, 50]))), 8)
 

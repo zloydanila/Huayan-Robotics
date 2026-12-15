@@ -46,19 +46,29 @@ def setup(name, digest, machine, *, archive=False, ucs_zero=False):
                 flange=ucs.rot(*_vector(rpy, 3)).tolist(), estimated=estimated,
                 arm=[K.D1, K.A2, K.D4, K.D6], limits=[K.JOINT_MIN, K.JOINT_MAX],
                 archive=archive, ucsZero=ucs_zero, measured=measured, mode=mode, surface=None)
-    if mode in ("precise", "auto"):
+    if mode in ("precise", "auto", "scan"):
         if not surface.get("ready"):
             data["notice"] = "Карта Z не применена. Показана плоскость UCS."
         else:
             if not measured or m.get("program") != name or surface.get("digest") != digest:
                 raise ValueError("Карта Z не соответствует программе. Пересоберите карту")
             x, y = surface["x"], surface["y"]
+            max_axis = 160 if mode == "scan" else 101
             for axis in (x, y):
-                if not 2 <= len(axis) <= 101 or not np.isfinite(axis).all() or axis[1] <= axis[0] or not np.allclose(
+                if not 2 <= len(axis) <= max_axis or not np.isfinite(axis).all() or axis[1] <= axis[0] or not np.allclose(
                         np.diff(axis), axis[1]-axis[0], rtol=1e-8, atol=1e-9):
                     raise ValueError("Неверные оси карты Z")
             correction = Grid(x, y, np.asarray(surface["z"], dtype=float))
-            data["surface"] = dict(kind="grid", x=x, y=y, z=correction.z)
+            stock = correction
+            ring = surface.get("viewer_ring") if mode == "scan" else None
+            if ring:
+                # The measured outer ring is for material under the cutter edges only.
+                # All motion and chord refinement must still use the original program grid.
+                z = [[a, *row, b] for (a, b), row in zip(ring["sides"], correction.z, strict=True)]
+                stock = Grid([x[0] - correction.dx, *x, x[-1] + correction.dx],
+                             [y[0] - correction.dy, *y, y[-1] + correction.dy],
+                             np.array([ring["bottom"], *z, ring["top"]], dtype=float))
+            data["surface"] = dict(kind="grid", x=list(stock.x), y=list(stock.y), z=stock.z)
     elif measured and mode == "fast" and m.get("twist"):
         pts = [_vector(p, 3) for p in m["ucs_points"][1:4]]
         correction = Twist(*pts)

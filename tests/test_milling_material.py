@@ -93,6 +93,10 @@ class Material(unittest.TestCase):
         survey.grid = survey.candidate
         state["surface"] = survey.snapshot()
         self.assertEqual(scene()["surface"]["z"][1][1], .123456)
+        state["surface"]["mode"] = "scan"
+        self.assertEqual(scene()["surface"]["z"][1][1], .123456)
+        state["surface"]["viewer_ring"] = dict(bottom=[0]*5, top=[0]*5, sides=[[0, 0]]*3)
+        self.assertEqual(scene()["surface"]["z"][2][2], .123456)
         state["surface"]["digest"] = "old"
         with self.assertRaisesRegex(P.ProgramError, "не соответствует"):
             scene()

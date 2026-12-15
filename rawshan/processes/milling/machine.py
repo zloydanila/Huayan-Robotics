@@ -314,13 +314,18 @@ class Machine:
             raise RuntimeError(f"неизвестная команда {name}")
         kw = {k: v for k, v in kw.items() if k in COMMANDS[name]}
         if name in ("surface_hold", "surface_release"):
-            # Повторяется каждые 100 мс: без проверки rev (он меняется) и без сброса уведомлений.
+            # Все повторы привязаны к одному ожиданию. Отпускание принимаем и со старой ревизией.
             if not self.guiding:
                 if name == "surface_hold":
                     raise RuntimeError("Нет активного обхода")
                 return
             self._need_arm()
             if name == "surface_hold":
+                valid = {self.surface_rev}
+                if self.guide.phase == "hold":
+                    valid.add(self.guide.hold_rev)
+                if kw.get("rev") not in valid or self.stop_requested():
+                    raise RuntimeError("Ожидание касания изменилось. Отпустите кнопку подвода")
                 self.guide.hold(self, kw.get("owner"), {"z+": 1, "z-": -1}.get(kw.get("dir")), kw.get("speed"))
             else:
                 self.guide.release(self, kw.get("owner"))
@@ -1582,6 +1587,7 @@ class Machine:
         arm = self.arm
         if not sv.get("k_raw"):
             sv["filter"] = SV.JointFilter()
+            sv["last_wire"] = None
             sv["k_raw"] = 0
             self._working_pose()
             S.verify_target(arm, dict(to=ch["poses"][0], approach="начало участка ServoEsJ"))
@@ -1621,7 +1627,7 @@ class Machine:
             q_nom = None
             if filt.ok:
                 try:
-                    q_nom = KIN.ik(tuple(float(v) for v in ch["poses"][k]), q, tcp)
+                    q_nom = KIN.ik(tuple(float(v) for v in ch["poses"][k]), q, tcp, limits=self.limits)
                 except Exception:                         # noqa: BLE001 -- без фильтра, как раньше
                     q_nom = None
             filt.add(q, q_nom)
@@ -1631,6 +1637,17 @@ class Machine:
             sv["seed"] = list(q)
             sv["k_raw"] += 1
         ready = filt.take(final=sv["k_raw"] >= n)
+        # Check the final angles at the precision actually sent by servo_esj_points.
+        for index, values in enumerate(ready, sv["k_ik"]):
+            wire = [round(v, 4) for v in values]
+            pt = SR.ReachPoint(index, 0, 0)
+            SR._judge(wire, self.limits, pt)
+            prev = sv["last_wire"]
+            if not np.isfinite(wire).all() or pt.status == "bad":
+                raise RuntimeError(f"ServoEsJ после фильтра, точка {index}: {pt.reason or 'некорректные углы'}")
+            if prev is not None and (np.abs(np.subtract(wire, prev)) > sv["jump"] * SV.DT_S).any():
+                raise RuntimeError(f"Превышение скорости сустава ServoEsJ после фильтра, точка {index}")
+            sv["last_wire"] = wire
         sv["joints"].extend(ready)
         sv["k_ik"] += len(ready)
 
@@ -1789,7 +1806,7 @@ class Machine:
                  else "prefill" if sv.get("prepared") is not None else "ik")
         stream = dict(period_ms=round(sv["dt"]*1000), chunk=sv["ci"] + 1, chunks=len(sv["chunks"]), phase=phase,
                       points=len(sv["chunks"][sv["ci"]]["poses"]), solved=sv["k_ik"], accepted=sv["k_push"],
-                      ik_per_s=sv.get("ik_per_s"))
+                      ik_per_s=sv.get("ik_per_s"), filter_reason=getattr(sv.get("filter"), "reason", ""))
         return dict(remaining_s=round(left), plan_pct=round(100.0 * (1 - left / total), 1), slow=None,
                     servo=stream)
 

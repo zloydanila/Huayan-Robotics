@@ -1,5 +1,13 @@
 # tests/ — автотесты без робота и камеры
 
+[Цикл Ferret и ServoEsJ](../rawshan/processes/milling/README.md#герб-а4-со-сканом-и-пятью-касаниями)
+проверяет `test_milling_cycle.Cycle.test_camera_five_touches_and_quantized_servo`.
+Для короткого прогона используются синтетическая стена и камера с калибровками проекта.
+В `test_milling_scan` проверяются сетка с разными шагами, перекрытия кадров, пропуски на длинных
+ходах, возврат к ориентации UCS и отмена пяти касаний. В `test_milling_servo` есть смена
+подачи на погружении, разгон на поворотах и ограничение памяти фильтра.
+Для сверки всех ветвей запястья запустите `test_elfin_kinematics`.
+
 Для [снятия материала в 3D](../rawshan/processes/milling/README.md#снятие-материала-в-3d)
 используйте `python -m unittest discover -s tests -p test_milling_material.py`.
 Проверяются точность передачи дуг, устаревшие файлы, доступ без контроллера и

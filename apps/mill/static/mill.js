@@ -568,6 +568,7 @@
         rh += '<div class="rs-muted">ServoEsJ · ' + sv.period_ms + ' мс · участок ' + sv.chunk + "/" + sv.chunks + " · " +
           phase[sv.phase] + " · рассчитано " + sv.solved + ", принято " + sv.accepted + " из " + sv.points +
           " точек" + (sv.ik_per_s ? " · при подготовке " + sv.ik_per_s + " точек/с" : "") +
+          (sv.filter_reason ? " · фильтр углов отключён (" + esc(sv.filter_reason) + ")" : "") +
           ". Прогресс движения оценочный.</div>";
       }
       if (view && same && run.line && run.line !== runLine) {
@@ -974,11 +975,11 @@
   function startHold(btn) {
     stopHold();
     if (Date.now() - lastRendered > 1200 || !walkVisible()) return;
-    var dir = +btn.dataset.hold > 0 ? "z+" : "z-";
+    var dir = +btn.dataset.hold > 0 ? "z+" : "z-", holdRev = state.machine.surface.rev;
     holdBtn = btn; btn.classList.add("held");
     var tick = function () {
       if (Date.now() - lastRendered > 1200) { stopHold(); return; }
-      api("POST", "/cmd/surface_hold", {rev:state.machine.surface.rev, owner:owner, dir:dir, speed:holdSpeed})
+      api("POST", "/cmd/surface_hold", {rev:holdRev, owner:owner, dir:dir, speed:holdSpeed})
         .then(function (r) { if (!r || !r.ok) { cmdError(r && r.error || "Подвод не принят"); stopHold(); } })
         ["catch"](function () { stopHold(); });
     };
@@ -1007,7 +1008,7 @@
   function walkUi(p, raw, free, targetOk) {
     var g = p.guide, active = !!(g && g.active);
     var canPlan = !p.image && !p.scanning && !p.error && !p.applicable && !p.ready && (p.mode === "precise" || p.mode === "scan" || p.views > 0);
-    $("walk-plan").hidden = active || !canPlan;
+    $("walk-plan").hidden = active || !canPlan || !!(p.scan && p.scan.can_control);
     $("walk-height").hidden = $("walk-height-label").hidden = p.mode === "scan";
     $("walk-calc").disabled = !free;
     $("walk-list").hidden = !g;
@@ -1030,17 +1031,17 @@
     if (g.control)
       $("walk-summary").textContent = "Контрольных касаний "+g.stops.length+": углы рисунка и центр. Переход на Z +"+g.clearance+
         " мм, ожидание на +"+g.wait_z+" мм над плоскостью UCS. Подводите кнопкой «К детали», касание подтверждаете вы. " +
-        "В конце карта пройдёт через все касания.";
+        "После последнего касания программа проверит итоговую сетку Z.";
     else if (p.mode === "scan" && g.stops.some(function (q) { return q[0] === "frame0"; }) && !frames)
       $("walk-summary").textContent = (g.auto_tilt ? "Рука сама наклонит камеру на 8–12° вокруг точки, куда она смотрит, " :
         "Камера уже наклонена — ") + "снимет кадр 0, по нему рассчитает кадры над траекторией фрезы, объедет их на той же высоте и " +
-        (g.auto_tilt ? "вернётся в исходную позу." : "в конце повернёт фрезу к ориентации UCS.") + " Если в кадре 0 мало глубины — сразу вернётся, кадры не снимает.";
+        (g.auto_tilt ? "вернётся и восстановит ориентацию фрезы UCS." : "в конце повернёт фрезу к ориентации UCS.") + " Если в кадре 0 мало глубины — сразу вернётся, кадры не снимает.";
     else if (p.mode === "scan") $("walk-summary").textContent = "Кадров "+frames+(g.unreachable ? " (недостижимо "+g.unreachable+" — там будут дыры)" : "")+
       ". Позиции фланца в осях UCS. Рука едет на той же высоте и с тем же наклоном, в конце " +
-      (g.auto_tilt ? "вернётся в исходную позу." : "вернётся в старт и повернёт фрезу к ориентации UCS.");
+      (g.auto_tilt ? "вернётся и восстановит ориентацию фрезы UCS." : "вернётся в старт и повернёт фрезу к ориентации UCS.");
     else $("walk-summary").textContent = "Кадров до "+frames+" · касаний "+(g.stops.length-frames)+
       ". Переход на Z от +"+g.clearance+" мм. Ожидание на +"+g.wait_z+" мм от плоскости UCS. Сверьте маршрут и свободное пространство.";
-    $("walk-start").disabled = !free || +$("walk-height").value !== g.clearance;
+    $("walk-start").disabled = !free || (p.mode !== "scan" && +$("walk-height").value !== g.clearance);
     if (!active) return;
     walkControls(g, raw, targetOk);
   }
@@ -1166,6 +1167,10 @@
       ctx.strokeStyle = "#202732"; ctx.lineWidth = 7; ctx.stroke();
       ctx.strokeStyle = color; ctx.lineWidth = 4; ctx.stroke();
     }
+    var control = p.guide && p.guide.control ? p.guide : null;
+    if (control) control.stops.forEach(function (stop, i) {
+      point(stop[1], i === control.index ? 17 : 9, i < control.index ? "#6ffacc" : "#ffd880");
+    });
     point(p.target, 17, "#6ffacc"); point(live.raw, 6, "#fff");
     $("sf-low").textContent = "−" + fx(limit, 2);
     $("sf-high").textContent = "+" + fx(limit, 2) + " мм";
@@ -1269,6 +1274,7 @@
     }
     if (active && g.control && g.index < g.stops.length) {
       // контрольные касания: цель -- из маршрута обхода (у скана нет цели в карте)
+      title = "Контрольное касание " + (g.index + 1) + " из " + g.stops.length;
       t = g.stops[g.index][1];
       targetOk = !!raw && Math.hypot(t[0]-raw[0], t[1]-raw[1]) <= .2 && Math.abs(raw[2]) <= 6 && lv.turn <= .1;
     }
@@ -1277,6 +1283,11 @@
       hint = (t ? "Цель   X "+fx(t[0],2)+"   Y "+fx(t[1],2)+" мм\n" : "") +
         "Подведите фрезу кнопкой «К детали» (держать). Убедитесь в касании перед подтверждением.";
     }
+    if (g && g.control && active && g.phase === "wait" && raw && t) {
+      hint += "\nОтклонение XY " + fx(Math.hypot(t[0]-raw[0], t[1]-raw[1]), 3) + " мм из 0,20 мм. Z " + fx(raw[2], 3) + " мм";
+    }
+    if (scan && !g && p.error && p.scan && p.scan.can_control)
+      hint = "Проверьте причину ниже. Можно повторить пять касаний без повторного скана или начать заново.";
     if (g && !active) {
       title = "Маршрут рассчитан";
       hint = "Проверьте направление +Z и свободный проход всей руки. Кинематика проверяется перед каждым переходом.";
@@ -1305,6 +1316,7 @@
       "Джойстик в осях базы. Цель и смещения указаны в осях детали." : "");
     var sr = scan && p.scan && p.scan.touches ? p.scan : null;
     $("sf-errors").textContent = sr ? "Наклон к касаниям "+fx(sr.tilt,2)+"°, сдвиг Z "+fx(sr.shift,2)+" мм, покрыто "+fx(sr.cover,1)+"%\n" +
+      "Расхождение на перекрытиях (P90) до " + fx(sr.seam_error, 3) + " мм\n" +
       sr.touches.map(function (q) { return "Касание "+q.n+": "+(q.raw == null ? "нет данных" :
         "карта − касание "+fx(q.raw,2)+" мм"+(q.loo == null ? "" : ", по очереди "+fx(q.loo,2)+" мм")); }).join("\n") +
       (sr.notes && sr.notes.length ? "\n" + sr.notes.join("\n") : "") :
@@ -1315,11 +1327,11 @@
     $("sf-scan").textContent = scan ? "Снять кадр 0" : photo ? (p.mark_mode ? "Переснять по 3 меткам" : "Переснять") : p.views ? "Добавить кадр" : "Снять кадр";
     $("sf-touch").hidden = active || !t;
     $("sf-undo").hidden = active || !p.count;
-    $("sf-apply").hidden = active || !p.applicable || p.ready;
-    $("sf-control").hidden = !scan || !!g || !(p.applicable || p.ready);
+    $("sf-apply").hidden = !!g || !p.applicable || p.ready;
+    $("sf-control").hidden = !scan || !!g || !(p.scan && p.scan.can_control);
     $("sf-control").disabled = !free;
     $("sf-control").textContent = sr && sr.control ? "Повторить контрольные касания" : "Контрольные касания (5)";
-    $("sf-done").hidden = !p.ready;
+    $("sf-done").hidden = !p.ready || !!g;
     ["scan","undo","apply"].forEach(function(cmd){ $("sf-"+cmd).disabled = !free; });
     $("sf-touch").disabled = !free || !targetOk;
   }

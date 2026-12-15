@@ -12,7 +12,9 @@
   * скорость в вершине ограничена подачей соседних отрезков, на изломе учитываются
     ускорение acc и параметр JUNCTION_MM (junction deviation);
   * разгон / торможение -- не больше acc (проход назад и вперёд по вершинам), в начале и в конце -- 0;
-  * затем трапеция скорости на каждом отрезке и точки через DT_S по времени.
+  * затем трапеция скорости на каждом отрезке и точки через DT_S по времени;
+  * локальная задержка у изломов и смены подачи, два окна сглаживания пути и проверка подачи.
+Параметр acc задаёт тангенциальный разгон. Пики ускорения по XYZ на повороте зависят и от смены направления.
 Остановки (M3 / M0 -- просьба оператору) делят путь на куски; каждый кусок -- свой запуск ServoEsJ.
 """
 import math
@@ -21,8 +23,7 @@ import numpy as np
 
 DT_S = 0.01             # dServoTime: точка суставов каждые 10 мс
 LOOKAHEAD_S = 0.05      # dLookaheadTime
-SMOOTH_S = 0.05         # сглаживание скорости (ограничение рывка): скользящее среднее по времени, с (2026-12-15:
-                        # на 2500 мм/с² длинная рука тряслась на каждом изломе); рывок <= acc / SMOOTH_S
+SMOOTH_S = 0.05         # окно усреднения пути, с. Само по себе не ограничивает рывок в XYZ.
 JUNCTION_MM = 0.01      # параметр расчёта скорости на изломе, без гарантии точности руки
 ARC_TOL_MM = 0.005      # стрела хорды дуги
 MIN_SEG_MM = 1e-4       # отрезки короче -- одна точка
@@ -83,7 +84,7 @@ def polyline(cmds, start_pose):
     return np.array(P), np.array(R), np.array(F), np.array(K)
 
 
-def speeds(P, feed, acc, stops=(), junction=JUNCTION_MM):
+def speeds(P, feed, acc, stops=(), junction=JUNCTION_MM, *, dt=DT_S):
     """Скорость в каждой вершине (мм/с): излом, подача, разгон; 0 -- в начале, конце и вершинах stops."""
     n = len(P)
     v = np.zeros(n)
@@ -102,6 +103,10 @@ def speeds(P, feed, acc, stops=(), junction=JUNCTION_MM):
         else:
             s = math.sqrt(0.5 * (1.0 - cos))
             v[i] = min(vmax, math.sqrt(acc * junction * s / (1.0 - s)))
+    # At small acc even a junction-deviation-limited speed can reverse the velocity
+    # vector too rapidly in one servo period. Constrain the turn before both passes.
+    turn = np.linalg.norm(np.diff(u, axis=0), axis=1)
+    v[1:-1] = np.minimum(v[1:-1], acc * dt / np.maximum(turn, 1e-12))
     for i in stops:
         v[i] = 0.0
     for i in range(n - 2, -1, -1):                     # назад: успеть затормозить
@@ -177,30 +182,34 @@ def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S, *, playback_dt=Non
         if start == end:
             return
         p, f, r = P[start:end + 1], F[start:end], R[start:end + 1]
-        v = speeds(p, f, acc)
-        pos, seg, frac, _ = sample(p, v, f, acc, dt, available=remaining)
-        total = (len(pos) - 1) * playback_dt
-        poses = np.empty((len(pos), 6))
-        poses[:, :3] = pos
-        for lo in range(0, len(pos), SAMPLE_BLOCK):
+        n = max(1, int(round(SMOOTH_S / dt)))
+        lengths = np.linalg.norm(np.diff(p, axis=0), axis=1)
+        cum = np.r_[0., np.cumsum(lengths)]
+        # Keep the original geometric vertices and feed limits for final interpolation.
+        # Only the timing model starts a slower, straight feed before the material.
+        tp, tf, protected = feed_guard(p, lengths, f, n, dt, acc)
+        v = speeds(tp, tf, acc, dt=dt)
+        pos, seg, frac, _ = sample(tp, v, tf, acc, dt, available=remaining)
+        if n > 1:
+            if tp is p:
+                s = cum[seg] + frac * lengths[seg]
+            else:
+                timing_lengths = np.linalg.norm(np.diff(tp, axis=0), axis=1)
+                s = np.r_[0., np.cumsum(timing_lengths)][seg] + frac * timing_lengths[seg]
+            s[-1] = cum[-1]
+            del pos, seg, frac
+            s = timed_path(s, cum, p, f, acc, dt, n, remaining, protected)
+            seg = np.clip(np.searchsorted(cum, s, side="right") - 1, 0, len(lengths) - 1)
+            frac = np.clip((s - cum[seg]) / lengths[seg], 0., 1.)
+        total = (len(seg) - 1) * playback_dt
+        poses = np.empty((len(seg), 6))
+        for lo in range(0, len(seg), SAMPLE_BLOCK):
             block = slice(lo, lo + SAMPLE_BLOCK)
             i = seg[block]
+            poses[block, :3] = p[i] + (p[i + 1] - p[i]) * frac[block, None]
             poses[block, 3:] = r[i] + (r[i + 1] - r[i]) * frac[block, None]
+        poses[-1, :3], poses[-1, 3:] = p[-1], r[-1]
         cmd = K[start + seg + 1]
-        n = max(1, int(round(SMOOTH_S / dt)))
-        if n > 1 and len(poses) > 1 and remaining >= len(poses) + n - 1:
-            # Сглаживание по пути (рывок): точки на той же ломаной, другое только время прохода.
-            Lseg = np.linalg.norm(np.diff(p, axis=0), axis=1)
-            cum = np.r_[0.0, np.cumsum(Lseg)]
-            s2 = smooth_path(cum[seg] + frac * Lseg[seg], n)
-            i2 = np.clip(np.searchsorted(cum, s2, side="right") - 1, 0, len(Lseg) - 1)
-            f2 = np.clip((s2 - cum[i2]) / np.maximum(Lseg[i2], 1e-12), 0.0, 1.0)
-            poses = np.empty((len(s2), 6))
-            poses[:, :3] = p[i2] + (p[i2 + 1] - p[i2]) * f2[:, None]
-            poses[:, 3:] = r[i2] + (r[i2 + 1] - r[i2]) * f2[:, None]
-            poses[-1, :3], poses[-1, 3:] = p[-1], r[-1]
-            cmd = K[start + i2 + 1]
-            total = (len(poses) - 1) * playback_dt
         out.append(dict(poses=poses, cmd=cmd, seconds=total, pause_k=pause_k))
         start, pause_k, remaining = end, None, remaining - len(poses)
 
@@ -232,40 +241,86 @@ def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S, *, playback_dt=Non
     return out
 
 
+def feed_guard(p, lengths, feed, n, dt, acc):
+    """Decelerate before a collinear fast-to-slow transition, without stopping at it."""
+    u = np.diff(p, axis=0) / lengths[:, None]
+    straight = np.linalg.norm(np.diff(u, axis=0), axis=1) < .01
+    guard = (n - 1) * dt * feed[1:]
+    # Extra anchor ticks at a straight junction would briefly stall an otherwise
+    # steady feed. If losing that speed takes more than half the acceleration
+    # budget, move the braking point back by half the combined filter window.
+    protect = (straight & (feed[:-1] > feed[1:]) & (feed[1:] > .5 * acc * dt)
+               & (lengths[:-1] > guard + MIN_SEG_MM) & (guard >= MIN_SEG_MM))
+    i = np.flatnonzero(protect)
+    if not len(i):
+        return p, feed, protect
+    tp = np.insert(p, i + 1, p[i + 1] - u[i] * guard[i, None], axis=0)
+    tf = np.insert(feed, i + 1, feed[i + 1])
+    return tp, tf, protect
+
+
+def timed_path(s, cum, p, feed, acc, dt, n, remaining, protected):
+    """Slow the clock locally before averaging. Never blend a rapid into a slow plunge.
+
+    Anchors at exact path distances keep a turn from being traversed at the average
+    speed of its two legs. The final time-of-flight test integrates 1/feed over
+    *all* segments crossed in one tick, including very short CAM blocks.
+    """
+    u = np.diff(p, axis=0) / np.diff(cum)[:, None]
+    turn = np.linalg.norm(np.diff(u, axis=0), axis=1)
+    edges = cum[1:-1]
+    idx = np.clip(np.searchsorted(s, edges), 1, len(s) - 1)
+    lo = np.maximum(0, idx - n // 2 - 1)
+    hi = np.minimum(len(s) - 1, idx + n // 2)
+    window = (s[hi] - s[lo]) / ((hi - lo) * dt)
+    # Reserve about half the velocity change for the tangential acceleration.
+    bend = (turn > .5) & (turn * window > .5 * acc * dt)
+    change = feed[1:] != feed[:-1]
+    counts = np.maximum(np.where(change & ~protected, max(1, n - 2), 0), np.where(bend, n - 1, 0))
+    min_time = np.r_[0., np.cumsum(np.diff(cum) / feed)]
+    for _ in range(2):
+        if len(s) + int(counts.sum()) + 2 * n - 3 > remaining:
+            raise RuntimeError("Слишком много точек ServoEsJ. Разделите программу")
+        padded = np.insert(s, np.repeat(idx, counts), np.repeat(edges, counts))
+        result = smooth_path(smooth_path(padded, n), n - 1)
+        if np.max(np.diff(np.interp(result, cum, min_time))) <= dt * (1 + 1e-7):
+            return result
+        # A steep speed ratio or multiple feed changes inside one window can
+        # require complete separation. Do not retry on hardware.
+        counts[change] = 2 * n - 2
+    raise RuntimeError("ServoEsJ не выдерживает подачу на смене скорости. Проверьте программу")
+
+
 def smooth_path(s, n):
-    """Скользящее среднее n точек по времени для пройденного пути s (мм): разгон и торможение S-образные,
-    рывок <= acc * dt / (n * dt). Геометрия не меняется -- точки остаются на той же ломаной, меняется только
-    когда рука в них. Края дополняются: участок начинается и кончается стоя, ровно в тех же точках.
-    -> s длиной M + n - 1 (неубывающий)."""
-    if n <= 1 or len(s) < 2:
-        return np.asarray(s, float)
+    """Symmetric mean of path distance. Direct sums avoid cancellation on long programs."""
     s = np.asarray(s, float)
-    pad = np.concatenate([np.full(n - 1, s[0]), s, np.full(n - 1, s[-1])])
-    c = np.concatenate([[0.0], np.cumsum(pad)])
-    out = (c[n:] - c[:-n]) / n
+    if n <= 1 or len(s) < 2:
+        return s
+    out = np.convolve(np.pad(s, n - 1, mode="edge"), np.full(n, 1. / n), mode="valid")
     out[0], out[-1] = s[0], s[-1]
-    return out
+    return np.maximum.accumulate(np.clip(out, s[0], s[-1]))
 
 
+FILTER_CORRECTION_DEG = .001  # разница с решением контроллера на ось
 FILTER_HALF = 7          # окно поправки контроллера: 2*7+1 точек (0,15 с при 10 мс)
 FILTER_STEP_DEG = 0.005  # поправка между соседними точками скачет больше -- модель не совпала, без фильтра
 FILTER_MAX_DEG = 2.0     # поправка больше -- другая ветвь решения, без фильтра
 
 
 class JointFilter:
-    """Углы ServoEsJ без шума округления контроллера (2026-12-15).
+    """Сглаживаем только остаток между IK контроллера и моделью E10-L.
 
-    HRIF_GetInverseKin отдаёт углы с шагом 0,001° -- на кончике E10-L это ступенька ~0,015 мм, случайная в
-    каждой точке. Через 10 мс это ~150 мм/с² дрожи (медиана), втрое больше самого движения при ускорении
-    50: рука трясётся при любых настройках. Наша модель (elfin_kinematics) считает углы точно, но без
-    калибровки контроллера. Поэтому: угол = модель + поправка (контроллер − модель), сглаженная прямой по 2*half+1
-    соседним точкам. Поправка калибровки плавная и остаётся, шум округления усредняется. Отклонение пути --
-    сотые мм. Если поправка не плавная (другая ветвь, модель не та) -- дальше идут углы контроллера как есть."""
+    Угол модели берётся в каждой точке отдельно. Поправка калибровки оценивается
+    взвешенной прямой по соседним отсчётам, чтобы подавить округление до 0,001°.
+    При расхождении решений до конца участка остаются исходные углы контроллера.
+    Первую и последнюю точку не меняем. Храним только соседей и очередь выдачи.
+    """
 
     def __init__(self, half=FILTER_HALF):
         self.half = half
         self.nom, self.raw, self.d = [], [], []
-        self.out = 0             # сколько точек уже отдано
+        self.out = 0             # индекс выдачи в текущем окне
+        self.sent = 0
         self.ok = True
         self.reason = ""
 
@@ -297,13 +352,30 @@ class JointFilter:
                 if not final and k + self.half >= len(self.d):
                     break
                 lo, hi = max(0, k - self.half), min(len(self.d), k + self.half + 1)
-                q = self.nom[k] + _local_line(np.asarray(self.d[lo:hi]), k - lo)
+                filtered = self.nom[k] + _local_line(np.asarray(self.d[lo:hi]), k - lo)
+                # Fade to the exact controller endpoints without a one-sample step.
+                if self.sent < self.half:
+                    first = np.asarray(self.d[:self.half + 1])
+                    filtered += (first[0] - _local_line(first, 0)) * (1 - self.sent / self.half)
+                tail = len(self.raw) - k - 1
+                if final and tail < self.half:
+                    last = np.asarray(self.d[-self.half - 1:])
+                    filtered += (last[-1] - _local_line(last, len(last)-1)) * (1 - tail / self.half)
+                q = self.raw[k] + np.clip(filtered - self.raw[k],
+                                          -FILTER_CORRECTION_DEG, FILTER_CORRECTION_DEG)
+                if self.sent == 0 or (final and not tail):
+                    q = self.raw[k]
             elif not self.ok or final:
                 q = self.raw[k]  # после отказа -- как есть (шаг на переходе меньше 0,001°)
             else:
                 break
             out.append([float(v) for v in q])
             self.out += 1
+            self.sent += 1
+        keep = max(0, self.out - self.half) if self.ok else self.out
+        if keep:
+            del self.raw[:keep], self.nom[:keep], self.d[:keep]
+            self.out -= keep
         return out
 
 
@@ -313,9 +385,12 @@ def _local_line(d, at):
     if len(d) < 3:
         return d[at]
     x = np.arange(len(d), dtype=float) - at
-    xm = x.mean()
-    b = ((x - xm)[:, None] * (d - d.mean(axis=0))).sum(axis=0) / ((x - xm) ** 2).sum()
-    return d.mean(axis=0) - b * xm
+    # Taper the entering/leaving residuals. A rectangular window produces a
+    # step on each tick even with constant true calibration.
+    w = 1. + np.cos(np.pi * x / (1 + max(at, len(d) - at - 1)))
+    wx = w * x
+    a, b, c = w.sum(), wx.sum(), wx @ x
+    return ((c * w - b * wx) @ d) / (a * c - b * b)
 
 
 def jump_limits(vmax):

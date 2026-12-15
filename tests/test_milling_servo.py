@@ -34,6 +34,47 @@ class Servo(unittest.TestCase):
         raw = np.abs(np.diff(np.diff(np.diff(pos[:, 0] + pos[:, 1])))) / dt ** 3
         self.assertGreater(raw.max(), jerk.max() * 2)
 
+    def test_rapid_cannot_bleed_into_plunge_or_exit(self):
+        for acc in (50., 300., 2500.):
+            p = [(0., 0., 5.), (0., 0., 1.), (0., 0., -.4), (5., 0., -.4), (5., 0., 5.)]
+            f = [300., 100./60., 7., 300.]
+            cmds = [dict(kind="L", to=(*pt, 0, 90, 0), speed=v) for pt, v in zip(p[1:], f)]
+            chunk, = SV.chunks(cmds, {}, (*p[0], 0, 90, 0), acc)
+            xyz = chunk["poses"][:, :3]
+            # Arc length on these axis-aligned segments is the L1 displacement.
+            length = np.r_[0., np.linalg.norm(np.diff(p, axis=0), axis=1)]
+            travel = np.r_[0., np.cumsum(np.abs(np.diff(xyz, axis=0)).sum(axis=1))]
+            ideal_time = np.cumsum(length / np.r_[1., f])
+            self.assertLessEqual(np.max(np.diff(np.interp(travel, length.cumsum(), ideal_time))), SV.DT_S + 1e-8)
+            self.assertAlmostEqual(travel[-1], length.sum())
+            self.assertTrue(np.all(np.diff(chunk["cmd"]) >= 0))
+            self.assertGreaterEqual(xyz[:, 2].min(), -.400001)
+            self.assertLess(np.linalg.norm(np.diff(xyz, 2, axis=0), axis=1).max() / SV.DT_S**2, acc * 1.5)
+
+    def test_low_acceleration_plunge_does_not_stall_at_feed_change(self):
+        for acc in (50., 300.):
+            slow = 100. / 60
+            cmds = [dict(kind="L", to=(0, 0, z, 0, 0, 0), speed=v)
+                    for z, v in ((1., 300.), (-.4, slow))]
+            chunk, = SV.chunks(cmds, {}, (0, 0, 5., 0, 0, 0), acc)
+            z = chunk["poses"][:, 2]
+            k = np.flatnonzero(z <= 1.)[0]
+            speed = -np.diff(z) / SV.DT_S
+            self.assertGreater(np.min(speed[k-3:k+5]), slow * .98)
+            self.assertLessEqual(np.max(speed[k:]), slow + 1e-8)
+            jerk = np.abs(np.diff(z, n=3)) / SV.DT_S**3
+            self.assertLess(jerk[k-6:k+5].max(), acc / SV.SMOOTH_S * 1.01)
+
+    def test_long_steady_feed_and_low_acceleration_corner(self):
+        p = np.array([[0., 0, 0], [100., 0, 0], [100., 100., 0]])
+        v = SV.speeds(p, np.array([7., 7.]), 50.)
+        self.assertLessEqual(v[1] * np.sqrt(2), 50 * SV.DT_S + 1e-9)
+        cmds = [dict(kind="L", to=(*pt, 0, 90, 0), speed=7.) for pt in p[1:]]
+        chunk, = SV.chunks(cmds, {}, (*p[0], 0, 90, 0), 50.)
+        d = np.linalg.norm(np.diff(chunk["poses"][:, :3], axis=0), axis=1)
+        self.assertGreater(np.median(d) / SV.DT_S, 6.99)
+        self.assertLess(np.max(d) / SV.DT_S, 7.000001)
+
     def test_a_corner_is_passed_slowly_and_exactly(self):
         P = np.array([[0.0, 0, 0], [50, 0, 0], [50, 50, 0]])
         feed = np.array([30.0, 30.0])
@@ -143,6 +184,19 @@ class JointFilterTest(unittest.TestCase):
         self.assertLess(np.abs(out - true).max(), 0.0012)                  # не хуже округления
         noise = lambda q: np.abs(np.diff(q - true, 2, axis=0)).max()      # noqa: E731
         self.assertLess(noise(out), noise(raw) / 4)
+
+    def test_streaming_window_is_bounded_and_packet_independent(self):
+        nom, _, raw = self.setup(4000)
+        f = SV.JointFilter()
+        out = []
+        for model, controller in zip(nom, raw):
+            f.add(controller, model)
+            out.extend(f.take())
+            self.assertLessEqual(max(map(len, (f.d, f.raw, f.nom))), 2*f.half)
+        out = np.asarray(out + f.take(final=True))
+        np.testing.assert_array_equal(out[[0, -1]], raw[[0, -1]])
+        np.testing.assert_allclose(out, self.run_filter(nom, raw, 113)[1], atol=1e-10)
+        self.assertLessEqual(np.abs(raw - out).max(), SV.FILTER_CORRECTION_DEG + 1e-10)
 
     def test_falls_back_to_controller_angles(self):
         nom, off, raw = self.setup()

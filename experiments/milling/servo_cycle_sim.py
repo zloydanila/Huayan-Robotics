@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
+
 from rawshan.core import paths
 from rawshan.hw.arm import elfin_kinematics as kin
 from rawshan.hw.arm.elfin_arm import CPSClient, ElfinArm
@@ -65,6 +67,7 @@ class ReplayArm(sim.SimArm):
         self.vmax = vmax
         self.starts = []
         self.packets = self.count = 0
+        self.recorded = None
         # Bypass both hardware constructors. The only transport is this in-memory parser.
         self.driver = object.__new__(ElfinArm)
         self.driver.box_id = self.driver.rbt_id = 0
@@ -75,7 +78,15 @@ class ReplayArm(sim.SimArm):
     def read_linear_max_vel(self):
         return self.vmax or super().read_linear_max_vel()
 
+    def inverse_kin(self, pose, seed, tcp=None):
+        angles = super().inverse_kin(pose, seed, tcp)
+        if angles is None or self.recorded is None:
+            return angles
+        return [round(float(v), 3) for v in angles]  # simulate controller quantization
+
     def servo_prepare(self):
+        if self.recorded is not None:
+            self.recorded.append([])
         self.driver.servo_prepare()
         super().servo_prepare()
 
@@ -88,6 +99,8 @@ class ReplayArm(sim.SimArm):
     def servo_push(self, points):
         self.driver.servo_push(points)
         super().servo_push(self.transport.points)
+        if self.recorded is not None:
+            self.recorded[-1].append(np.asarray(self.transport.points))
         self.packets += 1
         self.count += len(points)
         self.servo_log.clear()
@@ -98,7 +111,55 @@ class ReplayArm(sim.SimArm):
         super().servo_begin(dt_s, lookahead_s)
 
 
-def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_ms=10):
+def stream_metrics(chunks, recorded, period_ms):
+    """Finite differences of actual serialized joint setpoints, never across pauses."""
+    dt = period_ms / 1000.
+    stats = {}
+    for name, arrays in (("xyz", [c["poses"][:, :3] for c in chunks]),
+                         ("joints", [np.vstack(packets) for packets in recorded])):
+        for order, tag in ((2, "acc"), (3, "jerk")):
+            values = [np.diff(points, order, axis=0) / dt**order for points in arrays if len(points) > order]
+            if values:
+                change = np.vstack(values)
+                stats[name + "_" + tag] = dict(peak=float(np.linalg.norm(change, axis=1).max()),
+                                                rms=float(np.sqrt((change**2).sum(axis=1).mean())),
+                                                axis_peak=np.max(np.abs(change), axis=0).round(2).tolist())
+    return stats
+
+
+def transition_peaks(chunks, cmds, start_pose, period_ms):
+    """Peak XYZ jerk around individual command boundaries, without spanning pauses."""
+    p, _, feed, k = M.SV.polyline(cmds, start_pose)
+    if len(p) < 3:
+        return {}
+    d = np.diff(p, axis=0)
+    u = d / np.linalg.norm(d, axis=1)[:, None]
+    # A sampled arc can have many vertices but only one command index.
+    boundary = k[2:] != k[1:-1]
+    fast = np.array([bool(c.get("fast")) for c in cmds])
+    events = dict(turns=(u[:-1] * u[1:]).sum(axis=1) < .7,
+                  plunges=fast[k[1:-1]] & (feed[1:] < feed[:-1]))
+    targets = {name: k[2:][mask & boundary] for name, mask in events.items()}
+    peaks = {name: [] for name in events}
+    dt = period_ms / 1000.
+    half = max(1, round(.05 / dt))
+    for chunk in chunks:
+        ids = chunk["cmd"]
+        if len(ids) < 2 * half + 4:
+            continue
+        jerk = np.linalg.norm(np.diff(chunk["poses"][:, :3], 3, axis=0), axis=1) / dt**3
+        for name, commands in targets.items():
+            first = np.searchsorted(ids, commands[(commands > ids[0]) & (commands <= ids[-1])])
+            at = first[(first > half + 3) & (first < len(jerk) - half - 3)]
+            if len(at):
+                window = at[:, None] + np.arange(-half - 1, half)
+                peaks[name].extend(jerk[window].max(axis=1))
+    return {name: dict(n=len(x), median=round(float(np.median(x)), 1),
+                       p95=round(float(np.percentile(x, 95)), 1), max=round(float(max(x)), 1))
+            for name, x in peaks.items() if x}
+
+
+def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_ms=10, scan=False, preview=None):
     # The panel downloads /mill/api/state. Older captures only contain its machine field.
     state = state.get("machine", state)
     if (len(state.get("points", [])) != 4 or any(p is None for p in state["points"])
@@ -111,6 +172,8 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
         rpy = state["live"]["flange"][3:]
         arm = ReplayArm((*points[0], *rpy), state.get("lin_vmax"))
         arm.use_kinematics(kin, (0, 0, 120, 0, 60, seed_j6))
+        if scan:
+            arm.recorded = []
         messages = []
 
         def message(text, level="info"):
@@ -137,6 +200,10 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
                 m.command("ucs_point", n=n)
             m.command("tool_axis_from_points")
             m.command("zero_reset")
+            survey = None
+            if scan:
+                from experiments.milling.scan_cycle_sim import scan_and_touch
+                survey = scan_and_touch(m, clock, tmp, log)
             m.command("check")
             while m._check_job:
                 tick()
@@ -144,7 +211,7 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
                 raise RuntimeError("Неполная проверка")
             return dict(j6=m.check["j6"], digest=m.check["digest"], counts=m.check["counts"], worst=m.check["worst"],
                         seed_j6=seed_j6, lift=lift, zero=m.zero, period_ms=period_ms,
-                        calls=m.check["calls"])
+                        calls=m.check["calls"], survey=survey)
 
         result = teach_and_check()
         if auto_j6 and result["j6"].get("best"):
@@ -168,6 +235,13 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
                     return dict(result, blocked=True)
                 raise
             raise AssertionError("Нет блокировки красной проверки")
+        if preview is not None:
+            from experiments.milling.material_preview import page
+            if preview.suffix.lower() != ".html" or preview.exists():
+                raise ValueError("Нужен новый файл HTML для предпросмотра")
+            snapshot = Path(tmp) / "preview.json"
+            snapshot.write_text(json.dumps(m.snapshot(), ensure_ascii=False), encoding="utf-8")
+            preview.write_text(page(file, snapshot), encoding="utf-8")
         m.command("run", lift=lift, period_ms=period_ms)
         if m._confirm:
             m.command("run", lift=lift, period_ms=period_ms)
@@ -176,8 +250,10 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
         planned = sum(len(c["poses"]) for c in chunks)
         approach = [U.to_ucs(m.ucs, c["to"]) for c in job["cmds"] if c.get("approach")]
         start = U.to_ucs(m.ucs, job["start_pose"])
-        if (len(approach) < 2 or math.dist(start[:2], approach[0][:2]) > .001
-                or approach[0][2] <= start[2] or abs(approach[0][2] - approach[1][2]) > .001):
+        # After five contacts the guide has already retracted vertically to transfer height.
+        above = scan and start[2] >= 20 - .001 and approach and abs(approach[0][2] - start[2]) <= .001
+        if not above and (len(approach) < 2 or math.dist(start[:2], approach[0][:2]) > .001
+                          or approach[0][2] <= start[2] or abs(approach[0][2] - approach[1][2]) > .001):
             raise AssertionError(f"Ошибка отхода от последнего касания {start} -> {approach}")
         pauses = []
         deadline = clock.now + sum(c["seconds"] + 15 for c in chunks)
@@ -191,6 +267,10 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
                 or messages[-1] != m._done_text(job)):
             raise AssertionError(messages[-3:])
         tick()
+        if scan:
+            result["metrics"] = stream_metrics(chunks, arm.recorded, period_ms)
+            result["metrics"]["transitions"] = transition_peaks(chunks, job["cmds"], job["start_pose"], period_ms)
+            result["plan_s"] = round(sum(c["seconds"] for c in chunks), 3)
         return dict(result, blocked=False, commands=len(job["cmds"]), samples=arm.count, packets=arm.packets,
                     starts=arm.starts, pauses=pauses, simulated_s=round(clock.now-job["t0"], 2),
                     approach=approach, final=m.snapshot()["live"]["prog"])
@@ -203,8 +283,10 @@ if __name__ == "__main__":
     parser.add_argument("--seed-j6", type=float, default=0.0, help="simulated IK seed only")
     parser.add_argument("--auto-j6", action="store_true", help="repeat setup on the selected simulated winding")
     parser.add_argument("--period-ms", type=int, choices=(10, 20), default=10)
+    parser.add_argument("--preview", type=Path, help="new offline 3D HTML with the applied survey")
+    parser.add_argument("--scan", action="store_true", help="synthetic stationary Ferret views and 5 contacts")
     parser.add_argument("--lift", type=float, default=0.0)
     args = parser.parse_args()
     snapshot = json.loads(args.state.read_text(encoding="utf-8-sig"))
     print(json.dumps(replay(args.program, snapshot, args.seed_j6, args.lift, auto_j6=args.auto_j6,
-                            period_ms=args.period_ms), ensure_ascii=False))
+                            period_ms=args.period_ms, scan=args.scan, preview=args.preview), ensure_ascii=False))

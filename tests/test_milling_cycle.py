@@ -57,6 +57,41 @@ class Cycle(unittest.TestCase):
             self.assertTrue(all(result["starts"]))
             self.assertGreater(result["samples"], 500)
 
+    def test_camera_five_touches_and_quantized_servo(self):
+        # Synthetic shallow cuts across the A4 envelope. Known wall, no USB device.
+        state = dict(points=[[672, 266, 885], [667, 58, 885], [664, 266, 1180], [658, 58, 1180]],
+                     live=dict(flange=[0, 0, 0, 92, -.52, 178]), limits=dict(rapid=150), speed_pct=100)
+        self.file.write_text("G21 G90\nG0 Z5\nM3\nG0 X5 Y5\nG1 Z-.3 F100\n"
+                             "G1 X205 Y292 F1800\nG0 Z5\nM5\nM30\n", encoding="utf-8")
+        preview = self.file.with_suffix(".html")
+        result = replay(self.file, state, seed_j6=5, scan=True, preview=preview, log=lambda text: None)
+        self.assertFalse(result["blocked"])
+        self.assertEqual(result["survey"]["controls"], 5)
+        self.assertGreater(result["survey"]["frames"], 1)
+        self.assertLess(result["survey"]["max_z_error"], .05)
+        self.assertGreater(result["metrics"]["joints_jerk"]["peak"], 0)
+        transitions = result["metrics"]["transitions"]
+        self.assertEqual(transitions["plunges"]["n"], 1)
+        self.assertGreater(transitions["turns"]["max"], 0)
+        self.assertEqual(len(result["pauses"]), 1)
+        self.assertIn('"mode":"scan","surface":{"kind":"grid"', preview.read_text(encoding="utf-8"))
+
+    def test_corrupted_filtered_angle_is_rejected_before_first_packet(self):
+        take = servo.JointFilter.take
+
+        def bad_angle(filt, final=False):
+            ready = take(filt, final=final)
+            if ready:
+                ready[-1][4] = .00001  # J5 rounds to zero on the wire
+            return ready
+
+        with patch.object(servo.JointFilter, "take", bad_angle):
+            self.m.run()
+            self.until(lambda: not self.m.job)
+        self.assertIn("после фильтра", self.messages[-1])
+        self.assertFalse(self.arm.packets)
+        self.assertFalse(self.arm.starts)
+
     def test_no_start_if_stopped_during_prefill(self):
         self.m.run()
         original = self.arm.servo_push

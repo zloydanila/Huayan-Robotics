@@ -40,7 +40,7 @@
     surface=materialSurface(s);
     $("install").textContent=(!s.measured?"Демо · стена":Math.abs(s.rotation[2][2])<.2?"Стена · UCS":
          s.rotation[2][2]>.98?"Стол · UCS":"Наклонная UCS")+(s.archive?" · архив":"");
-    $("mapKind").textContent=m?(m.kind==="twist"?"4 касания":(s.mode==="auto"?"Ferret ":"Сетка ")+m.x.length+" × "+m.y.length):"Плоскость";
+    $("mapKind").textContent=m?(m.kind==="twist"?"4 касания":((s.mode==="auto"||s.mode==="scan")?"Ferret ":"Сетка ")+m.x.length+" × "+m.y.length):"Плоскость";
     $("mapSpan").textContent=m?"Высота от "+fmt(surface.lo,3)+" до "+fmt(surface.hi,3)+" мм":"Поправки Z нет";
     const note=[];
     if(!s.measured) note.push("Для привязки робота задайте UCS.");

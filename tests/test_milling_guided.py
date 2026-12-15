@@ -263,7 +263,7 @@ class GuidedTest(unittest.TestCase):
         self.assertEqual(len(self.arm.moves), before)
 
     def hold(self, d, speed=10):
-        self.m.command("surface_hold", rev=0, owner=self.owner, dir=d, speed=speed)
+        self.m.command("surface_hold", rev=self.m.surface_rev, owner=self.owner, dir=d, speed=speed)
 
     def test_hold_moves_only_along_part_z_and_stops_on_release(self):
         self.start()
@@ -281,7 +281,7 @@ class GuidedTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.hold("z-", speed=5)      # only the panel speeds
         with self.assertRaises(RuntimeError):
-            self.m.command("surface_hold", rev=0, owner=99, dir="z-", speed=10)
+            self.m.command("surface_hold", rev=self.m.surface_rev, owner=99, dir="z-", speed=10)
         self.hold("z-")
         self.hold("z-")                   # repeats only extend the watchdog
         self.assertEqual(len(sent), 1)
@@ -307,6 +307,19 @@ class GuidedTest(unittest.TestCase):
         self.pump()
         self.assertEqual(self.m.guide.index, 1)
         self.assertEqual(self.m.guide.phase, "wait")
+
+    def test_release_wins_over_delayed_hold_requests(self):
+        self.start()
+        self.pump()
+        rev = self.m.surface_rev
+        self.m.command("surface_release", owner=self.owner, rev=rev)
+        with self.assertRaisesRegex(RuntimeError, "Ожидание"):
+            self.m.command("surface_hold", owner=self.owner, rev=rev, dir="z-", speed=10)
+        self.assertEqual(self.m.guide.phase, "wait")
+        self.hold("z-")
+        self.m.command("surface_release", owner=self.owner, rev=rev)
+        self.hold("z-")
+        self.assertEqual(self.m.guide.hold_until, 0.)
 
     def test_hold_watchdog_and_zone(self):
         self.start()

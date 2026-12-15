@@ -47,8 +47,8 @@ MAX_ABS_Z = 30.0           # узлы дальше от плоскости UCS -
 NODE_SPREAD = 1.2          # разброс высоты в узле внутри кадра (10-90 %), мм
 JUMP = 2.0                 # выброс: отличие узла от медианы 5x5, мм
 FILL_REACH = 15.0          # дыры заполняются, если данные ближе этого ...
-FILL_PATH_MAX = 30.0       # у траектории дыра дальше FILL_REACH допустима, если данные не дальше этого ...
-FILL_PATH_NODES = 0.02     # ... и таких узлов не больше этой доли узлов карты (с предупреждением)
+MAX_OVERLAP_ERROR = 0.5    # 90-й процентиль невязок узлов перекрытия после сшивки, мм
+MAX_TOUCH_ERROR = 0.05     # проверка интерполяции итоговой сетки в точках касаний, мм
 PATH_REACH = 8.0           # ... или до траектории фрезы дальше этого, мм
 MAX_LOO = 0.5              # допуск проверки «по очереди» на касаниях UCS, мм
 MAX_SEAM = 3.0             # поправка кадра по Z больше -- кадры не сходятся
@@ -157,15 +157,68 @@ def despeckle(Z, jump=JUMP):
     return out
 
 
-def map_at(Z, xs, ys, x, y, reach=2):
-    """Z карты у точки: узел или медиана ближайшего кольца с данными (до reach узлов). -> (z, мм) / (None, None)."""
-    step = xs[1] - xs[0]
-    i, j = int(round((x - xs[0]) / step)), int(round((y - ys[0]) / step))
-    for r in range(reach + 1):
-        win = Z[max(0, j - r):max(0, j + r + 1), max(0, i - r):max(0, i + r + 1)]
-        if win.size and np.isfinite(win).any():
-            return float(np.nanmedian(win)), r * step
-    return None, None
+def map_at(Z, xs, ys, x, y):
+    """Билинейная высота в фактическом XY касания. Не подменять касание соседним узлом."""
+    if not (xs[0] - 1e-6 <= x <= xs[-1] + 1e-6 and ys[0] - 1e-6 <= y <= ys[-1] + 1e-6):
+        return None, None
+    i = max(0, min(len(xs) - 2, int(np.searchsorted(xs, x)) - 1))
+    j = max(0, min(len(ys) - 2, int(np.searchsorted(ys, y)) - 1))
+    u = np.clip((x - xs[i]) / (xs[i+1] - xs[i]), 0., 1.)
+    v = np.clip((y - ys[j]) / (ys[j+1] - ys[j]), 0., 1.)
+    weights = np.outer([1-v, v], [1-u, u])
+    use = weights > 1e-9
+    values = Z[j:j+2, i:i+2][use]
+    if not np.isfinite(values).all():
+        return None, None
+    return float(weights[use] @ values), 0.
+
+
+def cut_path(prog, zero):
+    """Контроль покрытия вдоль каждого реза, без перемычек между раздельными ходами."""
+    blocks, count = [], 0
+    for m in prog.moves:
+        if m.kind != "cut":
+            continue
+        xy = np.asarray(m.pts, float)[:, :2]
+        delta = np.diff(xy, axis=0)
+        n = np.maximum(1, np.ceil(np.linalg.norm(delta, axis=1) / (STEP / 2)).astype(int))
+        count += int(n.sum()) + 1
+        if count > 1_000_000:
+            raise RuntimeError("Слишком длинная траектория для скана. Разделите программу")
+        if np.max(n, initial=0) > 1:
+            xy = np.vstack([*(np.linspace(a, b, k, endpoint=False)
+                             for a, b, k in zip(xy, xy[1:], n)), xy[-1]])
+        blocks.append(xy)
+    if not blocks:
+        raise RuntimeError("Нет ходов резки для карты Z")
+    return np.vstack(blocks) + np.asarray(zero[:2])
+
+
+def check_overlaps(H, dz, pairs):
+    """Кадры без общей опоры нельзя сдвигать по Z независимо."""
+    used = {i for i, h in enumerate(H) if np.isfinite(h).any()}
+    if len(used) < 2:
+        raise RuntimeError("Нужно хотя бы два кадра с данными на детали. Переснимите скан")
+    linked = {min(used)}
+    for _ in range(len(used)):
+        before = len(linked)
+        for i, j, _, _ in pairs:
+            if i in linked or j in linked:
+                linked.update((i, j))
+        if len(linked) == before:
+            break
+    if linked != used:
+        raise RuntimeError(f"Нет общего перекрытия с кадрами {sorted(used - linked)}. Переснимите скан")
+    worst = 0.
+    for i, j, _, _ in pairs:
+        both = np.isfinite(H[i]) & np.isfinite(H[j])
+        residual = H[i][both] + dz[i] - H[j][both] - dz[j]
+        err = float(np.percentile(np.abs(residual), 90))
+        if err > MAX_OVERLAP_ERROR:
+            raise RuntimeError(f"Кадры {i} и {j} расходятся после сшивки на {err:.2f} мм "
+                               f"(P90, допуск {MAX_OVERLAP_ERROR} мм). Переснимите скан")
+        worst = max(worst, err)
+    return worst
 
 
 def fit_plane(pts):
@@ -217,22 +270,38 @@ def surface_fix(have):
     return lambda X, Y: base(X, Y) + rest(X, Y)
 
 
+def coverage_gaps(known, xs, ys, path):
+    """Count gaps in the cutter corridor, including long moves with no interior G-code vertex."""
+    if not known.any():
+        raise RuntimeError("В карте нет данных")
+    if known.all() or path is None or not len(path):
+        return 0, 0.
+    X, Y = np.meshgrid(xs, ys)
+    bad, far = 0, 0.
+    # Limit work to the vicinity of *missing* nodes. The search uses only the
+    # small portion of the sorted path within PATH_REACH along X.
+    order = path[:, 0].argsort()
+    px, py = path[order].T
+    gx, gy = X[known], Y[known]
+    for j, i in np.argwhere(~known):
+        x, y = xs[i], ys[j]
+        lo, hi = np.searchsorted(px, [x - PATH_REACH, x + PATH_REACH])
+        if not np.any((px[lo:hi] - x)**2 + (py[lo:hi] - y)**2 < PATH_REACH**2):
+            continue
+        nearest = float(np.sqrt(np.min((gx - x)**2 + (gy - y)**2)))
+        if nearest > FILL_REACH:
+            bad += 1
+            far = max(far, nearest)
+    return bad, far
+
+
 def fill(Z, xs, ys, path):
     """Дыры карты: гладкое заполнение по соседям. Узел без данных ближе FILL_REACH, но у траектории
     фрезы (ближе PATH_REACH) -- отказ: там угадывать нельзя. -> (Z, сколько у траектории без данных)."""
     known = np.isfinite(Z)
-    if not known.any():
-        raise RuntimeError("В карте нет данных")
-    X, Y = np.meshgrid(xs, ys)
-    pts = np.c_[X[known], Y[known]]
-    holes = np.argwhere(~known)
-    bad, far = 0, 0.0
-    for j, i in holes:
-        near = np.min(np.hypot(pts[:, 0] - xs[i], pts[:, 1] - ys[j]))
-        if near > FILL_REACH and path is not None and len(path):
-            if np.min(np.hypot(path[:, 0] - xs[i], path[:, 1] - ys[j])) < PATH_REACH:
-                bad += 1
-                far = max(far, float(near))
+    bad, far = coverage_gaps(known, xs, ys, path)
+    if known.all():
+        return Z.copy(), bad, far
     out = np.where(known, Z, np.nanmean(Z))
     for _ in range(400):
         avg = out.copy()
@@ -261,18 +330,18 @@ class ScanSurvey:
         self.digest, self.zero, self.ucs = digest, list(zero), list(ucs)
         self.corners = corners
         self.cut_rpy = list(cut_rpy)
-        self.offset = U.rot(*ucs[3:6]).T @ U.rot(*cut_rpy) @ tip         # фланец -> кончик, оси UCS
-        xy = np.array([p[:2] for m in prog.moves for p in m.pts]) + np.asarray(zero[:2])
-        cut = np.array([p[:2] for m in prog.moves if m.kind == "cut" for p in m.pts]) + np.asarray(zero[:2])
+        self.tip = np.array(tip, float)
+        self.offset = U.rot(*ucs[3:6]).T @ U.rot(*cut_rpy) @ self.tip         # фланец -> кончик, оси UCS
+        xy = np.array([p[:2] for m in prog.moves for p in m.pts]).reshape(-1, 2) + np.asarray(zero[:2])
         if not len(xy) or not np.isfinite(xy).all():
             raise RuntimeError("Нет ходов в программе")
         self.prog_lo, self.prog_hi = xy.min(axis=0), xy.max(axis=0)
         if min(self.prog_hi - self.prog_lo) < 10:
             raise RuntimeError("Для карты нужен участок программы от 10 мм по X и Y")
-        self.path = cut if len(cut) else xy
         n = [int(math.ceil((b - a) / STEP)) + 1 for a, b in zip(self.prog_lo, self.prog_hi)]
         if max(n) > 160 or n[0] * n[1] > 20000:
             raise RuntimeError("Слишком большая программа для скана. Разделите её")
+        self.path = cut_path(prog, zero)
         self.x = np.linspace(self.prog_lo[0], self.prog_hi[0], n[0]).tolist()
         self.y = np.linspace(self.prog_lo[1], self.prog_hi[1], n[1]).tolist()
         # Узлы с запасом EXT вокруг программы: касания UCS обычно чуть за её краем. Карта (Grid) -- без запаса.
@@ -282,10 +351,11 @@ class ScanSurvey:
         self.shots, self.poses, self.H = [], [], []
         self.start_pose = self.fp = None
         self.folder = None
-        self.grid = self.candidate = None
+        self.grid = self.candidate = self.viewer_grid = None
         self.control = []          # контрольные касания после скана: [x, y, z] фланца в UCS
         self.error, self.bias, self.errors, self.controls = "", 0.0, [], []
         self.result = {}
+        self.can_control = False
         self.missing = len(self.x) * len(self.y)
         self.preview = [[None] * len(self.x) for _ in self.y]
 
@@ -320,7 +390,9 @@ class ScanSurvey:
                 raise RuntimeError(f"Камера {'далеко' if far else 'близко'}: до детали {dist:.0f} мм, нужно "
                                    f"{DEPTH_RANGE[0]:.0f}-{DEPTH_RANGE[1]:.0f}. Сдвиньте руку по Z{'−' if far else '+'} "
                                    f"детали на {abs(dist - 250):.0f} мм и снимите снова")
-            self.fp, self.start_pose = fp, list(pose)
+            # Путь задан положениями фланца при касании, а проекция видит физическую деталь.
+            self.fp = tuple(edge - self.offset[:2] for edge in fp)
+            self.start_pose = list(pose)
         H = np.full((len(self.ye), len(self.xe)), np.nan) if shot.blocked else \
             sample_heights(shot, self.xe, self.ye, self.offset)
         self.shots.append(shot)
@@ -347,7 +419,8 @@ class ScanSurvey:
             pass
 
     def _merge(self):
-        dz, _ = stitch(self.H) if len(self.H) > 1 else (np.zeros(1), [])
+        anchor = next((i for i, h in enumerate(self.H) if np.isfinite(h).any()), 0)
+        dz, self.pairs = stitch(self.H, anchor)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)       # узлы, которых не видел ни один кадр
             Z = np.nanmedian(np.stack([h + d for h, d in zip(self.H, dz)]), axis=0)
@@ -367,9 +440,10 @@ class ScanSurvey:
         lo, hi = self.prog_lo - MARGIN, self.prog_hi + MARGIN
         c0 = np.mean(self.fp, axis=0)
         start = np.asarray(U.to_ucs(self.ucs, self.start_pose[:3]))
-        c = np.mean(self.fp, axis=0)
         half = (self.fp[1] - self.fp[0]) * USABLE / 2
-        centers = plan_centers(lo, hi, (c - half, c + half), self.path)
+        # Даже у пустой рамки нужен измеренный центр и четыре контрольных угла.
+        targets = np.vstack((self.path, _control_positions(self.path)))
+        centers = plan_centers(lo, hi, (c0 - half, c0 + half), targets)
         if len(centers) > MAX_FRAMES:
             raise RuntimeError(f"Нужно {len(centers)} кадров (больше {MAX_FRAMES}). Отведите камеру дальше")
         return [("frame", [float(start[0] + c[0] - c0[0]), float(start[1] + c[1] - c0[1]), float(start[2])])
@@ -379,8 +453,9 @@ class ScanSurvey:
 
     def solve(self):
         """Сшивка, подгонка к касаниям UCS, проверка, заполнение -> candidate или error."""
-        self.error = ""
-        self.candidate = None
+        self.error, self.result, self.errors, self.bias = "", {}, [], 0.
+        self.grid = self.candidate = self.viewer_grid = None
+        self.can_control = False
         try:
             if len(self.H) < 2:
                 raise RuntimeError("Мало кадров для карты")
@@ -391,67 +466,92 @@ class ScanSurvey:
             if np.max(np.abs(dz)) > MAX_SEAM:
                 raise RuntimeError(f"Кадры расходятся по Z на {np.max(np.abs(dz)):.1f} мм. Проверьте калибровку "
                                    "камеры (hand-eye) и что рука стояла неподвижно")
+            seam_error = check_overlaps(self.H, dz, self.pairs)
+            bad, far = coverage_gaps(np.isfinite(Z), xs, ys, self.path)
+            if bad:
+                raise RuntimeError(f"Вдоль реза {bad} узлов без опоры. До ближайших данных до {far:.0f} мм. "
+                                   "Переснимите с другим наклоном камеры или выберите «Точный»")
+            self.can_control = True
             touches = []
             points = [(n, c) for n, c in enumerate(self.corners, 1) if c is not None]
             points += [(f"К{k}", c) for k, c in enumerate(self.control, 1)]
             for n, c in points:
                 z, dist = map_at(Z, xs, ys, c[0], c[1])
-                touches.append(dict(n=n, xy=[round(c[0], 1), round(c[1], 1)],
-                                    raw=None if z is None else round(z - c[2], 3), dist=dist))
+                touches.append(dict(n=n, xy=list(c[:2]), raw=None if z is None else z - c[2], dist=dist))
             have = [t for t in touches if t["raw"] is not None]
-            if not have:
-                raise RuntimeError("Ни у одного касания UCS нет данных карты -- Z не к чему привязать. "
-                                   "Касания должны попасть в кадры (не в засвет и не на кромку)")
+            if self.control and (len(self.control) != 5 or any(
+                    t["raw"] is None for t in touches if isinstance(t["n"], str))):
+                raise RuntimeError("Нужны все пять контрольных касаний на измеренной части карты")
             pts = [(t["xy"][0], t["xy"][1], t["raw"]) for t in have]
+            if len(pts) < 4:
+                raise RuntimeError(f"Касаний с данными {len(pts)}. Для проверки карты нужны контрольные касания (5)")
+            xy = np.array([t["xy"] for t in have])
+            for i in range(len(xy)):
+                other = np.delete(xy, i, axis=0)
+                if np.linalg.matrix_rank(other - other.mean(axis=0)) < 2:
+                    raise RuntimeError("Касания не позволяют проверить наклон карты. Проверьте контрольные точки")
             plane = fit_plane(pts)
             tilt = math.degrees(math.atan(math.hypot(plane[1], plane[2])))
             fix = surface_fix(pts)
             for t in have:
                 others = [p for q, p in zip(have, pts) if q is not t]
                 if len(others) >= 3:
-                    t["loo"] = round(t["raw"] - float(surface_fix(others)(*t["xy"])), 3)
+                    t["loo"] = t["raw"] - float(surface_fix(others)(*t["xy"]))
             loo = [abs(t["loo"]) for t in have if "loo" in t]
-            if len(have) < 3:
-                notes.append(f"Касаний с данными {len(have)} -- наклон карты не исправлен и не проверен. "
-                             "Сделайте «Контрольные касания»")
-            elif len(have) == 3:
-                notes.append("Касаний с данными 3 -- плоскость проходит через них, независимой проверки нет. "
-                             "Сделайте «Контрольные касания»")
-            elif len(have) >= 4:
-                notes.append(f"Касаний с данными {len(have)} -- карта проходит через все; без одной касания "
-                             f"карта ошибается до {max(loo):.2f} мм")
+            notes.append(f"Касаний с данными {len(have)}. Поправка проходит через все касания. "
+                         f"При исключении одного ошибка до {max(loo):.2f} мм")
+            if not self.control:
+                notes.append("Центр не проверен касанием. Для гравировки выполните контрольные касания (5)")
             if loo and max(loo) > MAX_LOO:
-                raise RuntimeError(f"Карта расходится с касаниями UCS до {max(loo):.2f} мм (допуск {MAX_LOO}). "
+                raise RuntimeError(f"Карта расходится с касаниями до {max(loo):.2f} мм (допуск {MAX_LOO}). "
                                    "Проверьте касания или переснимите")
             X, Y = np.meshgrid(xs, ys)
             Zfit = Z - fix(X, Y)
             cover = float(np.isfinite(self._crop(Zfit)).mean())
-            filled, bad, far = fill(Zfit, xs, ys, self.path)
+            filled, _, _ = fill(Zfit, xs, ys, None)  # correction preserves the support mask
             filled = self._crop(filled)
-            if bad and (far > FILL_PATH_MAX or bad > FILL_PATH_NODES * filled.size):
-                raise RuntimeError(f"У траектории фрезы {bad} узлов без данных, до данных до {far:.0f} мм (засвет, "
-                                   "кромка, недостижимые кадры). Переснимите с другим наклоном камеры или выберите «Точный»")
-            if bad:
-                notes.append(f"У траектории {bad} узлов без данных заполнены по соседям (данные не дальше {far:.0f} мм). "
-                             "Проверьте там высоту касанием")
+            candidate = Grid(self.x, self.y, filled)
+            # Retain one fully measured ring for the finite cutter radius in the 3D viewer.
+            # Do not extend the travel grid or extrapolate past the measured surface.
+            self.viewer_grid = None
+            halo = slice(EXT - 1, 1 - EXT)
+            border = Zfit[halo, halo].copy()
+            border[1:-1, 1:-1] = filled
+            if np.isfinite(border).all():
+                try:
+                    self.viewer_grid = Grid(xs[halo].tolist(), ys[halo].tolist(), border)
+                except RuntimeError:
+                    notes.append("Внешний край карты не прошёл проверку. В 3D показана только рабочая область")
+            for t, (_, c) in zip(touches, points):
+                if t["raw"] is not None and candidate.inside(*c[:2]):
+                    err = candidate(*c[:2]) - c[2]
+                    t["final"] = round(err, 4)
+                    if abs(err) > MAX_TOUCH_ERROR:
+                        raise RuntimeError(f"Итоговая сетка расходится с касанием {t['n']} на {err:+.3f} мм. "
+                                           "Проверьте касания и скан")
             self.bias, self.errors = float(plane[0]), [t.get("loo", 0.0) for t in have[1:]]
             self.result = dict(touches=touches, tilt=round(tilt, 2), shift=round(float(plane[0]), 2),
-                               control=len(self.control),
+                               control=len(self.control), seam_error=round(seam_error, 3),
                                seams=[round(float(v), 2) for v in dz], cover=round(100 * cover, 1),
                                loo=round(max(loo), 3) if loo else None, notes=notes, folder=self.folder)
             self.preview = [[round(float(v), 3) for v in row] for row in filled]
             self.missing = 0
-            self.candidate = Grid(self.x, self.y, filled)
+            self.candidate = candidate
         except RuntimeError as e:
             self.error = str(e)
 
     def snapshot(self):
         z = self.grid.z if self.grid is not None else self.preview
-        return dict(frame_info=self.shots[-1].info if self.shots else "", preview_only=False, mark_mode=False,
+        halo = self.viewer_grid if self.grid is not None else None
+        ring = None
+        if halo:
+            ring = dict(bottom=halo.z[0], top=halo.z[-1], sides=[[r[0], r[-1]] for r in halo.z[1:-1]])
+        return dict(viewer_ring=ring,
+                    frame_info=self.shots[-1].info if self.shots else "", preview_only=False, mark_mode=False,
                     fit_mm=None, mode=self.mode, size=0, x=self.x, y=self.y, digest=self.digest, z=z,
                     target=None, tolerance=0, missing=self.missing, views=self.views, image=False, count=0,
                     bias=self.bias, errors=self.errors, error=self.error, applicable=self.candidate is not None,
-                    ready=self.grid is not None, scan=dict(self.result, frames=self.views,
+                    ready=self.grid is not None, scan=dict(self.result, frames=self.views, can_control=self.can_control,
                                                           first=self.start_pose is not None))
 
 
@@ -469,7 +569,7 @@ def look_point(m, pose):
     den = float(n @ z)
     if abs(den) < 1e-3:
         return None
-    t = float(n @ (np.asarray(m.ucs[:3], float) - o)) / den
+    t = float(n @ (np.asarray(m.ucs[:3], float) + n * m.survey.offset[2] - o)) / den
     return o + t * z if 50 < t < 600 else None
 
 
@@ -485,7 +585,7 @@ def _look_diag(m, pose):
         cam = T @ np.asarray(cal[0], float) @ np.asarray(cal[1], float)
         n = U.rot(*m.ucs[3:6])[:, 2]
         den = float(n @ cam[:3, 2])
-        t = float(n @ (np.asarray(m.ucs[:3], float) - cam[:3, 3])) / den if abs(den) > 1e-9 else float("inf")
+        t = float(n @ (np.asarray(m.ucs[:3], float) + n * m.survey.offset[2] - cam[:3, 3])) / den if abs(den) > 1e-9 else float("inf")
         return f"угол к нормали {math.degrees(math.acos(min(1.0, abs(den)))):.0f}°, до плоскости {t:.0f} мм"
     except Exception as exc:      # noqa: BLE001 -- только подсказка в тексте ошибки
         return str(exc)
@@ -507,8 +607,8 @@ def tilt_pose(m, pose, deg=AUTO_TILT_DEG):
         raise RuntimeError("Автонаклон: камера не смотрит на плоскость UCS или нет калибровки камеры "
                            f"({_look_diag(m, pose)}). Наклоните камеру вручную на 10-15° и снимите кадр 0")
     Ru = U.rot(*m.ucs[3:6])
-    P_ucs = U.to_ucs(m.ucs, P)
-    tip = tip_flange()
+    P_ucs = np.subtract(U.to_ucs(m.ucs, P), m.survey.offset)
+    tip = m.survey.tip
     best = None
     low, no_ik, tips = 0, 0, []
     for angle in (deg, 10.0, 8.0):
@@ -518,7 +618,7 @@ def tilt_pose(m, pose, deg=AUTO_TILT_DEG):
                 Rf = Rr @ U.rot(*pose[3:6])
                 p = P + Rr @ (np.asarray(pose[:3], float) - P)
                 cand = (*[float(v) for v in p], *U.rpy(Rf))
-                tip_h = U.to_ucs(m.ucs, p + Rf @ tip)[2]
+                tip_h = U.to_ucs(m.ucs, p + Rf @ tip)[2] - m.survey.offset[2]
                 tips.append(tip_h)
                 if tip_h < TURN_TIP_CLEAR:
                     low += 1
@@ -532,7 +632,7 @@ def tilt_pose(m, pose, deg=AUTO_TILT_DEG):
         if best is not None:
             break
     if best is None:
-        now_tip = U.to_ucs(m.ucs, np.asarray(pose[:3], float) + U.rot(*pose[3:6]) @ tip)[2]
+        now_tip = U.to_ucs(m.ucs, np.asarray(pose[:3], float) + U.rot(*pose[3:6]) @ tip)[2] - m.survey.offset[2]
         cam = U.to_ucs(m.ucs, pose[:3])
         raise RuntimeError(
             f"Автонаклон недоступен: из {len(tips)} вариантов кончик ближе {TURN_TIP_CLEAR:.0f} мм к детали -- {low}, "
@@ -546,23 +646,39 @@ def tilt_pose(m, pose, deg=AUTO_TILT_DEG):
     return list(best[1])
 
 
-def control_targets(s):
-    """Контрольные касания: 4 угла рисунка (внутрь на CONTROL_INSET) и центр, там, где у карты есть данные."""
-    if getattr(s, "merged", None) is None:
-        raise RuntimeError("Сначала снимите скан камерой")
-    lo, hi = s.path.min(axis=0), s.path.max(axis=0)
+def _control_positions(path):
+    lo, hi = path.min(axis=0), path.max(axis=0)
     ctr = (lo + hi) / 2
+    inset = np.minimum(CONTROL_INSET, (hi - lo) / 4)
+    a, b = lo + inset, hi - inset
+    return np.array([a, [b[0], a[1]], b, [a[0], b[1]], ctr])
+
+
+def control_targets(s):
+    """Искать опору в пределах двух шагов сетки, не сводить разные точки в центр."""
+    if not s.can_control:
+        raise RuntimeError("Сначала завершите скан камерой и проверьте перекрытие кадров")
+    targets = _control_positions(s.path)
+    lo, hi = s.path.min(axis=0), s.path.max(axis=0)
     out = []
-    for c in ((lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1]), tuple(ctr)):
-        p = np.array(c, float)
-        p += np.sign(ctr - p) * CONTROL_INSET
-        for _ in range(12):
-            if map_at(s.merged, s.xe, s.ye, *p, reach=0)[0] is not None:
-                break
-            p += (ctr - p) * 0.15                    # засвет или дыра -- ближе к центру
-        else:
-            raise RuntimeError("У угла рисунка нет данных карты. Переснимите скан")
-        out.append([round(float(p[0]), 1), round(float(p[1]), 1)])
+    for k, point in enumerate(targets, 1):
+        p = np.round(point, 1)
+        if map_at(s.merged, s.xe, s.ye, *p)[0] is None:
+            choices = []
+            for x in s.x:
+                if abs(x - p[0]) > STEP * 2:
+                    continue
+                for y in s.y:
+                    q = np.round([x, y], 1)
+                    if (math.dist(q, p) <= STEP * 2 and np.all(q >= targets[0]) and np.all(q <= targets[2])
+                            and map_at(s.merged, s.xe, s.ye, *q)[0] is not None):
+                        choices.append(q)
+            if not choices:
+                raise RuntimeError(f"У контрольной точки {k} нет измерений карты. Переснимите скан")
+            p = min(choices, key=lambda q: math.dist(point, q))
+        if not np.all((lo < p) & (p < hi)) or any(math.dist(q, p) < 2 for q in out):
+            raise RuntimeError("Не хватает места для пяти разных точек на рисунке")
+        out.append(p.tolist())
     return out
 
 
@@ -582,6 +698,13 @@ class ControlGuide(Guide):
         self._init_route(stops, pose, m.ucs, s.digest)
         self.rpy = tuple(m.fixed_rpy)
         self.touches = []
+
+    def _begin(self, m, pose):
+        # При отмене полусобранный контроль не должен оставлять пригодной старую карту.
+        s = m.survey
+        s.control, s.result, s.errors, s.error = [], {}, [], ""
+        s.candidate = s.grid = s.viewer_grid = None
+        s._merge()
 
     def _contact(self, m):
         return self.stops[self.index][1][:2], .2
@@ -610,7 +733,7 @@ class ControlGuide(Guide):
             m.surface_notice = s.error
             m.msg(f"Контрольные касания: {s.error}", "warn")
         else:
-            m.msg(f"Карта пересчитана по {len(self.touches)} контрольным касаниям: без одной касания ошибка до "
+            m.msg(f"Карта пересчитана по {len(self.touches)} контрольным касаниям: при исключении одного ошибка до "
                   f"{s.result.get('loo')} мм. Проверьте и примените карту Z")
 
     def snapshot(self):
@@ -625,6 +748,8 @@ class ScanGuide(Guide):
 
     def __init__(self, m, clearance=20):
         s = m.survey
+        if s.can_control:
+            raise RuntimeError("Скан завершён. Выберите контрольные касания или начните новый скан")
         self.clearance = float(clearance)
         pose = m._scan_pose()
         self.home = list(pose)
@@ -632,7 +757,6 @@ class ScanGuide(Guide):
         self.poses = {}
         self.unreachable = 0
         self.failed = ""
-        self.turn_target = None
         if s.views:
             if math.dist(pose[:3], s.start_pose[:3]) > .5 or U.axis_angle_deg(pose, s.start_pose) > .1:
                 raise RuntimeError("Рука сдвинулась после кадра 0. Начните скан заново")
@@ -649,8 +773,7 @@ class ScanGuide(Guide):
             stops.append(("frame0", list(U.to_ucs(m.ucs, at[:3]))))
         self._init_route(stops, pose, m.ucs, s.digest)
         self.rpy = tuple(pose[3:6])
-        if s.views:
-            self._check_turn(m, pose)
+        self._check_turn(m, pose)
 
     def _frames(self, m, pose):
         good, bad, seed = [], 0, m.arm.read_joint_pose()
@@ -669,9 +792,8 @@ class ScanGuide(Guide):
     def _check_turn(self, m, pose):
         if U.axis_angle_deg(pose, (0, 0, 0, *self.final_rpy)) <= .05:
             return
-        tip = U.rot(*m.ucs[3:6]).T @ U.rot(*self.final_rpy) @ np.asarray(tip_flange())
-        flange = np.asarray(U.to_ucs(m.ucs, pose[:3]))
-        if flange[2] + tip[2] < TURN_TIP_CLEAR:
+        # В рабочей ориентации Z фланца в UCS равна высоте кончика над поверхностью.
+        if U.to_ucs(m.ucs, pose[:3])[2] < TURN_TIP_CLEAR:
             raise RuntimeError("После поворота к ориентации фрезы кончик окажется ближе "
                                f"{TURN_TIP_CLEAR:g} мм к детали. Начните скан выше")
 
@@ -683,18 +805,23 @@ class ScanGuide(Guide):
     def _stationary(self, m):
         pose = m._scan_pose()
         C.require_orientation(pose, self.rpy)
-        if math.dist(pose[:3], self.expected[:3]) > self.tol:
-            raise RuntimeError("Поза изменилась. Начните скан заново")
+        drift = math.dist(pose[:3], self.expected[:3])
+        if drift > self.tol:
+            raise RuntimeError(f"Поза изменилась на {drift:.3f} мм (допуск {self.tol:g} мм). Начните скан заново")
         return pose
 
     def _move_pose(self, m, pose, target, kind, label):
         """Один MoveL с поворотом (наклон камеры / возврат в исходную позу), с проверкой пути."""
         self.expected = tuple(pose)
-        self.route = [(tuple(target), min(self.MOVE_SPEED, m.limits_run["rapid"]), label)]
+        speed = 10. if kind == "turn" else self.MOVE_SPEED
+        self.route = [(tuple(target), min(speed, m.lin_vmax, m.limits_run["rapid"]), label)]
         self.kind, self.step = kind, False
         self.phase, self.label = "check", "Проверка: " + label.lower()
 
         def ik(p, seed):
+            tip = np.asarray(p[:3]) + U.rot(*p[3:6]) @ m.survey.tip
+            if U.to_ucs(m.ucs, tip)[2] - m.survey.offset[2] < TURN_TIP_CLEAR:
+                raise RuntimeError(f"{label}. На пути кончик ближе {TURN_TIP_CLEAR:g} мм к детали")
             solution = m.arm.inverse_kin(p, seed, m._tcp())
             if solution is None or len(solution) != 6 or not np.isfinite(solution).all():
                 raise RuntimeError(f"{label}: нет решения кинематики")
@@ -735,15 +862,7 @@ class ScanGuide(Guide):
                 self.index += 1
                 self._advance(m)
                 return
-            target = (*pose[:3], *self.final_rpy)
-            q = m.arm.inverse_kin(target, m.arm.read_joint_pose(), m._tcp())
-            if q is None or len(q) != 6 or not np.isfinite(q).all():
-                raise RuntimeError("Поворот к ориентации фрезы недоступен. Верните ориентацию вручную")
-            m.arm.move_to_pose(target, speed_mm_s=10., acc_mm_s2=G.WALK_ACC, radius_mm=0.)
-            self.turn_target = target
-            self.phase, self.label = "turning", "Поворот к ориентации фрезы"
-            self.sent = time.monotonic()
-            self.deadline = self.sent + 30
+            self._move_pose(m, pose, (*pose[:3], *self.final_rpy), "turn", "Поворот к ориентации фрезы")
         else:                                     # tilt, home, back
             self.index += 1
             self._advance(m)
@@ -764,10 +883,10 @@ class ScanGuide(Guide):
                 self._fail(m, str(exc))
                 return
             tail = [("back", list(U.to_ucs(m.ucs, pose[:3])))]
-            tail.append(("home", list(U.to_ucs(m.ucs, self.home[:3]))) if self.auto else
-                        ("orient", list(U.to_ucs(m.ucs, pose[:3]))))
-            if not self.auto:
-                self._check_turn(m, pose)
+            if self.auto:
+                tail.append(("home", list(U.to_ucs(m.ucs, self.home[:3]))))
+            if not self.auto or U.axis_angle_deg(self.home, (0, 0, 0, *self.final_rpy)) > .05:
+                tail.append(("orient", list(U.to_ucs(m.ucs, self.home[:3]))))
             self.stops[self.index + 1:] = frames + tail
             m.surface_rev += 1
         self.index += 1
@@ -814,25 +933,15 @@ class ScanGuide(Guide):
             raise RuntimeError("Истекло время этапа обхода")
 
     def tick(self, m):
-        if self.phase == "turning":
+        if self.phase == "moving" and self.kind in ("tilt", "home", "turn"):
             self._basic(m)
             if time.monotonic() - self.sent < G.SETTLE or not m.arm.is_motion_done():
                 return
             pose = m._scan_pose()
-            if (U.axis_angle_deg(pose, (0, 0, 0, *self.final_rpy)) > .1 or
-                    math.dist(pose[:3], self.turn_target[:3]) > .5):
-                raise RuntimeError("Ориентация фрезы не восстановилась. Проверьте руку")
-            self.index += 1
-            self._advance(m)
-            return
-        if self.phase == "moving" and self.kind in ("tilt", "home"):
-            self._basic(m)
-            if time.monotonic() - self.sent < G.SETTLE or not m.arm.is_motion_done():
-                return
-            pose = m._scan_pose()
-            if math.dist(pose[:3], self.expected[:3]) > .5 or U.axis_angle_deg(pose, self.expected) > .1:
+            if math.dist(pose[:3], self.expected[:3]) > self.tol or U.axis_angle_deg(pose, self.expected) > .1:
                 raise RuntimeError("Рука не дошла до позы наклона / возврата. Проверьте руку")
             self.rpy = tuple(self.expected[3:6])
+            self.expected = tuple(pose)
             self.phase = "send"
             return
         if self.phase == "scan" and not m.scanning:

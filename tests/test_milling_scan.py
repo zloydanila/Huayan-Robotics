@@ -36,6 +36,38 @@ class FakeShot:
 
 
 class PureTest(unittest.TestCase):
+    def test_rectangular_grid_uses_both_pitches_at_actual_contact(self):
+        x, y = np.linspace(0, 205, 42), np.linspace(0, 292, 60)
+        z = x[None, :] * .002 + y[:, None] * .012
+        h, _ = SM.map_at(z, x, y, 13.123, 288.871)
+        self.assertAlmostEqual(h, 13.123 * .002 + 288.871 * .012)
+        z[-1, 2] = np.nan
+        self.assertIsNone(SM.map_at(z, x, y, 13.123, 288.871)[0])
+        self.assertIsNone(SM.map_at(z, x, y, -20, 0)[0])
+        self.assertAlmostEqual(SM.map_at(z, x, y, 15, 292)[0], .03 + 292 * .012)
+
+    def test_stitch_rejects_disconnected_maps_and_inconsistent_overlaps(self):
+        a = np.full((10, 10), np.nan)
+        b = a.copy()
+        a[:, :5], b[:, 5:] = 0., 0.
+        with self.assertRaisesRegex(RuntimeError, "перекрытия"):
+            SM.check_overlaps([a, b], *SM.stitch([a, b]))
+        a[:] = 0.
+        b[:, :5] = 2.
+        with self.assertRaisesRegex(RuntimeError, "после сшивки"):
+            SM.check_overlaps([a, b], *SM.stitch([a, b]))
+
+    def test_long_spans_need_real_data_even_between_endpoints(self):
+        from rawshan.processes.milling.gcode import parse
+        path = SM.cut_path(parse(BIG), [0., 0., 0.])
+        self.assertIn([50., 0.], path.tolist())
+        self.assertNotIn([50., 40.], path.tolist())
+        x, y = np.arange(0, 101, 5.), np.arange(0, 81, 5.)
+        z = np.zeros((len(y), len(x)))
+        z[:5, 6:15] = np.nan
+        _, bad, _ = SM.fill(z, x, y, path)
+        self.assertGreater(bad, 0)
+
     def test_plan_skips_frames_without_path(self):
         path = np.array([[x, 10.0] for x in np.linspace(0, 200, 50)])
         fp = (np.array([0., 0.]), np.array([80., 60.]))
@@ -98,7 +130,7 @@ class ScanTest(unittest.TestCase):
         def cap(ucs, pose, cancel):
             x, y, _ = U.to_ucs(ucs, pose[:3])
             n[0] += 1
-            return FakeShot(x, y, bias=bias_per_shot * (n[0] - 1))
+            return FakeShot(x, y, bias=bias_per_shot * ((n[0] - 1) % 12))
         return cap
 
     def go_start(self, rpy=(0, 90, 0)):
@@ -169,7 +201,7 @@ class ScanTest(unittest.TestCase):
         for _ in range(5):
             self.pump_guide_until_wait()
             g.heartbeat(self.owner)
-            self.m.command("surface_hold", rev=0, owner=self.owner, dir="z-", speed=10)
+            self.m.command("surface_hold", rev=self.m.surface_rev, owner=self.owner, dir="z-", speed=10)
             self.m.command("surface_release", rev=0, owner=self.owner)
             g.sent -= 1
             self.m.tick()
@@ -243,6 +275,61 @@ class ScanTest(unittest.TestCase):
             self.cmd("start", owner=self.owner)
             self.pump_guide()
         return home
+
+    def test_small_initial_tilt_returns_to_ucs_then_five_controls(self):
+        self.go_start(rpy=(0, 89., 0))
+        look = U.from_ucs(self.m.ucs, [50, 40, 0])
+        with patch.object(SM, "look_point", return_value=np.array(look)), \
+                patch.object(surface_camera, "capture", side_effect=self.capture(.01)):
+            self.cmd("mode", mode="scan")
+            self.cmd("plan", clearance=20)
+            self.cmd("start", owner=self.owner)
+            self.pump_guide()
+        self.assertEqual(self.m.surface_notice, "")
+        self.m._working_pose()
+        self.cmd("control", clearance=20)
+        self.assertEqual(len(self.m.guide.stops), 5)
+
+    def test_cancel_control_never_reuses_previous_grid(self):
+        self.go_start()
+        s = self.run_scan()
+        self.cmd("apply", reset_z=1)
+        self.cmd("control", clearance=20)
+        self.cmd("start", owner=self.owner)
+        self.m.command("stop")
+        self.assertIsNone(s.candidate)
+        self.assertIsNone(s.grid)
+        self.assertFalse(s.result)
+        self.assertTrue(s.snapshot()["scan"]["can_control"])
+        with self.assertRaisesRegex(RuntimeError, "примените"):
+            self.m._zcorr()
+
+    def test_missing_ucs_support_can_be_recovered_with_controls(self):
+        self.go_start()
+        s = self.run_scan()
+        s.corners[-1] = None
+        s.solve()
+        self.assertIsNone(s.candidate)
+        self.assertIn("Касаний с данными 3", s.error)
+        self.cmd("control", clearance=20)
+        self.assertEqual(len(self.m.guide.stops), 5)
+        s.control = [[10., 10., 0.]] * 4
+        s.solve()
+        self.assertIn("все пять", s.error)
+        self.assertIsNone(s.candidate)
+
+    def test_planner_translates_footprint_into_cut_coordinates(self):
+        self.go_start()
+        self.cmd("mode", mode="scan")
+        s = self.m.survey
+        s.offset[:2] = [-12.7, 54.7]
+        shot = FakeShot(50., 40.)
+        raw = SM.footprint(shot)
+        s.add_shot(shot, self.arm.p)
+        np.testing.assert_allclose(s.fp, np.asarray(raw) - s.offset[:2])
+        stops = s.plan_stops()
+        centers = np.array([p[:2] for _, p in stops]) - [50, 40] + np.mean(s.fp, axis=0)
+        np.testing.assert_allclose((centers.min(axis=0) + centers.max(axis=0)) / 2, [50, 40])
 
     def test_auto_tilt_scan_returns_home(self):
         tilts = []
