@@ -32,14 +32,17 @@ class ServoTransport:
     def __init__(self, arm):
         self.arm = arm
         self.accepted = 0
+        self.base = 0       # nCount at InitServoEsJ: the real controller keeps counting across sessions
 
     def sendAndRecv(self, cmd, result):
         fields = cmd.split(",")
         if fields[0] == "InitServoEsJ":
-            self.accepted = 0
+            # 2026-12-15 on the robot: after a finished chunk, GrpStop and Init -- 33/33, then 299/299, not 0/0
+            self.base = self.accepted
         elif fields[0] == "ReadServoEsJState":
             sv = self.arm.servo
-            done = 0 if sv["t0"] is None else int((sim.time.monotonic() - sv["t0"]) / sv["dt"])
+            run = 0 if not sv or sv["t0"] is None else int((sim.time.monotonic() - sv["t0"]) / sv["dt"])
+            done = self.base + min(run, self.accepted - self.base)
             if not 0 <= self.accepted - done <= 5000:
                 raise RuntimeError("Нарушена заполненность буфера")
             result.extend(["0", str(done), str(self.accepted)])

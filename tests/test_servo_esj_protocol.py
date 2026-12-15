@@ -107,10 +107,10 @@ class ServoProtocol(unittest.TestCase):
         self.arm.servo_push([[2]*6])
         cmds = [call.args[0] for call in self.wire.sendAndRecv.call_args_list]
         self.assertEqual([cmd.split(",")[0] for cmd in cmds], [
-            "InitServoEsJ", "ReadServoEsJState", "PushServoEsJ",
+            "InitServoEsJ", "ReadServoEsJState", "ReadServoEsJState", "PushServoEsJ",
             "StartServoEsJ", "ReadServoEsJState", "PushServoEsJ"])
-        self.assertEqual(cmds[3], "StartServoEsJ,0,0.01,0.05,;")
-        self.assertTrue(cmds[5].startswith("PushServoEsJ,0,1,2,"))
+        self.assertEqual(cmds[4], "StartServoEsJ,0,0.01,0.05,;")
+        self.assertTrue(cmds[6].startswith("PushServoEsJ,0,1,2,"))
         self.arm.stop()
         self.wire.reset_mock()
         with self.assertRaises(ElfinError):
@@ -177,3 +177,39 @@ class ServoProtocol(unittest.TestCase):
             self.arm.servo_push([[0]*6]*500)
             fields = self.wire.sendAndRecv.call_args.args[0].split(',')
             self.assertEqual(fields[3:-1:7], list(map(str, range(start, start+500))))
+
+    def test_counters_continue_after_init(self):
+        """2026-12-15 on the robot: after a finished chunk, GrpStop and InitServoEsJ the controller still reported
+        33/33 (then 299/299). The next chunk counts from there instead of stopping with «отправлено 0»."""
+        state = ["0", "299", "299"]
+
+        def reply(cmd, result):
+            if cmd.startswith("ReadServoEsJState"):
+                result.extend(state)
+            return 0
+
+        self.wire.reset_mock()
+        self.wire.sendAndRecv.side_effect = reply
+        self.arm.servo_prepare()
+        self.assertTrue(self.arm.servo_can_push(2))
+        self.assertEqual(self.arm.servo_state_before, ["0", "0", "0"])      # от начала участка
+        self.arm.servo_push([[0]*6, [1]*6])
+        self.assertTrue(self.wire.sendAndRecv.call_args.args[0].startswith("PushServoEsJ,0,2,299,"))
+        self.arm.servo_begin(.01, .05)
+        state[:] = ["0", "300", "301"]
+        self.assertTrue(self.arm.servo_can_push(1))
+        self.assertEqual(self.arm.servo_state_before, ["0", "1", "2"])
+        self.arm.servo_push([[2]*6])
+        self.assertTrue(self.wire.sendAndRecv.call_args.args[0].startswith("PushServoEsJ,0,1,301,"))
+        state[:] = ["0", "300", "306"]                                         # счётчик убежал -- стоп
+        with self.assertRaisesRegex(ElfinError, "отправлено 3"):
+            self.arm.servo_can_push(1)
+
+    def test_busy_buffer_after_init_is_refused(self):
+        def reply(cmd, result):
+            if cmd.startswith("ReadServoEsJState"):
+                result.extend(["0", "30", "33"])
+            return 0
+        self.wire.sendAndRecv.side_effect = reply
+        with self.assertRaisesRegex(ElfinError, "буфер не пуст"):
+            self.arm.servo_prepare()

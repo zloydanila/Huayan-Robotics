@@ -56,12 +56,16 @@ def servo_esj_points(first, joints_list):
 SERVO_PENDING_MAX_S = 0.5   # пачка PushServoEsJ должна появиться в nCount за это время (обычно -- за один опрос)
 
 
-def _servo_esj_status(result, sent, size):
+def _servo_esj_status(result, sent, size, base=0):
     """Parse the documented [nState,nIndex,nCount] or legacy [nState] reply.
 
     nCount < sent: the controller has not counted the last packet yet (PushServoEsJ returns before nCount
     updates -- seen on the robot 2026-12-15: «принято 75, отправлено 100» before start). Not an error by
-    itself: no new packets until it catches up; ElfinArm.servo_can_push limits the wait."""
+    itself: no new packets until it catches up; ElfinArm.servo_can_push limits the wait.
+
+    base -- nCount right after InitServoEsJ: the controller keeps counting across sessions (2026-12-15: after
+    a finished chunk, GrpStop and Init it reported 33/33, then 299/299), so the counters are compared from
+    there. Returns the index from base."""
     if not 1 <= size <= 500:
         raise ElfinError("ReadServoEsJState: неверный размер пакета")
     if len(result) not in (1, 3):
@@ -75,10 +79,12 @@ def _servo_esj_status(result, sent, size):
         index, count = map(int, result[1:3])
         if index != float(result[1]) or count != float(result[2]):
             raise ValueError
+        index, count = index - base, count - base
     except (ValueError, TypeError, OverflowError) as exc:
         raise ElfinError(f"ReadServoEsJState: неверный ответ {result}") from exc
     if not 0 <= index <= count or count > sent or count - index > 5000:
-        raise ElfinError(f"ReadServoEsJState: индекс {index}, принято {count}, отправлено {sent}")
+        raise ElfinError(f"ReadServoEsJState: индекс {index + base}, принято {count + base}, отправлено {sent}"
+                         + (f" (с начала сеанса {base})" if base else ""))
     if count < sent:
         return False, index
     return state == 0 and count - index + size <= 5000, index
@@ -491,6 +497,20 @@ class ElfinArm:
         """Clear the controller buffer once. Push a checked batch before servo_begin."""
         self._servo_phase = None
         self._check(self.cps.HRIF_InitServoEsJ(self.box_id, self.rbt_id), "InitServoEsJ")
+        # The controller does not restart its counters on Init: read where they are and count from there.
+        result = []
+        self._check(self.cps.HRIF_ReadServoEsJState(self.box_id, self.rbt_id, result), "ReadServoEsJState")
+        self._servo_base = 0
+        if len(result) == 3:
+            try:
+                index, count = int(float(result[1])), int(float(result[2]))
+            except (TypeError, ValueError) as exc:
+                raise ElfinError(f"ReadServoEsJState после InitServoEsJ: неверный ответ {result}") from exc
+            if index != count or count < 0:
+                raise ElfinError(f"после InitServoEsJ буфер не пуст: индекс {index}, принято {count}. "
+                                 "Участок не запущен")
+            self._servo_base = count
+            time.sleep(0.03)                  # ReadServoEsJState -- не чаще раза в 20 мс (SDK)
         self._servo_sent = 0
         self._servo_index = None
         self._servo_pending_since = None
@@ -524,8 +544,9 @@ class ElfinArm:
             raise ElfinError("ReadServoEsJState: нет сеанса или неверный размер пакета")
         result = []
         self._check(self.cps.HRIF_ReadServoEsJState(self.box_id, self.rbt_id, result), "ReadServoEsJState")
-        allowed, index = _servo_esj_status(result, self._servo_sent, size)
-        count = int(result[2]) if len(result) == 3 else self._servo_sent
+        base = getattr(self, "_servo_base", 0)
+        allowed, index = _servo_esj_status(result, self._servo_sent, size, base)
+        count = int(float(result[2])) - base if len(result) == 3 else self._servo_sent
         if count < self._servo_sent:
             now = time.monotonic()
             since = getattr(self, "_servo_pending_since", None)
@@ -543,14 +564,17 @@ class ElfinArm:
                 raise ElfinError(f"ReadServoEsJState: индекс уменьшился с {self._servo_index} до {index}")
             self._servo_index = index
             self.servo_count_verified = True
-        self.servo_state_before = list(result)
+        # the panel compares the index with its own count of points pushed in this chunk: give it from base
+        self.servo_state_before = (list(result) if len(result) != 3 else
+                                   [result[0], str(int(float(result[1])) - base), str(int(float(result[2])) - base)])
+        self.servo_state_raw = list(result)
         return allowed
 
     def servo_push(self, joints_list):
         """Up to 500 joint points [J1..J6] (deg), dServoTime apart."""
         if self._servo_phase is None:
             raise ElfinError("PushServoEsJ: сеанс не подготовлен")
-        flat = servo_esj_points(self._servo_sent, joints_list)
+        flat = servo_esj_points(getattr(self, "_servo_base", 0) + self._servo_sent, joints_list)
         self._check(self.cps.HRIF_PushServoEsJ(self.box_id, self.rbt_id, len(joints_list), flat), "PushServoEsJ")
         self._servo_sent += len(joints_list)
 
