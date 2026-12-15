@@ -61,8 +61,28 @@ class ServoProtocol(unittest.TestCase):
         self.assertFalse(servo_esj_ready(['1'], 200, 200))
         self.assertTrue(servo_esj_ready(['0','200','5000'], 5000, 200))
         self.assertFalse(servo_esj_ready(['0','199','5000'], 5000, 200))
+        self.assertFalse(servo_esj_ready(['0','0','100'], 200, 200))   # пачка ещё не учтена -- ждать
         with self.assertRaises(ElfinError):
-            servo_esj_ready(['0','0','100'], 200, 200)
+            servo_esj_ready(['0','0','300'], 200, 200)                   # принято больше отправленного
+
+    def test_lagging_count_waits_then_catches_up_or_stops(self):
+        from unittest.mock import patch
+        from rawshan.hw.arm import elfin_arm as E
+        self.arm.servo_prepare()
+        self.arm.servo_push([[0]*6]*100)
+        replies = iter([["0", "0", "75"], ["0", "0", "100"], ["0", "0", "75"], ["0", "0", "75"]])
+
+        def status(_box, _robot, result):
+            result.extend(next(replies))
+            return 0
+        self.arm.cps.HRIF_ReadServoEsJState = status
+        self.assertFalse(self.arm.servo_can_push(25))       # 75 из 100: подождать, не слать
+        self.assertTrue(self.arm.servo_can_push(25))        # догнал
+        clock = iter([10.0, 10.7])
+        with patch.object(E.time, "monotonic", lambda: next(clock)):
+            self.assertFalse(self.arm.servo_can_push(25))
+            with self.assertRaisesRegex(ElfinError, "не учёл пачку"):
+                self.arm.servo_can_push(25)
 
     def test_prefill_before_start_on_the_wire(self):
         state = ["0", "0", "0"]

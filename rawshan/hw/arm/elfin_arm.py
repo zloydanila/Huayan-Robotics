@@ -53,8 +53,15 @@ def servo_esj_points(first, joints_list):
     return flat
 
 
+SERVO_PENDING_MAX_S = 0.5   # пачка PushServoEsJ должна появиться в nCount за это время (обычно -- за один опрос)
+
+
 def _servo_esj_status(result, sent, size):
-    """Parse the documented [nState,nIndex,nCount] or legacy [nState] reply."""
+    """Parse the documented [nState,nIndex,nCount] or legacy [nState] reply.
+
+    nCount < sent: the controller has not counted the last packet yet (PushServoEsJ returns before nCount
+    updates -- seen on the robot 2026-12-15: «принято 75, отправлено 100» before start). Not an error by
+    itself: no new packets until it catches up; ElfinArm.servo_can_push limits the wait."""
     if not 1 <= size <= 500:
         raise ElfinError("ReadServoEsJState: неверный размер пакета")
     if len(result) not in (1, 3):
@@ -70,8 +77,10 @@ def _servo_esj_status(result, sent, size):
             raise ValueError
     except (ValueError, TypeError, OverflowError) as exc:
         raise ElfinError(f"ReadServoEsJState: неверный ответ {result}") from exc
-    if not 0 <= index <= count or count != sent or count - index > 5000:
+    if not 0 <= index <= count or count > sent or count - index > 5000:
         raise ElfinError(f"ReadServoEsJState: индекс {index}, принято {count}, отправлено {sent}")
+    if count < sent:
+        return False, index
     return state == 0 and count - index + size <= 5000, index
 
 
@@ -484,6 +493,7 @@ class ElfinArm:
         self._check(self.cps.HRIF_InitServoEsJ(self.box_id, self.rbt_id), "InitServoEsJ")
         self._servo_sent = 0
         self._servo_index = None
+        self._servo_pending_since = None
         self.servo_state_before = None
         self.servo_count_verified = False
         self._servo_phase = "prefill"
@@ -515,6 +525,17 @@ class ElfinArm:
         result = []
         self._check(self.cps.HRIF_ReadServoEsJState(self.box_id, self.rbt_id, result), "ReadServoEsJState")
         allowed, index = _servo_esj_status(result, self._servo_sent, size)
+        count = int(result[2]) if len(result) == 3 else self._servo_sent
+        if count < self._servo_sent:
+            now = time.monotonic()
+            since = getattr(self, "_servo_pending_since", None)
+            if since is None:
+                self._servo_pending_since = now
+            elif now - since > SERVO_PENDING_MAX_S:
+                raise ElfinError(f"ReadServoEsJState: контроллер за {SERVO_PENDING_MAX_S:g} с не учёл пачку -- "
+                                 f"индекс {index}, принято {count}, отправлено {self._servo_sent}")
+        else:
+            self._servo_pending_since = None
         if index is None and self.servo_count_verified:
             raise ElfinError("ReadServoEsJState: контроллер перестал возвращать счётчики")
         if index is not None:

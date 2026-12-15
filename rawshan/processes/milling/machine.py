@@ -1676,7 +1676,10 @@ class Machine:
                 arm.servo_can_push(1)
                 sv["t_read"] = time.monotonic()
                 sv["feedback"] = arm.servo_state_before
-                if tuple(map(int, sv["feedback"][1:])) != (0, sv["k_push"]):
+                index, count = map(int, sv["feedback"][1:])
+                if index == 0 and count < sv["k_push"]:
+                    return False       # последняя пачка ещё не учтена; ожидание ограничивает servo_can_push
+                if (index, count) != (0, sv["k_push"]):
                     raise RuntimeError("ServoEsJ: контроллер не подтвердил заполнение буфера до старта")
             sent_after_first = sv["k_push"] - sv["first_batch"]
             if (sv["k_push"] < n and sent_after_first and

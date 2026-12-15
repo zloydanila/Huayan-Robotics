@@ -212,8 +212,10 @@ class Cycle(unittest.TestCase):
         self.arm.servo_push = drop
         self.until(lambda: not self.m.job)
         self.assertFalse(self.arm.starts)
-        self.assertEqual(self.m.last_servo_error["phase"], "verify")
-        self.assertIn("ReadServoEsJState", self.m.last_servo_error["reason"])
+        # Отставание счётчика -- не мгновенный СТОП, а ожидание с пределом (2026-12-15): стоп до старта,
+        # на этапе дозаливки или проверки буфера.
+        self.assertIn(self.m.last_servo_error["phase"], ("prefill", "verify"), self.m.last_servo_error)
+        self.assertRegex(self.m.last_servo_error["reason"], "не учёл пачку|буфер")
 
     def test_pending_push_expires_during_state_read(self):
         self.m.run(lift=10)
