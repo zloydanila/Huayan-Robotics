@@ -144,3 +144,30 @@ multi(0);
 for(let i=1;i<=5;i++)multi(0,0,i/100);
 assert.deepEqual(multi(8).pixels,swept.pixels);
 console.log("Servo time, dwell, G0 hazard, Z and patch reconstruction OK");
+
+// Workpiece-centred collision envelopes. Intended cutting contact is exempt.
+const {millClearance,boxGap}=require("../apps/mill/static/material-clearance.js");
+const wall={zero:[0,0,0],arm:[260,600,700,168],limits:[[-360,-135,-153,-360,-180,-360],[360,135,153,360,180,360]],
+  ucs:[670,266,885],rotation:[[0,0,-1],[-1,0,0],[0,1,0]],flange:[[-1,0,0],[0,0,1],[0,1,0]]};
+const stock={width:210,height:297,originX:0,originY:0,thickness:12,diameter:3.175};
+const nearClamp=timeline([[0,1,205,252,4],[12,0,205,257,-.68]]);
+const ok=millClearance(wall,stock,nearClamp);
+assert.equal(ok.missing,0);assert.equal(ok.overlap,0);
+near(ok.rows.find(e=>e.part==="Фреза").gap,9.9125);
+const collision=millClearance(wall,{...stock,clampOffset:4},nearClamp);
+assert.ok(collision.overlap>0);
+assert.ok(collision.rows.some(e=>e.gap<0&&e.obstacle==="Прижим"));
+const hiddenClamp=millClearance(wall,stock,timeline([[0,1,227,225,2],[9,1,227,290,2]]));
+assert.ok(hiddenClamp.rows.some(e=>e.tick===1&&e.gap<0&&e.line===9));
+const camHit=millClearance(wall,{...stock,camZ:22,camX:-80},nearClamp);
+assert.ok(camHit.rows.some(e=>e.part==="Ferret" && e.obstacle==="Заготовка" && e.gap<0));
+const lost=millClearance({...wall,ucs:[3000,0,0]},stock,nearClamp);
+assert.equal(lost.missing,nearClamp.count);assert.equal(lost.firstMissing.tick,0);
+assert.equal(boxGap(0,0,0,1,1,1,[2,0,0,1,1,1]),0);
+assert.throws(()=>millClearance(wall,stock,{...nearClamp,count:4}));
+console.log("Milling clearances, IR housing, swept clamp, missing pose OK");
+
+const drag=millClearance(wall,stock,timeline([[1,0,85,80,-1],[2,1,86,80,-1]]));
+assert.ok(drag.rows.some(e=>e.part==="Холостой ход" && e.line===2 && e.gap<0));
+const retract=millClearance(wall,stock,timeline([[1,0,85,80,-1],[2,1,85,80,-.5],[2,1,85,80,5]]));
+assert.equal(retract.overlap,0);

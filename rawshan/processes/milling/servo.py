@@ -157,7 +157,7 @@ def sample(P, v, feed, acc, dt=DT_S, *, available=MAX_SAMPLES):
     return pos, seg, frac, ticks * dt
 
 
-def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S, *, playback_dt=None):
+def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S, *, playback_dt=None, preview_bends=False):
     """Весь запуск -> куски между остановками: [dict(poses (M, 6) фланца, cmd (M,) индекс команды каждой точки,
     seconds, pause_k -- индекс команды, перед которой этот кусок начинается с просьбы (или None))]."""
     # Keep the original spatial sampling even in slow playback. Holds use wall time.
@@ -198,7 +198,7 @@ def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S, *, playback_dt=Non
                 s = np.r_[0., np.cumsum(timing_lengths)][seg] + frac * timing_lengths[seg]
             s[-1] = cum[-1]
             del pos, seg, frac
-            s = timed_path(s, cum, p, f, acc, dt, n, remaining, protected)
+            s = timed_path(s, cum, p, f, acc, dt, n, remaining, protected, preview_bends=preview_bends)
             seg = np.clip(np.searchsorted(cum, s, side="right") - 1, 0, len(lengths) - 1)
             frac = np.clip((s - cum[seg]) / lengths[seg], 0., 1.)
         total = (len(seg) - 1) * playback_dt
@@ -259,7 +259,7 @@ def feed_guard(p, lengths, feed, n, dt, acc):
     return tp, tf, protect
 
 
-def timed_path(s, cum, p, feed, acc, dt, n, remaining, protected):
+def timed_path(s, cum, p, feed, acc, dt, n, remaining, protected, *, preview_bends=False):
     """Slow the clock locally before averaging. Never blend a rapid into a slow plunge.
 
     Anchors at exact path distances keep a turn from being traversed at the average
@@ -277,6 +277,10 @@ def timed_path(s, cum, p, feed, acc, dt, n, remaining, protected):
     bend = (turn > .5) & (turn * window > .5 * acc * dt)
     change = feed[1:] != feed[:-1]
     counts = np.maximum(np.where(change & ~protected, max(1, n - 2), 0), np.where(bend, n - 1, 0))
+    if preview_bends:
+        # Simulator only. Reserve one more tick for medium turns that miss the
+        # normal braking threshold. Keep both feed checks and all original vertices.
+        counts += (turn > .65) & ~bend & (turn * window > .25 * acc * dt)
     min_time = np.r_[0., np.cumsum(np.diff(cum) / feed)]
     for _ in range(2):
         if len(s) + int(counts.sum()) + 2 * n - 3 > remaining:

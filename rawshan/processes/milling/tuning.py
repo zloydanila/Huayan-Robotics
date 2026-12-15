@@ -12,7 +12,7 @@ DAMPING = .12
 BUDGETS = {"fast": 0., "balanced": .05, "precision": .15}
 
 
-def response(acceleration, dt, hz, damping=DAMPING):
+def response_energy(acceleration, dt, hz, damping=DAMPING):
     """Sampled relative deflection in mm, x'' + 2ζω x' + ω² x = -a, held a per tick."""
     if not (0 < damping < 1 and 0 < hz < .5 / dt):
         raise ValueError("Недопустимая частота или затухание")
@@ -22,7 +22,11 @@ def response(acceleration, dt, hz, damping=DAMPING):
     t = np.arange(math.ceil(9 / (damping*w*dt)) + 1) * dt
     step = (np.exp(-damping*w*t) * (np.cos(wd*t) + damping*w/wd*np.sin(wd*t)) - 1) / w**2
     kernel = np.diff(step)
-    energy = sum(np.convolve(axis, kernel)**2 for axis in acceleration.T)
+    return sum(np.convolve(axis, kernel)**2 for axis in acceleration.T)
+
+
+def response(acceleration, dt, hz, damping=DAMPING):
+    energy = response_energy(acceleration, dt, hz, damping)
     return float(energy.max()**.5), float(energy.sum())
 
 

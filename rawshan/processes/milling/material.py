@@ -76,14 +76,13 @@ def setup(name, digest, machine, *, archive=False, ucs_zero=False):
     return data, correction
 
 
-def playback(prog, scene, correction, machine, period_ms, lift_mm=0.):
+def playback(prog, scene, correction, machine, period_ms, lift_mm=0., *, review=False):
     """Sample the same fixed-orientation ServoEsJ plan, with no controller or IK calls.
 
     Each record is four little-endian int32s: (line * 2 + rapid), X, Y, Z.
     XY are program coordinates, Z is already corrected in UCS. Quantize at 0.1 µm.
     Collapse only shared endpoints between chunks, preserving explicit timed holds.
     """
-    import base64
     from rawshan.processes.milling import servo, stream
 
     if period_ms not in (10, 20):
@@ -113,6 +112,24 @@ def playback(prog, scene, correction, machine, period_ms, lift_mm=0.):
     if minimum > budget * servo.DT_S * pct / 100:
         raise ValueError("Слишком длинная программа для покадрового просмотра")
     stages = servo.chunks(cmds, pauses, start, lim.get("acc", stream.ACC_MM_S2), pct, playback_dt=dt)
+    def package(parts):
+        return _pack(prog, parts, cmds, start, frame, zero, scene, period_ms, pct, live, lift_mm)
+    plan = package(stages)
+    if review:
+        from rawshan.processes.milling import trajectory_review as tr
+        best, report = tr.choose(cmds, pauses, start, lim.get("acc", stream.ACC_MM_S2), pct, dt, stages)
+        plan.update(tr.describe(stages, cmds, start, dt, report["rows"][0]))
+        if report["best"]:
+            other = package(best)
+            other.update(tr.describe(best, cmds, start, dt, report["rows"][0]))
+            report["alternative"] = other
+        plan["review"] = report
+    return plan
+
+
+def _pack(prog, stages, cmds, start, frame, zero, scene, period_ms, pct, live, lift_mm):
+    import base64
+    dt, budget = period_ms / 1000., 1_000_000
     count = 1 + round(sum(ch["seconds"] for ch in stages)/dt)
     if count < 2 or count > budget:
         raise ValueError("Длина плана вне диапазона просмотра")

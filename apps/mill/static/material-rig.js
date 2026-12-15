@@ -205,14 +205,41 @@ function materialRig(scene,setup) {
   // Flexible lead, attached to a forearm collar and to the back of the spindle.
   const cable=mesh(arm,new T.BufferGeometry(),rubber);
   const cradle=group(fixture);
+  const ferret=group(spindle);
+  plate(ferret,[120,46,46],[0,0,1],slate);
+  plate(ferret,[119,43,4],[0,0,-23],ink);
+  for(const x of [-38,0,38]){
+    const lens=group(ferret);lens.position.x=x;
+    ring(lens,13,-25,-23,al);ring(lens,11,-25.5,-25,ink);ring(lens,7,-26,-25.5,green);
+  }
+  plate(ferret,[55,4,4],[0,22,6],green);
+  const bracket=mesh(spindle,new T.CylinderGeometry(6,6,1,12),nickel);
+  const borders=[group(fixture),group(spindle)];
+  const lines=[0xffbd63,0x71fadd].map(color=>new T.LineBasicMaterial({color,transparent:true,opacity:.76,depthTest:false}));
+  borders.forEach(b=>b.visible=false);
+  function bounds(active){borders.forEach(b=>b.visible=active);}
   let mount="";
   function place(c) {
     const [ox,oy]=setup.zero;
     fixture.position.set(c.width/2-c.originX+ox,c.height/2-c.originY+oy,0)
       .applyMatrix4(baseR).add(V(...setup.ucs.slice(0,3))).add(offset);
-    const key=[c.width,c.height,c.thickness,c.originX,c.originY].join();
+    const key=[c.width,c.height,c.thickness,c.originX,c.originY,c.clampOffset,c.camX,c.camY,c.camZ,c.diameter].join();
     if(mount===key)return;
     mount=key;
+    const rig=millFixture(c,setup,Math.max(0,materialSurface(setup).hi));
+    ferret.position.set(...rig.camera.slice(0,3));
+    const back=ferret.position.clone().add(V(0,0,20)),stub=V(0,0,162);
+    bracket.position.lerpVectors(stub,back,.5);
+    bracket.scale.y=stub.distanceTo(back);
+    bracket.quaternion.setFromUnitVectors(V(0,1,0),back.sub(stub).normalize());
+    [rig.objects,rig.moving].forEach((list,k)=>{
+      const group=borders[k];group.children.forEach(b=>b.geometry.dispose());group.clear();
+      for(const [x,y,z,rx,ry,rz] of list){
+        const g=new T.BoxGeometry(2*rx,2*ry,2*rz);
+        const outline=new T.LineSegments(new T.EdgesGeometry(g),lines[k]);
+        g.dispose();outline.position.set(x,y,z);outline.renderOrder=10;group.add(outline);
+      }
+    });
     cradle.traverse(o=>{if(o.geometry)o.geometry.dispose();});
     cradle.clear();
     const w=c.width,h=c.height,t=c.thickness;
@@ -220,7 +247,7 @@ function materialRig(scene,setup) {
     plate(cradle,[w+47,h+47,5],[0,0,-t-2.5],al);
     plate(cradle,[w+16,h+16,4],[0,0,-t-1],carbon);
     for(const side of [-1,1]){
-      const x=side*(w/2+17);
+      const x=side*(w/2+(c.clampOffset??17));
       plate(cradle,[8,h+30,9],[x,0,-t],carbon);
       for(const sy of [-1,1]){
         const clamp=group(cradle);
@@ -281,5 +308,5 @@ function materialRig(scene,setup) {
         gl_FragColor=vec4(col,1.-smoothstep(600.,2150.,length(p-vec2(370.,120.))));
       }`,extensions:{derivatives:true}}));
   floor.position.z=-42.5;floor.renderOrder=-2;
-  return {update,fixture,spindle,arm,n};
+  return {update,bounds,fixture,spindle,arm,n};
 }

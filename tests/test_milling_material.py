@@ -64,6 +64,8 @@ class Material(unittest.TestCase):
             src.write_text(PROGRAM,encoding="utf-8")
             html = page(src)
             self.assertIn('id="worker-source"',html)
+            self.assertIn('id="clearance-source"',html)
+            self.assertIn('id="analyze"',html)
             self.assertIn('id="program-data"',html)
             self.assertIn(digest(PROGRAM),html)
             self.assertNotIn('<script src=',html)

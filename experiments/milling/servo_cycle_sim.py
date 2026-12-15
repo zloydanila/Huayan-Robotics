@@ -15,6 +15,8 @@ from rawshan.hw.arm import elfin_kinematics as kin
 from rawshan.hw.arm.elfin_arm import CPSClient, ElfinArm
 from rawshan.processes.milling import machine as M, programs as P, ucs as U, tuning
 from rawshan.station.sim import arm as sim
+from rawshan.processes.milling import trajectory_review as review
+from rawshan.processes.milling.trajectory_review import transition_peaks
 
 
 class Clock:
@@ -167,41 +169,19 @@ def stream_metrics(chunks, recorded, period_ms):
     return stats
 
 
-def transition_peaks(chunks, cmds, start_pose, period_ms):
-    """Peak XYZ jerk around individual command boundaries, without spanning pauses."""
-    p, _, feed, k = M.SV.polyline(cmds, start_pose)
-    if len(p) < 3:
-        return {}
-    d = np.diff(p, axis=0)
-    u = d / np.linalg.norm(d, axis=1)[:, None]
-    # A sampled arc can have many vertices but only one command index.
-    boundary = k[2:] != k[1:-1]
-    fast = np.array([bool(c.get("fast")) for c in cmds])
-    events = dict(turns=(u[:-1] * u[1:]).sum(axis=1) < .7,
-                  plunges=fast[k[1:-1]] & (feed[1:] < feed[:-1]))
-    targets = {name: k[2:][mask & boundary] for name, mask in events.items()}
-    peaks = {name: [] for name in events}
-    dt = period_ms / 1000.
-    half = max(1, round(.05 / dt))
-    for chunk in chunks:
-        ids = chunk["cmd"]
-        if len(ids) < 2 * half + 4:
-            continue
-        jerk = np.linalg.norm(np.diff(chunk["poses"][:, :3], 3, axis=0), axis=1) / dt**3
-        for name, commands in targets.items():
-            first = np.searchsorted(ids, commands[(commands > ids[0]) & (commands <= ids[-1])])
-            at = first[(first > half + 3) & (first < len(jerk) - half - 3)]
-            if len(at):
-                window = at[:, None] + np.arange(-half - 1, half)
-                peaks[name].extend(jerk[window].max(axis=1))
-    return {name: dict(n=len(x), median=round(float(np.median(x)), 1),
-                       p95=round(float(np.percentile(x, 95)), 1), max=round(float(max(x)), 1))
-            for name, x in peaks.items() if x}
+class OptimizedReplay(M.Machine):
+    """Only this simulated machine can run the alternative shown in the viewer."""
+    def _servo_stages(self, cmds, pauses, pose, acc, pct, dt):
+        stages = super()._servo_stages(cmds, pauses, pose, acc, pct, dt)
+        if not stages:
+            return stages
+        selected, self.comparison = review.choose(cmds, pauses, pose, acc, pct, dt, stages)
+        return selected
 
 
 def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_ms=10, scan=False, preview=None,
            scene="reference", adaptive=0, seed=16, stress="ideal", profile=None, trace_dir=None,
-           survey_only=False):
+           survey_only=False, optimize=False):
     # The panel downloads /mill/api/state. Older captures only contain its machine field.
     state = state.get("machine", state)
     if (len(state.get("points", [])) != 4 or any(p is None for p in state["points"])
@@ -248,7 +228,8 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
                 clock.sleep(0.05)
             m.tick()
 
-        m = M.Machine(arm, message, str(Path(tmp) / "settings.json"))
+        machine_type = OptimizedReplay if optimize else M.Machine
+        m = machine_type(arm, message, str(Path(tmp) / "settings.json"))
         m.trace_root = trace_dir
         m.recent_messages = lambda: messages[-30:]
         m.on_connect()
@@ -331,6 +312,9 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
         m.command("run", lift=lift, period_ms=period_ms)
         if m._confirm:
             m.command("run", lift=lift, period_ms=period_ms)
+        if optimize:
+            result["optimization"] = m.comparison
+            m._record("sim_optimization", **m.comparison)
         job = m.job
         arm.stress = Stress(clock, stress, seed)
         chunks = job["servo"]["chunks"]
@@ -393,6 +377,7 @@ if __name__ == "__main__":
     parser.add_argument("--adaptive", type=int, choices=(5,7), default=0)
     parser.add_argument("--seed", type=int, default=16)
     parser.add_argument("--stress", choices=("ideal","jitter","stall","slow_ik"), default="ideal")
+    parser.add_argument("--optimize", action="store_true", help="Подбор времени в симуляторе")
     parser.add_argument("--profile", choices=tuple(tuning.BUDGETS))
     parser.add_argument("--trace-dir", type=Path)
     parser.add_argument("--survey-only", action="store_true")
@@ -403,4 +388,4 @@ if __name__ == "__main__":
                             period_ms=args.period_ms, scan=bool(args.scan or args.adaptive or args.survey_only or args.scene != "reference"),
                             preview=args.preview, scene=args.scene, adaptive=args.adaptive, seed=args.seed,
                             stress=args.stress, profile=args.profile, trace_dir=args.trace_dir,
-                            survey_only=args.survey_only), ensure_ascii=False))
+                            survey_only=args.survey_only, optimize=args.optimize), ensure_ascii=False))

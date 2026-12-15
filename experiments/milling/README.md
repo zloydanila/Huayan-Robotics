@@ -2,6 +2,11 @@
 
 [Примеры запуска и сравнение профилей](../../docs/milling_lab.md#воспроизведение). Для короткой проверки карты используйте `--survey-only`, для полного опыта добавьте `--profile balanced --stress jitter --trace-dir build/traces`. Анализатор `trace_report.py` читает готовый ZIP без запуска движения.
 
+Для [сравнения времени и зазоров](../../docs/milling_lab.md#как-повторить-сравнение)
+добавьте `--optimize --preview build/review.html`. Вариант проходит тот же имитатор CPS.
+Команда `--optimize` добавляет к JSON поле `optimization` и событие `sim_optimization`
+в журнал. В HTML оба плана доступны через «Анализ», просмотр начинается с исходного.
+
 [Карта проекта](../../docs/README.md)
 
 [3D-симулятор](../../rawshan/processes/milling/README.md#снятие-материала-в-3d) экспортируется

@@ -212,11 +212,11 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
  
     # --- программы G-code (без робота) -----------------------------------------
     @app.get("/mill/api/material")
-    async def api_material(name: str, digest: str, request: Request, period_ms: int = 10):
+    async def api_material(name: str, digest: str, request: Request, period_ms: int = 10, review: bool = False):
         def read():
             snapshot = getattr(request.app.state.svc, "snapshot", None)
             state = snapshot().get("machine") if snapshot else None
-            return JSONResponse(P.material_program(name, P.load_text(name), digest, state, period_ms=period_ms), headers=NO_STORE)
+            return JSONResponse(P.material_program(name, P.load_text(name), digest, state, period_ms=period_ms, review=review), headers=NO_STORE)
         try:
             return await asyncio.to_thread(read)
         except (P.ProgramError, OSError, ValueError) as e:

@@ -180,5 +180,5 @@ function materialArm(host,setup) {
     return !!p;
   }
   controls.addEventListener("change",schedule);new ResizeObserver(resize).observe(host);
-  return {setData,fit,draw,canvas:renderer.domElement,freeze:()=>{chips.visible=false;schedule();}};
+  return {setData,fit,draw,bounds:on=>{rig.bounds(on);schedule();},canvas:renderer.domElement,freeze:()=>{chips.visible=false;schedule();}};
 }

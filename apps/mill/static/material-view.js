@@ -140,6 +140,36 @@ function materialView(host, readout, scale, setup) {
   });
   const board=new THREE.Mesh(new THREE.BoxGeometry(),shader);
   scene.add(board);
+  let hotspots;
+  function motionMap(data){
+    if(hotspots){
+      scene.remove(hotspots);hotspots.geometry.dispose();hotspots.material.dispose();hotspots=null;
+    }
+    if(data){
+      const geo=new THREE.BufferGeometry();
+      geo.setAttribute("position",new THREE.Float32BufferAttribute(data.xyz,3));
+      geo.setAttribute("level",new THREE.Float32BufferAttribute(data.levels,1));
+      const mat=new THREE.ShaderMaterial({
+        transparent:true,depthTest:false,depthWrite:false,
+        vertexShader:`attribute float level;varying float strength;void main(){
+          strength=level;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);
+          gl_PointSize=strength>1.?13.:2.+strength*3.;
+        }`,
+        fragmentShader:`varying float strength;void main(){
+          float d=length(gl_PointCoord-.5);
+          float alpha=1.-smoothstep(.26,.5,d);
+          if(strength>1.){
+            gl_FragColor=vec4(mix(vec3(1.,.26,.14),vec3(1.,.98,.85),step(.29,d)),
+              (1.-smoothstep(.38,.47,d))*smoothstep(.12,.21,d));return;
+          }
+          vec3 a=mix(vec3(.09,.65,.82),vec3(1.,.72,.16),smoothstep(.49,.81,strength));
+          gl_FragColor=vec4(mix(a,vec3(1.,.13,.14),smoothstep(.81,.985,strength)),alpha*.89);
+        }`
+      });
+      hotspots=new THREE.Points(geo,mat);hotspots.renderOrder=5;scene.add(hotspots);
+    }
+    requestDraw();
+  }
   let frame, cfg, dist, size, pending, viewMode="oblique", following=false;
   const follow=document.getElementById("macro");
   function tracking(on){
@@ -282,7 +312,7 @@ function materialView(host, readout, scale, setup) {
   });
   controls.addEventListener("change",requestDraw);
   new ResizeObserver(resize).observe(host);
-  return {setData,setView,zoom,freeze:arm.freeze,maxTexture:renderer.capabilities.maxTextureSize,
+  return {setData,setView,zoom,motionMap,bounds:arm.bounds,freeze:arm.freeze,maxTexture:renderer.capabilities.maxTextureSize,
     heat:(on,relief)=>{
       uniforms.heat.value=on;uniforms.relief.value=relief;
       if(frame)arm.setData(frame,cfg,board);

@@ -199,3 +199,74 @@ aside input,aside select{background:#0d151c;width:100%;padding:0 9px}
  .scrub{height:25px}
  .timeInfo{font-size:10px}
 }
+
+/* Motion review occupies a separate track beside the two synchronized views. */
+#analyze{width:auto;padding:0 12px;color:#a6e3ff;border-color:#76d3ff40;background:#183345}
+#analyze[aria-expanded=true]{background:#94dcf7;color:#0d2331}
+#hardware{margin:12px 0}
+#hardware label{display:block;color:var(--muted);font-size:12px;margin:8px 0 0}
+#hardware input{display:block;width:100%;margin-top:5px}
+.work{--dock:326px}
+#split.reviewing{margin-right:var(--dock)}
+#reviewPanel{grid-area:1/1;justify-self:end;z-index:5;width:var(--dock);min-height:0;overflow:auto;overscroll-behavior:contain;background:#111b23;border-left:1px solid #ffffff20;font-size:13px;padding:0 16px 16px}
+#split{grid-area:1/1}
+.timeline{grid-area:2/1}
+.revHead{display:flex;align-items:center;justify-content:space-between;font-size:16px;position:sticky;top:0;padding:13px 0;background:#111b23;z-index:2}
+#revClose{height:27px;width:27px;padding:0}
+#reviewPanel .group{display:flex;width:100%}
+#reviewPanel .group button{flex:1;padding:0 9px}
+#reviewPanel .selected{color:var(--a);background:#254342}
+#variants button.selected{background:#244153;color:#ade5ff}
+#revStatus:not(:empty){font-size:12px;color:#acddef;margin:0 0 12px;line-height:1.55}
+#revStatus.alarm,.hot{color:#ff8b79!important}
+.compare{display:grid;grid-template-columns:1fr auto auto auto;gap:8px 11px;margin:16px 0 9px;align-items:baseline;color:#c0d0dc}
+.compare b,#revRows b{font:500 12px var(--mono);text-align:right;color:#e4edf4}
+.compare b:nth-child(4n+3){font-weight:700}
+.compare :nth-child(-n+4),#reviewPanel small,#reviewPanel details{font:12px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--muted)}
+.cool{color:var(--a)!important}.warm{color:#ffc580!important}
+.verdict,.warning{font-size:12px;font-weight:550;border-radius:6px;padding:8px 10px;margin:9px 0 14px;color:var(--a);background:#173333}
+.warning{color:#ffab91;background:#38262a}
+#revPlot{margin:15px 0 12px;color:#ccdae5}
+.modeBar{display:grid;grid-template-columns:43px 1fr 54px;gap:9px;align-items:center;margin-top:8px;font-size:12px;color:#c0d0dc}
+.modeBar div{background:#314856;border-radius:4px;height:5px}
+.modeBar i,#heatKey i{display:block;height:100%;border-radius:4px;background:linear-gradient(to right,#329de1,#55e1bd)}
+.modeBar b{font:12px var(--mono);text-align:right}
+#peakType{font-size:12px;padding:0 6px;margin-right:10px;height:30px}
+#revRows{margin:9px 0}
+.revEvent{width:100%;display:grid;grid-template-columns:1fr auto 68px;padding:0 3px;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent;font-size:12px;height:31px}
+.revEvent span{overflow:hidden;text-overflow:ellipsis}
+.revEvent.picked{background:#254054;border-radius:5px}
+#reviewPanel details{margin-top:14px}
+#heatKey{position:absolute;bottom:67px;display:flex;gap:8px;align-items:center;left:50%;transform:translateX(-50%);white-space:nowrap;border:1px solid var(--line);background:#071018e0;padding:6px 10px;font-size:11px;border-radius:9px;pointer-events:none}
+#heatKey i{width:60px;height:5px;background:linear-gradient(to right,#16a0c9,#ffb629,#ff2525)}
+@media(max-width:1360px){
+ .reviewing .sceneHead{left:10px;right:10px}
+ .reviewing .group button{padding:0 6px;font-size:11px}
+ .reviewing #joints div{flex-direction:column;gap:2px}
+ .reviewing .robotInfo{bottom:86px}
+ .reviewing #toolXYZ{font-size:10px}
+}
+@media(min-width:761px) and (max-width:1190px){
+ .reviewing #robotViewport{display:none}
+ #split.reviewing,#split.reviewing.expanded{grid-template-columns:1fr}
+ .reviewing.expanded #viewport{display:block}
+ #split.reviewing.showRig #robotViewport{display:block}
+ #split.reviewing.showRig #viewport{display:none}
+ .reviewing.showRig #expandArm{display:none}
+}
+@media(max-width:945px){
+ #analyze{width:32px;padding:0}
+ #analyze span,.badge{display:none}
+ .work{--dock:310px}
+}
+@media(max-width:760px){
+ #analyze{height:30px;width:30px}
+ #split.reviewing{margin:0}
+ .work:has(.reviewing){grid-template-rows:minmax(0,1fr) min(39%,345px) auto}
+ .reviewing~#reviewPanel{grid-area:2/1;width:100%;border-top:1px solid var(--line)}
+ .reviewing~.timeline{grid-area:3/1}
+ .reviewing #robotViewport,.reviewing.showRig #viewport,.reviewing #heatKey{display:none}
+ .reviewing.showRig #robotViewport,.reviewing.expanded:not(.showRig) #viewport{display:block}
+ #split.reviewing{grid-template-rows:1fr}
+ .revHead{padding:7px 0;font-size:14px}
+}

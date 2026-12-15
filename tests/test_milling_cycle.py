@@ -81,6 +81,13 @@ class Cycle(unittest.TestCase):
         plan = data["playback"]
         self.assertEqual(plan["count"], result["samples"] - len(result["starts"]) + 1)
         self.assertAlmostEqual((plan["count"]-1)*plan["period"]/1000, result["plan_s"])
+        optimized = replay(self.file, state, seed_j6=5, scan=True, optimize=True, log=lambda text: None)
+        self.assertEqual(optimized["optimization"]["best"], plan["review"]["best"])
+        selected = plan["review"].get("alternative", plan)
+        self.assertEqual(selected["count"], optimized["samples"] - len(optimized["starts"]) + 1)
+        self.assertEqual(result["pauses"], optimized["pauses"])
+        self.assertEqual(result["final"], optimized["final"])
+        self.assertLessEqual(optimized["plan_s"], result["plan_s"]*1.03)
 
     def test_corrupted_filtered_angle_is_rejected_before_first_packet(self):
         take = servo.JointFilter.take

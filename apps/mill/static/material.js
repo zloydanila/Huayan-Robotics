@@ -4,7 +4,7 @@
   const fmt = (n,k=2) => n.toLocaleString("ru-RU",{minimumFractionDigits:k,maximumFractionDigits:k});
   let program,view,model,cfg,shown,pending=false,playing=false,timer,dirty=false;
   let clock=0,duration=0,entries=[],profile,framePixels,lastTick,target=null;
-  let reel=null,highlight;
+  let reel=null,highlight,review;
   const close=()=>parent.postMessage("close-material",location.origin);
   if(parent!==window){$("close").hidden=false;$("close").onclick=close;}
   function stop(){
@@ -36,6 +36,7 @@
   document.addEventListener("keydown",e=>{
     if(e.key==="Escape"){
       if(!$("drawer").hidden) drawer(false);
+      else if(review?.opened()) review.close();
       else if($("split").classList.contains("expanded")) $("expandArm").click();
       else if(parent!==window) close();
       return;
@@ -52,15 +53,16 @@
     const c=$("wave"),ctx=c.getContext("2d"),ratio=Math.min(devicePixelRatio||1,2);
     const w=c.width=Math.round(c.clientWidth*ratio), h=c.height=Math.round(c.clientHeight*ratio);
     if(!profile || !w || !h)return;
-    const max=Math.max(.001,...profile),f=duration?clock/duration:1;
+    const scores=review?.signal(),bars=scores||profile;
+    const max=scores?255:Math.max(.001,...profile),f=duration?clock/duration:1;
     const n=Math.min(profile.length, Math.max(1,Math.floor(w/(ratio*3.2))));
     ctx.fillStyle="#394a54";ctx.fillRect(0,h-2,w,2);
     ctx.fillStyle="#6de6c9";ctx.fillRect(0,h-2,w*f,2);
     for(let i=0;i<n;i++){
       let d=0;
-      for(let j=Math.floor(i*profile.length/n);j<(i+1)*profile.length/n;j++)d=Math.max(d,profile[j]);
+      for(let j=Math.floor(i*profile.length/n);j<(i+1)*profile.length/n;j++)d=Math.max(d,bars[j]);
       const x=Math.round(i*w/n),y=(h-5)*(.13+.78*d/max);
-      ctx.fillStyle=i/n<f?"#65dac0":"#475d6b";
+      ctx.fillStyle=scores?(d>225?"#ff765f":d>194?"#ecb26c":i/n<f?"#52cbd2":"#42758b"):i/n<f?"#65dac0":"#475d6b";
       ctx.fillRect(x,h-y,Math.max(1,Math.floor(w/n-ratio)),y);
     }
     $("head").style.left=100*f+"%";
@@ -81,6 +83,7 @@
   function failure(error) {
     stop(); pending=false;
     if(model) model.terminate();
+    review?.invalidate();
     model=null;
     $("cinema").disabled=$("save").disabled=$("play").disabled=true;
     message(error.message || String(error));
@@ -148,7 +151,7 @@
        "Угол и кончик из файла":"Проверьте размеры";
   }
   function markDirty(){
-    stop(); dirty=true;
+    stop(); dirty=true;review.invalidate();
     updateTool();
     $("apply").textContent="Пересчитать изменения";
     $("warnings").textContent="Показан предыдущий расчёт. Примените изменения.";
@@ -186,13 +189,14 @@
     if(!$("parameters").reportValidity()) return;
     if(model) model.terminate();
     cfg={compensate:$("compensate").checked,kind:$("kind").value,maxTexture:view.maxTexture};
-    for (const id of ["width","height","thickness","originX","originY","diameter","tip","angle","pitch"])
+    for (const id of ["width","height","thickness","originX","originY","diameter","tip","angle","pitch","clampOffset","camX","camY","camZ"])
       cfg[id]=+$(id).value;
     dirty=false;
     const line=shown??program.lines;
     shown=null;pending=false;target=null;framePixels=null;
     const plan=cfg.compensate && program.playback;
-    $("sourceMode").textContent=plan?"ServoEsJ · "+plan.period+" мс"+(plan.lift?" · +"+plan.lift+" мм":""):"G-code";
+    review.start(cfg,plan);
+    $("sourceMode").textContent=plan?(review.alternative()?"Оптимизация · ":"ServoEsJ · ")+plan.period+" мс"+(plan.lift?" · +"+plan.lift+" мм":""):"G-code";
     $("planNote").textContent=plan?"План потока с подводом, без ожидания оператора. Подача "+plan.speed+
       "%. "+(plan.liveStart?"Начало по снимку позы.":"Условная начальная поза."):"Время по подачам G-code, без подвода и разгонов.";
     $("stockSpec").textContent=[cfg.width,cfg.height,cfg.thickness].map(n=>fmt(n,1).replace(/,0$/,"")).join(" × ")+" мм";
@@ -228,7 +232,8 @@
       } catch(e){failure(e);}
     };
     pending=true;
-    worker.postMessage({program,cfg,line});
+    const playback=plan?{data:plan.data,count:plan.count,period:plan.period}:null;
+    worker.postMessage({program:{...program,playback},cfg,line});
   }
   function send(){
     if(!target||pending||dirty||!model)return;
@@ -250,6 +255,7 @@
   }
   let savedPace;
   function cinema(){
+    if(review.opened())review.close();
     if(reel){stop();return;}
     stop();
     if($("robotViewport").hidden)$("toggleArm").click();
@@ -298,6 +304,7 @@
   function show(r) {
     shown=r.line;clock=r.elapsed;
     view.setData(r,cfg,playing);
+    review.ready();
     message("");
     $("position").value=duration?clock/duration:1;
     if(document.activeElement!==$("line") || playing)$("line").value=r.line;
@@ -353,6 +360,7 @@
     setupPanel();defaults();
     try {view=materialView($("scene"),$("coords"),$("scale"),program.setup);}
     catch(e){throw Error("Не удалось открыть WebGL. Проверьте аппаратное ускорение браузера. "+e.message);}
+    review=motionReview({program,view,stop,seekTime,compute,paintTime,fmt,stamp});
     $("parameters").oninput=markDirty;
     $("parameters").onsubmit=e=>{e.preventDefault();drawer(false);compute();};
     $("a4").onclick=()=>{

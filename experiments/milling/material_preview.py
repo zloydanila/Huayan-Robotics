@@ -38,7 +38,7 @@ def page(source: Path, state: Path | None = None, ucs_zero=False, *, period_ms=N
     snapshot = json.loads(state.read_text(encoding="utf-8-sig")) if state else {}
     data = P.material_program(source.name, text, hashlib.sha256(text.encode()).hexdigest(),
                               snapshot.get("machine", snapshot), archive=bool(state), ucs_zero=ucs_zero,
-                              period_ms=period_ms, lift_mm=lift_mm)
+                              period_ms=period_ms, lift_mm=lift_mm, review=True)
     payload = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
     html = (STATIC / "material.html").read_text(encoding="utf-8")
     css = (STATIC / "material.css").read_text(encoding="utf-8")
@@ -53,8 +53,11 @@ def page(source: Path, state: Path | None = None, ucs_zero=False, *, period_ms=N
     html = re.sub(r'<script src="([^"]+)"></script>', inline, html)
     worker = (STATIC / "material-surface.js").read_text(encoding="utf-8") + "\n" + (
         STATIC / "material-worker.js").read_text(encoding="utf-8")
+    clearance = "\n".join((STATIC / name).read_text(encoding="utf-8") for name in
+                          ("material-surface.js", "material-arm.js", "material-clearance.js"))
     return html.replace("</head>", f"""<!-- {LICENSE} -->
 <script id="program-data" type="application/json">{payload}</script>
+<script id="clearance-source" type="text/plain">{clearance}</script>
 <script id="worker-source" type="text/plain">{worker}</script>
 </head>""")
 

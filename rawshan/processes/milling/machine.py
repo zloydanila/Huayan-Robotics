@@ -1329,6 +1329,9 @@ class Machine:
         return (self.program, self.check["digest"], self._plan_args(self.pose),
                 tuple(self.pose), self.limits_run["acc"], self._speed_pct, period_ms)
 
+    def _servo_stages(self, cmds, pauses, pose, acc, pct, dt):
+        return SV.chunks(cmds, pauses, pose, acc, pct, playback_dt=dt)
+
     def run(self, lift=0.0, force=0, from_line=0, period_ms=None):
         servo = self._store.get("mode") == "servo"
         if period_ms is not None and (not servo or period_ms not in (10, 20)):
@@ -1393,7 +1396,7 @@ class Machine:
         if servo:
             if not all(hasattr(arm, name) for name in ("servo_prepare", "servo_begin", "servo_can_push", "servo_push")):
                 raise RuntimeError("эта рука не умеет поток (ServoEsJ) -- режим «очередь»")
-            chunks = SV.chunks(cmds, pauses, pose, lim["acc"], self._speed_pct, playback_dt=dt)
+            chunks = self._servo_stages(cmds, pauses, pose, lim["acc"], self._speed_pct, dt)
             if not chunks:
                 raise RuntimeError("в программе нет перемещений")
         arm.stop()

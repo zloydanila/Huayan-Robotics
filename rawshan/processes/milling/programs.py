@@ -70,7 +70,7 @@ def parse_saved(name):
 
 
 def material_program(name, text, digest, machine=None, *, archive=False, ucs_zero=False,
-                     period_ms=None, lift_mm=0.):
+                     period_ms=None, lift_mm=0., review=False):
     """Full parser polylines. The usual viewer may round or thin arc samples."""
     name = clean_name(name)
     if hashlib.sha256(text.encode("utf-8")).hexdigest() != digest:
@@ -107,7 +107,7 @@ def material_program(name, text, digest, machine=None, *, archive=False, ucs_zer
         period = period_ms if period_ms is not None else (
             (machine.get("run") or {}).get("servo") or {}).get("period_ms", 10)
         try:
-            plan = playback(prog, scene, correction, machine, period, lift_mm)
+            plan = playback(prog, scene, correction, machine, period, lift_mm, review=review)
         except (RuntimeError, ValueError, TypeError, KeyError, OverflowError) as exc:
             scene["notice"] = f"Показан G-code без плана ServoEsJ. {exc}"
     if lift_mm and not plan:
