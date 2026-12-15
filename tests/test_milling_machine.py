@@ -4,6 +4,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -861,6 +862,7 @@ class MachineTest(unittest.TestCase):
         self.m.command("program", program="mid.nc")               # ноль в середине рисунка -- вручную
         self.assertFalse(self.m.ucs_targets()["ok"])
 
+    @patch("rawshan.processes.milling.wrist.J6_START_BLOCK", True)   # запрет выключен по умолчанию (2026-12-15)
     def test_ucs_j6_at_limit_is_reported_before_any_approach(self):
         self.m.command("program", program="sq.nc")
         self._wall_point1()

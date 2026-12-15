@@ -66,6 +66,7 @@ class SetupTest(unittest.TestCase):
         # First movement after every confirmation must be a separate normal retract.
         np.testing.assert_allclose(ucs.to_ucs(frame, self.arm.moves[before][:3]), [*tip[:2], 20], atol=.001)
 
+    @patch("rawshan.processes.milling.wrist.J6_START_BLOCK", True)   # запрет выключен по умолчанию (2026-12-15)
     def test_j6_before_setup_and_before_accepting_plan(self):
         self.m.points[0] = [1, 2, 3]
         q = self.arm.read_joint_pose()

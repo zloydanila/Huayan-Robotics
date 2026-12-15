@@ -175,5 +175,19 @@ class ScanTest(unittest.TestCase):
                 self.cmd("mode", mode="scan")
 
 
+
+class J6AdviceTest(unittest.TestCase):
+    def test_small_j6_margin_is_advice_not_a_block(self):
+        from rawshan.processes.milling import wrist
+        limits = ([-360.0] * 6, [360.0] * 6)
+        joints = [0, 0, 90, 0, 90, -358.76]
+        p = wrist.require_start(joints, limits, guided=True)      # не бросает
+        self.assertFalse(p["blocked"])
+        self.assertTrue(p["warning"])
+        with patch.object(wrist, "J6_START_BLOCK", True):
+            with self.assertRaisesRegex(RuntimeError, "запас 1.24"):
+                wrist.require_start(joints, limits)
+
+
 if __name__ == "__main__":
     unittest.main()

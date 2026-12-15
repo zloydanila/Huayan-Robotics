@@ -4,6 +4,10 @@ import math
 from rawshan.motion.arm_route import route_check
 from rawshan.scan.scan_region import LIMIT_BAD_DEG, LIMIT_WARN_DEG
 
+# Запас J6 до предела -- подсказка, а не запрет (как было до 2026-12-15): движение блокирует только сама
+# проверка пути (route_check), если по ходу траектории сустав подходит к пределу. True -- вернуть запрет
+# подвода/обхода при малом запасе в исходной позе.
+J6_START_BLOCK = False
 PROBE_STEP = 128
 MAX_TRACE = 150_000
 
@@ -18,12 +22,14 @@ def position(joints, limits):
     if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
         raise RuntimeError("Некорректные пределы J6")
     margin = min(q - lo, hi - q)
-    return dict(angle=q, margin=margin, limits=[lo, hi], blocked=margin < LIMIT_BAD_DEG,
+    return dict(angle=q, margin=margin, limits=[lo, hi], blocked=J6_START_BLOCK and margin < LIMIT_BAD_DEG,
                 warning=margin < LIMIT_WARN_DEG)
 
 
 def require_start(joints, limits, guided=False):
     p = position(joints, limits)
+    if not J6_START_BLOCK:
+        return p
     if p and (p["blocked"] or (guided and p["warning"])):
         threshold = LIMIT_WARN_DEG if guided else LIMIT_BAD_DEG
         raise RuntimeError(f"Подход недоступен. Сейчас J6 {p['angle']:.2f}°, запас {p['margin']:.2f}°. "
@@ -119,7 +125,7 @@ def check(route, ik, pose, joints, limits, vmax, space, rapid, step, progress):
         return report
     actual = current.metrics(lo, hi)
     info.update(current=actual, limits=[lo, hi], status="keep")
-    if min(joints[5] - lo, hi - joints[5]) < LIMIT_BAD_DEG and report["worst"] != "bad":
+    if J6_START_BLOCK and min(joints[5] - lo, hi - joints[5]) < LIMIT_BAD_DEG and report["worst"] != "bad":
         reason = "Начальная поза J6 ближе допустимого к пределу"
         report["worst"] = "bad"
         report["issues"].insert(0, ("bad", reason))
