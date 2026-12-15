@@ -15,6 +15,9 @@ MAX_VIEWS = 24
 HEARTBEAT = 2.
 SETTLE = .5
 POSE_TOL = .2
+HOLD_SPEEDS = (2., 10., 30.)   # мм/с, «держать» в панели обхода
+HOLD_WATCHDOG = .35            # нет повтора от страницы столько -- стоп
+HOLD_ACC = 300.                # торможение: на 30 мм/с ~1,5 мм, на 2 мм/с -- сотые
 
 
 def _frames(survey, low, high, clearance):
@@ -132,7 +135,7 @@ class Guide:
     def snapshot(self):
         return dict(active=self.active, phase=self.phase, label=self.label, index=self.index,
                     start=self.start, stops=self.stops, clearance=self.clearance, wait_z=WAIT_Z,
-                    stepping=self.step)
+                    stepping=self.step, holding=self.phase == "hold", hold_speeds=HOLD_SPEEDS)
 
     def alive(self):
         return time.monotonic() - self.last_seen < HEARTBEAT
@@ -239,6 +242,71 @@ class Guide:
                 m.stop("Не удалось подготовить отход")
                 raise
 
+    def hold(self, m, owner, direction, speed):
+        """«Держать» в ожидании касания: MoveL по Z детали до предела (−6 мм или высота перехода), XY и
+        ориентация те же. Страница повторяет команду каждые 100 мс; отпустили или нет повтора -- стоп."""
+        if not self.active or owner != self.owner or not self.alive():
+            raise RuntimeError("Нет активного ожидания касания на этой странице")
+        if direction not in (-1, 1) or speed not in HOLD_SPEEDS:
+            raise RuntimeError("Проверьте направление и скорость подвода")
+        now = time.monotonic()
+        if self.phase == "hold":
+            if (direction, speed) == (self.hold_dir, self.hold_speed) and not self.hold_stopped:
+                self.hold_until = now + HOLD_WATCHDOG
+            return                                  # другое направление -- после остановки
+        if self.phase != "wait":
+            raise RuntimeError("Нет активного ожидания касания")
+        if not m.arm.is_motion_done():
+            return
+        pose = self._stationary(m)
+        p = U.to_ucs(self.frame, pose[:3])
+        t, tolerance = self._contact(m)
+        if not t or math.dist(p[:2], t) > tolerance:
+            raise RuntimeError("Рука ушла с контрольной точки")
+        z = -MAX_Z if direction < 0 else self.clearance
+        if (z - p[2]) * direction <= .01:
+            return                                  # уже на пределе
+        dest = (*U.from_ucs(self.frame, [p[0], p[1], z]), *pose[3:6])
+        joints = m.arm.read_joint_pose()
+        solution = m.arm.inverse_kin(dest, joints, m._tcp())
+        if solution is None or len(solution) != 6 or not np.isfinite(solution).all():
+            raise RuntimeError("Подвод недоступен. Нет решения кинематики")
+        v = min(speed, m.lin_vmax, m.limits_run["rapid"])
+        try:
+            m.arm.move_to_pose(dest, speed_mm_s=v, acc_mm_s2=min(HOLD_ACC, m.limits_run["acc"]), radius_mm=0.)
+        except RuntimeError as e:
+            # 20018 -- ещё тормозит после прошлого отпускания, 49606 -- ещё едет: следующий повтор пройдёт
+            if "code=20018" in str(e) or "code=49606" in str(e):
+                return
+            raise
+        self.hold_dir, self.hold_speed, self.hold_stopped = direction, speed, False
+        self.hold_until = now + HOLD_WATCHDOG
+        self.sent = now
+        self.deadline = now + 120.
+        self.phase, self.label = "hold", "Подвод джойстиком"
+        m.surface_rev += 1
+
+    def release(self, m, owner):
+        if self.phase == "hold" and owner == self.owner:
+            self.hold_until = 0.
+
+    def _hold_tick(self, m, now):
+        p = U.to_ucs(self.frame, m.pose[:3])
+        t, tolerance = self._contact(m)
+        if not t or math.dist(p[:2], t) > tolerance + .05 or not -MAX_Z - .5 <= p[2] <= self.clearance + .5:
+            raise RuntimeError("Рука вышла из зоны касания. Обход отменён")
+        if not self.hold_stopped and now > self.hold_until:
+            m.arm.stop()
+            self.hold_stopped, self.stopped_at = True, now
+            return
+        if now - self.sent < .2 or (self.hold_stopped and now - self.stopped_at < .2) or not m.arm.is_motion_done():
+            return
+        self.expected = tuple(m._working_pose())
+        self.tol = .04
+        self.step = False
+        self.phase, self.label = "wait", "Ожидаю ручное касание"
+        m.surface_rev += 1
+
     def _arrive(self, m):
         self._stationary(m)
         m.surface_rev += 1
@@ -269,6 +337,9 @@ class Guide:
         if self.phase == "wait":
             if math.dist(m.pose[:3], self.expected[:3]) > POSE_TOL or not m.arm.is_motion_done():
                 raise RuntimeError("Внешнее движение во время ожидания. Обход отменён")
+            return
+        if self.phase == "hold":
+            self._hold_tick(m, now)
             return
         if now > self.deadline:
             raise RuntimeError("Истекло время этапа обхода")

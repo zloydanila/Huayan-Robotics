@@ -262,6 +262,72 @@ class GuidedTest(unittest.TestCase):
         self.assertIsNone(self.m.guide)
         self.assertEqual(len(self.arm.moves), before)
 
+    def hold(self, d, speed=10):
+        self.m.command("surface_hold", rev=0, owner=self.owner, dir=d, speed=speed)
+
+    def test_hold_moves_only_along_part_z_and_stops_on_release(self):
+        self.start()
+        self.pump()
+        rpy, yz = tuple(self.arm.p[3:6]), tuple(self.arm.p[1:3])
+        sent = []
+
+        def move(pose, speed_mm_s, acc_mm_s2, radius_mm):
+            sent.append((tuple(pose), speed_mm_s))
+            self.arm.p[:] = pose
+            self.arm.p[0] = 500.          # touched the wall: the operator releases here
+        self.arm.move_to_pose = move
+        stops = []
+        self.arm.stop = lambda: stops.append(1)
+        with self.assertRaises(RuntimeError):
+            self.hold("z-", speed=5)      # only the panel speeds
+        with self.assertRaises(RuntimeError):
+            self.m.command("surface_hold", rev=0, owner=99, dir="z-", speed=10)
+        self.hold("z-")
+        self.hold("z-")                   # repeats only extend the watchdog
+        self.assertEqual(len(sent), 1)
+        dest, speed = sent[0]
+        self.assertEqual(speed, 10)
+        self.assertAlmostEqual(dest[0], 506)          # never deeper than 6 mm below the plane
+        np.testing.assert_allclose(dest[1:3], yz, atol=1e-8)
+        np.testing.assert_allclose(dest[3:6], rpy, atol=1e-12)
+        g = self.m.guide
+        self.assertEqual(g.phase, "hold")
+        with self.assertRaises(RuntimeError):
+            self.cmd("next", owner=self.owner)        # not while moving
+        self.m.command("surface_release", rev=0, owner=self.owner)
+        g.sent -= 1
+        g.heartbeat(self.owner)
+        self.m.tick()
+        self.assertEqual(stops, [1])
+        g.stopped_at -= 1
+        self.m.tick()
+        self.assertEqual(g.phase, "wait")
+        self.arm.move_to_pose = self.move
+        self.cmd("next", owner=self.owner)            # the touch is where the hold stopped
+        self.pump()
+        self.assertEqual(self.m.guide.index, 1)
+        self.assertEqual(self.m.guide.phase, "wait")
+
+    def test_hold_watchdog_and_zone(self):
+        self.start()
+        self.pump()
+        self.arm.move_to_pose = lambda pose, **kw: None   # still moving towards the target
+        stops = []
+        self.arm.stop = lambda: stops.append(1)
+        self.hold("z-")
+        self.arm.is_motion_done = lambda: False
+        g = self.m.guide
+        g.sent -= 1
+        g.heartbeat(self.owner)
+        self.m.tick()
+        self.assertEqual(stops, [])                  # the page keeps repeating
+        g.hold_until = time.monotonic() - .01         # no repeat from the page
+        self.m.tick()
+        self.assertEqual(stops, [1])
+        self.arm.p[1] += 1.                           # something pushed the arm sideways
+        self.m.tick()
+        self.assertIsNone(self.m.guide)
+
     def test_revision_and_unconfirmed_step(self):
         self.start()
         self.pump()

@@ -270,11 +270,15 @@
         <b id="walk-stage"></b>
         <div id="walk-z"></div>
         <div id="walk-hand">
-          <div class="walk-steps">
-            <span>От детали</span><button class="rs-b" data-dz="2">+2</button><button class="rs-b" data-dz=".5">+0,5</button><button class="rs-b" data-dz=".1">+0,1</button>
-            <span>К детали</span><button class="rs-b" data-dz="-2">−2</button><button class="rs-b" data-dz="-.5">−0,5</button><button class="rs-b" data-dz="-.1">−0,1</button>
+          <div class="walk-hold">
+            <span>Скорость</span>
+            <span class="rs-seg" id="walk-speed"><button data-hs="2">2</button><button data-hs="10" class="on">10</button><button data-hs="30">30 мм/с</button></span>
           </div>
-          <div class="rs-muted">Один клик — один шаг Z в мм. Контакт определяете вы. После подтверждения рука сразу отойдёт.</div>
+          <div class="walk-hold-btns">
+            <button class="rs-jb" data-hold="1"><span class="ar">&#9650;</span>От детали</button>
+            <button class="rs-jb" data-hold="-1"><span class="ar">&#9660;</span>К детали</button>
+          </div>
+          <div class="rs-muted">Держите кнопку — рука едет по Z детали, отпустили — стоит. XY точки не меняется, ниже −6 мм от плоскости не опустится. У самой поверхности — 2 мм/с. Контакт определяете вы. После подтверждения рука сразу отойдёт.</div>
           <button class="rs-b primary big" id="walk-next">Касание → дальше</button>
         </div>
       </div>

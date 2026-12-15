@@ -63,6 +63,8 @@ COMMANDS = {
     "surface_start": {"rev", "owner"},
     "surface_step": {"rev", "owner", "step"},
     "surface_next": {"rev", "owner"},
+    "surface_hold": {"rev", "owner", "dir", "speed"},   # «держать» в ожидании касания, повтор каждые 100 мс
+    "surface_release": {"rev", "owner"},
     "surface_mode": {"mode", "size", "rev"},
     "surface_scan": {"rev", "marks"},
     "surface_anchor": {"n", "u", "v", "rev", "pixels"},
@@ -308,6 +310,19 @@ class Machine:
         if name not in COMMANDS:
             raise RuntimeError(f"неизвестная команда {name}")
         kw = {k: v for k, v in kw.items() if k in COMMANDS[name]}
+        if name in ("surface_hold", "surface_release"):
+            # Повторяется каждые 100 мс: без проверки rev (он меняется) и без сброса уведомлений.
+            if not self.guiding:
+                if name == "surface_hold":
+                    raise RuntimeError("Нет активного обхода")
+                return
+            self._need_arm()
+            if name == "surface_hold":
+                self.guide.hold(self, kw.get("owner"), {"z+": 1, "z-": -1}.get(kw.get("dir")), kw.get("speed"))
+            else:
+                self.guide.release(self, kw.get("owner"))
+            self._changed()
+            return
         if self.guiding and name not in ("stop", "surface_step", "surface_next"):
             raise RuntimeError("Идёт обход поверхности. Для отмены нажмите СТОП")
         if self.job is not None and name in ("ucs_tool", "ucs_load", "ucs_point_clear", "tool_axis", "part_frame", "ucs_goto",

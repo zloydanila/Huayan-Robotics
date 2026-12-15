@@ -963,9 +963,45 @@
       sfSend("start", {owner:owner});
     }
   };
-  document.querySelectorAll("[data-dz]").forEach(function (b) {
-    b.onclick = function () { if (walkVisible()) sfSend("step", {owner:owner, step:+b.dataset.dz}); };
+  // «держать» в ожидании касания: повтор surface_hold каждые 100 мс, отпустили -- surface_release
+  var holdSpeed = 10, holdTimer = null, holdBtn = null;
+  $("walk-speed").addEventListener("click", function (e) {
+    var b = e.target.closest("[data-hs]");
+    if (!b) return;
+    holdSpeed = +b.dataset.hs;
+    segOn("walk-speed", "data-hs", holdSpeed);
   });
+  function startHold(btn) {
+    stopHold();
+    if (Date.now() - lastRendered > 1200 || !walkVisible()) return;
+    var dir = +btn.dataset.hold > 0 ? "z+" : "z-";
+    holdBtn = btn; btn.classList.add("held");
+    var tick = function () {
+      if (Date.now() - lastRendered > 1200) { stopHold(); return; }
+      api("POST", "/cmd/surface_hold", {rev:state.machine.surface.rev, owner:owner, dir:dir, speed:holdSpeed})
+        .then(function (r) { if (!r || !r.ok) { cmdError(r && r.error || "Подвод не принят"); stopHold(); } })
+        ["catch"](function () { stopHold(); });
+    };
+    cmdError("");
+    tick();
+    holdTimer = setInterval(tick, JOG_REPEAT_MS);
+  }
+  function stopHold() {
+    if (!holdTimer) return;
+    clearInterval(holdTimer); holdTimer = null;
+    if (holdBtn) holdBtn.classList.remove("held");
+    holdBtn = null;
+    api("POST", "/cmd/surface_release", {rev:state.machine.surface.rev, owner:owner})["catch"](function () {});
+  }
+  document.addEventListener("pointerdown", function (e) {
+    var b = e.target.closest("[data-hold]");
+    if (!b || b.disabled) return;
+    e.preventDefault();
+    try { b.setPointerCapture(e.pointerId); } catch (x) { /* старый браузер */ }
+    startHold(b);
+  });
+  ["pointerup", "pointercancel", "lostpointercapture"].forEach(function (t) { document.addEventListener(t, stopHold); });
+  window.addEventListener("blur", stopHold);
   $("walk-next").onclick = function () { if (walkVisible()) sfSend("next", {owner:owner}); };
 
   function walkUi(p, raw, free, targetOk) {
@@ -1009,12 +1045,13 @@
     var wait = g.phase === "wait";
     $("walk-stage").textContent = walkMine ? g.label : "Обход запущен на другой странице";
     $("walk-z").textContent = "Z от UCS   "+fx(raw && raw[2],2)+" мм";
-    $("walk-hand").hidden = !walkMine || (g.phase !== "wait" && !g.stepping);
-    document.querySelectorAll("[data-dz]").forEach(function(b) {
-      var z = raw ? raw[2]+Number(b.dataset.dz) : Infinity;
-      b.disabled = !wait || z < -6 || z > g.clearance+.01;
+    $("walk-hand").hidden = !walkMine || (!wait && !g.stepping && !g.holding);
+    document.querySelectorAll("[data-hold]").forEach(function(b) {
+      var z = raw ? raw[2] : NaN, d = +b.dataset.hold;
+      // удерживаемую кнопку не отключаю, пока едет: иначе отпускание не дойдёт
+      b.disabled = b !== holdBtn && (!wait || !isFinite(z) || (d < 0 ? z <= -5.99 : z >= g.clearance-.01));
     });
-    $("walk-next").disabled = !wait || !targetOk;
+    $("walk-next").disabled = !wait || !targetOk || !!holdTimer;
     $("walk-next").textContent = g.index === g.stops.length-1 ? "Касание → отойти" : "Касание → дальше";
   }
 
