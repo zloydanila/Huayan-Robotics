@@ -26,6 +26,12 @@
 
   <!-- ===== слева: сообщения, инструмент, UCS ===== -->
   <div class="rs-col" id="col-left">
+    <div class="rs-box" id="trace-box" hidden>
+      <div class="h">Журнал запуска</div>
+      <div class="in"><div id="trace-info" class="rs-muted" role="status"></div>
+        <a id="trace-link" class="rs-b small" hidden download>Скачать диагностику ZIP</a>
+      </div>
+    </div>
     <div class="rs-box" id="servo-error" hidden>
       <div class="h">Последний отказ ServoEsJ</div>
       <div class="in"><div id="servo-reason"></div>
@@ -205,6 +211,9 @@
                 </div>
               </div>
               <div id="sf-map">
+                <label id="sf-evidence" hidden><input type="checkbox" id="sf-confidence"> Опора карты Z
+                  <span class="rs-muted"> · серый — пропуск, красный — слабая, жёлтый — средняя, зелёный — высокая</span>
+                </label>
                 <canvas id="sf-canvas" width="720" height="440" aria-label="Высота в осях детали"></canvas>
                 <div class="sf-scale"><span id="sf-low"></span><i></i><span id="sf-high"></span></div>
                 <div id="sf-readout" class="rs-muted">Высоты от плоскости UCS в мм · серый — нет данных</div>
@@ -239,6 +248,12 @@
               <div id="sf-warning" role="status"></div>
               <button class="rs-b small" id="sf-frame-choice" data-frame="1">Переключить джойстик на оси детали</button>
               <div class="rs-row">
+                <select class="rs-inp" id="sf-strategy" hidden autocomplete="off" aria-label="Выбор касаний">
+                  <option value="0">5 · углы и центр</option>
+                  <option value="5">5 · адаптивно</option>
+                  <option value="7">7 · адаптивно</option>
+                </select>
+                <button class="rs-b" id="sf-extra" hidden>Добавить 2 касания</button>
                 <button class="rs-b" id="sf-control" hidden>Контрольные касания (5)</button>
                 <button class="rs-b success" id="sf-apply">Применить карту Z</button>
                 <button class="rs-b primary" id="sf-done" data-tab="mill">К проверке пути →</button>
@@ -323,6 +338,18 @@
         </select>
       </label>
       <div class="rs-muted" id="mode-note"></div>
+      <details id="tune-panel" hidden>
+        <summary style="cursor:pointer;padding:7px 0">Подбор параметров ServoEsJ</summary>
+        <div class="rs-row"><button id="tune" class="rs-b small">Рассчитать без движения</button>
+          <select class="rs-inp" id="tune-mode" aria-label="Режим подбора">
+            <option value="fast">Скорость</option><option value="balanced" selected>Баланс</option>
+            <option value="precision">Точность</option>
+          </select>
+        </div>
+        <div id="tune-report" style="white-space:pre-line;margin:6px 0" role="status"></div>
+        <button id="tune-use" class="rs-b small" hidden>Выбрать и сбросить проверку</button>
+        <div class="rs-muted">Полная программа при Z без подъёма. Модель колебаний 8, 14 и 22 Гц условная. Бюджет времени +0%, +5%, +15% соответственно.</div>
+      </details>
       <table class="lim">
         <tr><td>Подача, не быстрее</td><td><input class="rs-inp num" id="lim-feed" type="number" min="1" max="100" step="1"></td><td class="rs-muted">мм/с</td>
           <td><input type="range" id="lim-feed-r" min="1" max="100"></td></tr>
@@ -344,6 +371,6 @@
 </div>
 
 <iframe title="Снятие материала в 3D" id="material-frame" hidden style="position:fixed;inset:auto 0 0;width:100%;border:0;z-index:8;height:calc(100% - 54px)"></iframe>
-<script src="/mill/static/mill.js?v=scan-motion4"></script>
+<script src="/mill/static/mill.js?v=lab-1"></script>
 </body>
 </html>

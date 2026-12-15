@@ -2,15 +2,17 @@
 поток подключается к контроллеру, крутит machine.tick() и отдаёт снимок состояния."""
 import collections
 import logging
+import os
 import queue
 import threading
+import uuid
 import time
 
 import numpy as np
 
 from rawshan.core import paths
 from rawshan.hw.arm.elfin_arm import ElfinArm, ElfinError
-from rawshan.processes.milling import ucs as U
+from rawshan.processes.milling import ucs as U, tuning
 from rawshan.processes.milling.machine import Machine, COMMANDS
 
 log = logging.getLogger("rawshan.mill")
@@ -29,7 +31,8 @@ ORIENT_FIX_DELAY_S = 0.5    # доворот не раньше, чем чере�
 ORIENT_FIX_TRIES = 10
 JOG_DIRS = {"x+": (0, 1), "x-": (0, -1), "y+": (1, 1), "y-": (1, -1), "z+": (2, 1), "z-": (2, -1)}
 # команды самого сервиса (не станка): имя -> аргументы (сервер пропускает только их)
-SERVICE_COMMANDS = {"connect": set(), "disconnect": set(),
+SERVICE_COMMANDS = {"tune": {"period_ms"}, "use_tuning": {"period_ms", "profile", "token"},
+                    "connect": set(), "disconnect": set(),
                     "jog": {"dir", "speed", "frame"},         # frame 0 -- оси базы, 1 -- оси детали (UCS)
                     "jog_step": {"dir", "dist", "speed", "frame"},
                     "jog_stop": set()}
@@ -45,6 +48,8 @@ class MillService:
         self.status = "disconnected"          # disconnected | connecting | ready | error
         self.messages = collections.deque(maxlen=50)
         self.machine = Machine(None, self.msg, store_file or paths.calib_file("milling.json"))
+        self.machine.trace_root = os.path.join(paths.MILLING_DIR, "telemetry")
+        self.machine.recent_messages = lambda: list(self.messages)
         self._cmds = queue.Queue()
         self._generation = 0
         self._command_lock = threading.Lock()
@@ -58,6 +63,7 @@ class MillService:
         self._orient_fix = False              # после «держать» -- довернуть фланец к углам джойстика (jog_rpy)
         self._orient_at = 0.0                 # не раньше этого момента
         self._orient_tries = 0
+        self._tune = None
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -103,11 +109,16 @@ class MillService:
         self._stopping.set()
         self._halt()
         self._thread.join(timeout=3)
+        if not self._thread.is_alive() and self.machine.trace:
+            self.machine._trace_end("shutdown")
+            self.machine.trace.worker.join(timeout=3)
 
     # --- внутри ------------------------------------------------------------------
     def msg(self, text, level="info"):
         log.info(text)
         self.messages.append(dict(t=time.strftime("%H:%M:%S"), level=level, text=text))
+        if hasattr(self, "machine"):
+            self.machine._record("message", level=level, text=text)
 
     def _loop(self):
         while self._running:
@@ -136,6 +147,57 @@ class MillService:
             self.msg(f"СТОП не подтверждён: {e}. Подключение сброшено", "error")
             self._disconnect()
 
+    def _current_trial(self):
+        t = self._tune
+        m = self.machine
+        if not t:
+            return None
+        if (m.check is not t["check"] or self.status != "ready" or m.job or m.guide or m.scanning
+                or m._check_job or m._speed_pct != t["pct"] or m._store.get("mode") != "servo"
+                or m.pose is None or np.max(np.abs(np.subtract(m.pose, t["pose"]))) > .2
+                or self._jog_until or self._orient_fix or t["generation"] != self._generation):
+            t["cancel"].set()
+        return None if t["cancel"].is_set() else t["state"]
+
+    def _parameters(self, name, period_ms, profile=None, token=None):
+        m = self.machine
+        if (period_ms not in (10, 20) or self.status != "ready" or self._jog_until
+                or self._orient_fix or self._stopping.is_set()):
+            raise RuntimeError("Для подбора нужна остановленная рука и выбранный период")
+        if self._tune and self._tune["thread"].is_alive():
+            raise RuntimeError("Подбор ещё идёт")
+        args = m.tuning_input(period_ms)
+        if name == "use_tuning":
+            trial = self._current_trial()
+            if (not trial or not trial.get("best") or trial["token"] != token or
+                    trial["period_ms"] != period_ms or profile not in tuning.BUDGETS):
+                raise RuntimeError("Устаревший подбор. Рассчитайте заново")
+            if m._parse()[1] != args[1]:
+                raise RuntimeError("Файл изменился. Проверьте программу")
+            choice = trial["rows"][trial["best"][profile]]
+            # No override call, no motion and no automatic restart. Require a new check.
+            m.set_limits(acc=choice["acc"])
+            m._speed_pct = choice["pct"]
+            m._changed()
+            m.msg("Параметры потока выбраны. Повторите проверку траектории")
+            return
+        from copy import deepcopy
+        args = deepcopy(args)
+        t = dict(check=m.check, pct=m._speed_pct, pose=tuple(m.pose), generation=self._generation,
+                 cancel=threading.Event(), state=dict(busy=True, period_ms=period_ms))
+
+        def worker():
+            try:
+                result = tuning.recommend(*args, cancel=t["cancel"].is_set)
+                if result:
+                    t["state"] = dict(result, token=uuid.uuid4().hex)
+            except Exception as exc:
+                t["state"] = dict(error=str(exc), period_ms=period_ms)
+
+        t["thread"] = threading.Thread(target=worker, daemon=True, name="servo-tuning")
+        self._tune = t
+        t["thread"].start()
+
     def _handle_commands(self):
         while True:
             try:
@@ -157,7 +219,11 @@ class MillService:
                     self._disconnect()
                 elif name in ("jog", "jog_step", "jog_stop"):
                     getattr(self, "_" + name)(**kw)
+                elif name in ("tune", "use_tuning"):
+                    self._parameters(name, **kw)
                 elif name in COMMANDS:
+                    if name == "run" and self._tune and self._tune["thread"].is_alive():
+                        raise RuntimeError("Дождитесь завершения подбора")
                     if self.status != "ready" and name not in ("program", "zero_reset", "limits", "tool_axis", "ucs_point_clear",
                                                                "ucs_save", "ucs_load", "ucs_delete", "speed"):
                         raise RuntimeError("сначала подключитесь к роботу")
@@ -175,7 +241,7 @@ class MillService:
                         if name != "run" and expected["digest"] != self.machine.ucs_targets().get("digest"):
                             raise RuntimeError("файл программы изменён, откройте его заново")
                     if name in ("run", "check", "ucs_goto", "ucs_point", "zero_xy", "zero_here", "surface_scan", "surface_touch",
-                                "surface_setup", "surface_setup_start", "surface_plan", "surface_control", "surface_start"):
+                                "surface_setup", "surface_setup_start", "surface_plan", "surface_control", "surface_adaptive", "surface_start"):
                         self._jog_halt()
                     self.machine.command(name, **kw)
                 else:
@@ -383,7 +449,7 @@ class MillService:
             self._orient_restore()
 
     def _update_snapshot(self):
-        snap = dict(status=self.status, host=self.host, messages=list(self.messages)[-30:],
+        snap = dict(tuning=self._current_trial(), status=self.status, host=self.host, messages=list(self.messages)[-30:],
                     jogging=bool(self._jog_until), machine=self.machine.snapshot())
         with self._lock:
             self._snapshot = snap

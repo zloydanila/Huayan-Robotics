@@ -238,6 +238,15 @@ def create_app(controller: str, with_robot: bool = True, sim: str = "", only_pro
             return JSONResponse({"status": "no-robot", "instruction": "Сервер запущен без робота"})
         return JSONResponse(svc.snapshot(), headers={"Cache-Control": "no-store"})
 
+    @app.get("/rawshan/api/trace.zip")
+    async def api_trace(request: Request):
+        svc = _service(request)
+        if svc is None:
+            return Response(status_code=503)
+        content = await asyncio.to_thread(svc.journal.export)
+        return Response(content, media_type="application/zip", headers={
+            "Cache-Control": "no-store", "Content-Disposition": 'attachment; filename="station.zip"'})
+
     @app.get("/rawshan/api/runs")
     async def api_runs():
         """Recent web scans (folders with result.json), newest first."""

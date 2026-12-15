@@ -29,7 +29,7 @@ import numpy as np
 from rawshan.scan import scan_region as SR
 from rawshan.processes.milling import check as C
 from rawshan.processes.milling import programs as P
-from rawshan.processes.milling import servo as SV
+from rawshan.processes.milling import servo as SV, telemetry
 from rawshan.processes.milling import stream as S
 from rawshan.processes.milling import twist as T
 from rawshan.processes.milling.surface import Survey
@@ -61,6 +61,7 @@ COMMANDS = {
     "surface_setup_start": {"rev", "owner", "kind", "size", "clearance"},
     "surface_setup": {"rev", "kind", "size", "clearance"},
     "surface_plan": {"rev", "clearance"},
+    "surface_adaptive": {"rev", "clearance", "count"},
     "surface_control": {"rev", "clearance"},       # контрольные касания после скана
     "surface_start": {"rev", "owner"},
     "surface_step": {"rev", "owner", "step"},
@@ -173,6 +174,9 @@ class Machine:
     def __init__(self, arm, msg, store_file):
         self.arm = arm                    # None -- не подключено
         self.msg = msg
+        self.trace_root = self.trace = None
+        self.trace_error = ""
+        self.recent_messages = lambda: []
         self.store_file = store_file
         self.guide = self.survey = self.scanning = None
         self._capture_thread = None
@@ -226,7 +230,29 @@ class Machine:
         except Exception:                     # noqa: BLE001 -- тогда только наш потолок
             self.lin_vmax = None
 
+    def _trace_begin(self):
+        if not self.trace_root:
+            return
+        self.trace = None
+        self.trace_error = ""
+        try:
+            state = self.snapshot()
+            folder = getattr(self.survey, "folder", None)
+            self.trace = telemetry.Trace(self.trace_root, self.job["t0"], state, self.job,
+                                         folder, self.recent_messages())
+        except Exception as exc:
+            self.trace_error = str(exc) or "Журнал недоступен"
+
+    def _trace_end(self, reason):
+        if self.trace and not self.trace.closed:
+            self.trace.close(time.monotonic(), reason)
+
+    def _record(self, kind, **fields):
+        if self.trace and not self.trace.closed:
+            self.trace.put(time.monotonic(), kind, **fields)
+
     def on_disconnect(self):
+        self._trace_end("disconnect")
         self.j6_live = None
         self._j6_next = 0.
         self.part_axes = None
@@ -854,6 +880,11 @@ class Machine:
     def surface_plan(self, clearance=20):
         self.guide = SM.ScanGuide(self, clearance) if self.survey.mode == "scan" else Guide(self, clearance)
 
+    def surface_adaptive(self, clearance, count):
+        if type(count) is not int or count not in (2, 5, 7):
+            raise RuntimeError("Выберите 5 или 7 касаний")
+        self.guide = SM.ControlGuide(self, clearance, adaptive=count)
+
     def surface_control(self, clearance=20):
         self.guide = SM.ControlGuide(self, clearance)
 
@@ -1283,6 +1314,21 @@ class Machine:
         self._confirm = None
         return True
 
+    def _plan_args(self, pose, from_line=0, lift=0., spindle_on=None):
+        lim = self.limits_run
+        return dict(ucs=self.ucs, zero=self.zero, rpy=self._tool_rpy(pose), tcp=self.tcp_offset,
+                    current_tip=self._tip(pose), lift_mm=lift, max_feed=lim["feed"], rapid=lim["rapid"],
+                    blend=lim.get("blend", S.BLEND_MM), merge_tol=lim.get("merge", S.MERGE_TOL_MM),
+                    zcorr=self._zcorr(self.check["digest"]), from_line=from_line, spindle_on=spindle_on)
+
+    def tuning_input(self, period_ms):
+        if (self.job or self.guide or self.scanning or self._check_job or not self.pose or
+                not self.check or self.check.get("unchecked") or self.check["worst"] == "bad" or
+                self.check["program"] != self.program or self._store.get("mode") != "servo"):
+            raise RuntimeError("Выберите поток, завершите обход и проверьте программу")
+        return (self.program, self.check["digest"], self._plan_args(self.pose),
+                tuple(self.pose), self.limits_run["acc"], self._speed_pct, period_ms)
+
     def run(self, lift=0.0, force=0, from_line=0, period_ms=None):
         servo = self._store.get("mode") == "servo"
         if period_ms is not None and (not servo or period_ms not in (10, 20)):
@@ -1334,12 +1380,8 @@ class Machine:
         if checked_j6 is not None and not abs(arm.read_joint_pose()[5] - checked_j6) < 180:
             self._changed()
             raise RuntimeError("Изменился оборот J6. Проверьте программу заново")
-        rpy = self._tool_rpy(pose)
         lim = self._store["limits"]
-        cmds, pauses = S.build(prog, self.ucs, self.zero, rpy, self.tcp_offset, self._tip(pose), lift,
-                               max_feed=lim["feed"], rapid=lim["rapid"], blend=lim.get("blend", S.BLEND_MM),
-                               merge_tol=lim.get("merge", S.MERGE_TOL_MM), zcorr=self._zcorr(digest),
-                               from_line=from_line, spindle_on=spindle_on)
+        cmds, pauses = S.build(prog, **self._plan_args(pose, from_line, lift, spindle_on))
         if not cmds:
             raise RuntimeError("в программе нет перемещений")
         far = max((c["to"] for c in cmds[:3] if c.get("approach")),
@@ -1374,6 +1416,7 @@ class Machine:
         if servo:
             self.job["servo"] = dict(chunks=chunks, dt=dt, ci=0, joints=[], k_ik=0, k_push=0, started=None, t_read=0.0,
                                      seed=list(seed), jump=SV.jump_limits(self.vmax), pct=self._speed_pct)
+        self._trace_begin()
         self.resume_at = None
         n_arc = sum(1 for c in cmds if c["kind"] == "C")
         what = f"Прогон в воздухе (+{lift:.0f} мм)" if lift else "Фрезеровка"
@@ -1469,9 +1512,11 @@ class Machine:
             if self.arm is not None:
                 self.arm.stop()
         except Exception:
+            self._trace_end(reason or "stop failed")
             self.job = None
             self._confirm = None
             raise
+        self._trace_end(reason or "stop")
         was = self.job is not None
         if was and self.job.get("servo"):
             self._ovr_pending = self._speed_pct
@@ -1547,6 +1592,7 @@ class Machine:
                     raise RuntimeError(f"контроллер не принял команду {k + 1} (строка {c['line']}): код {ret} "
                                        f"{arm.error_text(ret)}")
                 break
+            self._record("queued", command=k, line=c["line"])
             s.update(rej_since=None, sent=k + 1, t_last=time.monotonic())
             if c.get("approach"):
                 s["await_pose"] = True
@@ -1704,9 +1750,12 @@ class Machine:
         if (m and batch_ready and (running or sv["k_push"] < prefill) and ahead < SV.AHEAD_S
                 and now - sv["t_read"] >= SV.READ_EVERY_S):
             sv["operation"] = "ReadServoEsJState"
+            read_at = time.monotonic()
             ready = arm.servo_can_push(m)
             sv["t_read"] = time.monotonic()
             state = sv["feedback"] = getattr(arm, "servo_state_before", None)
+            self._record("buffer", chunk=sv["ci"], feedback=state, sent=sv["k_push"],
+                         latency_s=sv["t_read"]-read_at, ready=ready)
             if running and sv["t_read"] - sv["started"] >= sv["k_push"] * dt:
                 raise RuntimeError("ServoEsJ: за время опроса закончился запас точек")
             if state and len(state) == 3 and getattr(arm, "servo_count_verified", False):
@@ -1718,6 +1767,7 @@ class Machine:
             if ready and not self.stop_requested():
                 sv["operation"] = "PushServoEsJ"
                 try:
+                    sent_at = time.monotonic()
                     arm.servo_push(sv["joints"][:m])
                 except RuntimeError as e:
                     # Only shrink a rejected initial packet. The next tick checks nCount again.
@@ -1738,6 +1788,11 @@ class Machine:
                     sv["first_push_at"] = time.monotonic()
                     sv["first_batch"] = m
                 sv["last_push_at"] = time.monotonic()
+                if self.trace and not self.trace.closed:
+                    k = sv["k_push"]
+                    self._record("push", chunk=sv["ci"], first=k, latency_s=sv["last_push_at"]-sent_at,
+                                 joints=[[round(float(v), 4) for v in q] for q in sv["joints"][:m]],
+                                 commands=ch["cmd"][k:k+m].copy())
                 sv["k_push"] += m
                 del sv["joints"][:m]
         if not running:
@@ -1775,6 +1830,7 @@ class Machine:
             sv["operation"] = "StartServoEsJ"
             arm.servo_begin(dt, SV.LOOKAHEAD_S)
             sv["started"] = time.monotonic()
+            self._record("start", chunk=sv["ci"], period_s=dt, ik_per_s=sv.get("ik_per_s"))
             sv["operation"] = "running"
             return False
         i = min(int((now - sv["started"]) / dt), sv["k_push"] - 1, n - 1)
@@ -1787,6 +1843,7 @@ class Machine:
             arm.wait_until_ready()                        # ... и дождаться StandBy: следующий кусок / MoveL
             if ch["pause_k"] is not None:
                 s["asked"].discard(ch["pause_k"])
+            self._record("end", chunk=sv["ci"])
             sv.update(ci=sv["ci"] + 1, joints=[], k_ik=0, k_raw=0, k_push=0, started=None, prepared=None,
                       feedback=None, ik_per_s=None, operation="ik")
             if sv["ci"] >= len(sv["chunks"]):
@@ -1851,7 +1908,20 @@ class Machine:
         if self.arm is None:
             return
         try:
-            self.pose = self._read_pose()
+            if self.job and self.trace and not self.trace.closed:
+                before = time.monotonic()
+                if hasattr(self.arm, "read_pose_with_joints"):
+                    self.pose, joints = self.arm.read_pose_with_joints()
+                    if len(self.pose) != 6 or not all(math.isfinite(v) for v in self.pose):
+                        raise RuntimeError("Некорректная поза фланца")
+                else:
+                    self.pose, joints = self._read_pose(), None
+                sv = self.job.get("servo", {})
+                self._record("pose", flange=self.pose, joints=joints, chunk=sv.get("ci"),
+                             command=self.job["cur"], latency_s=time.monotonic()-before,
+                             paused=self.job["paused"] or self.job["held"], pct=self._speed_pct)
+            else:
+                self.pose = self._read_pose()
         except Exception:
             self.pose = self.j6_live = None
             self._changed()
@@ -1886,6 +1956,7 @@ class Machine:
             j["t_tick"] = now
             try:
                 if (self._servo_tick if self.job.get("servo") else self._stream_tick)(self.job):
+                    self._trace_end("completed")
                     self.msg(self._done_text(self.job))
                     self.job = None
             except RuntimeError as e:
@@ -1929,6 +2000,7 @@ class Machine:
             **(self._servo_remaining(r) if r.get("servo") else _remaining(r, self._speed_pct)))
         pa = self.part_axes
         return dict(connected=self.arm is not None, run=run,
+                    trace=self.trace.snapshot() if self.trace else dict(error=self.trace_error),
                     ucs_retract=True, tool_axis_verified=self.tool_axis_verified, part_axes=None if pa is None else dict(kind=pa["kind"], rot=np.round(pa["rot"], 4).tolist()),
                     last_servo_error=self.last_servo_error, j6_live=self.j6_live,
                     ucs_targets=self._targets_snapshot(), resume_at=self.resume_at, speed_pct=self._speed_pct,

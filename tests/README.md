@@ -1,5 +1,7 @@
 # tests/ — автотесты без робота и камеры
 
+[Фрезеровка, журнал и профили](../docs/milling_lab.md). `test_milling_lab.py` проверяет запись ZIP, отказы потока и скана, семь касаний, подбор и сброс устаревших параметров. `test_server_api.py` проверяет выгрузку общего журнала станции.
+
 [Цикл Ferret и ServoEsJ](../rawshan/processes/milling/README.md#герб-а4-со-сканом-и-пятью-касаниями)
 проверяет `test_milling_cycle.Cycle.test_camera_five_touches_and_quantized_servo`.
 Для короткого прогона используются синтетическая стена и камера с калибровками проекта.

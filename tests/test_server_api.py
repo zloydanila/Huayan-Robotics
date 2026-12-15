@@ -20,6 +20,26 @@ class ServerApi(unittest.TestCase):
         app.state.service = None          # what the lifespan sets without a robot (lifespan isn't run: no ports opened)
         cls.c = TestClient(app)
 
+    def test_station_rolling_archive(self):
+        import io
+        import json
+        import zipfile
+        from types import SimpleNamespace
+        from rawshan.station.journal import Journal
+        self.assertEqual(self.c.get("/rawshan/api/trace.zip").status_code, 503)
+        history = Journal(2)
+        history.add("frame")
+        history.command("jog", {"mm": 5, "file": "not exported"})
+        history.add("message", text="Тест")
+        with patch.object(self.c.app.state, "service", SimpleNamespace(journal=history)):
+            result = self.c.get("/rawshan/api/trace.zip")
+        self.assertEqual(result.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(result.content)) as archive:
+            self.assertEqual(json.loads(archive.read("summary.json"))["skipped"], 1)
+            events = list(map(json.loads, archive.read("events.jsonl").splitlines()))
+            self.assertEqual(events[0]["params"], {"mm": 5})
+            self.assertEqual(events[1]["text"], "Тест")
+
     def test_unknown_command_is_rejected(self):
         self.assertEqual(self.c.post("/rawshan/api/cmd/shutdown_everything").status_code, 404)
 

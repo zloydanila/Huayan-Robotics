@@ -11,8 +11,13 @@ from rawshan.processes.milling import guided, scan_map, surface_camera, ucs as U
 from rawshan.station.sim.arm import SimArm
 
 
-def scan_and_touch(m, clock, tmp, log):
+SCENES = ("reference", "foam", "wave", "bow", "seam", "flat", "pit", "hole", "bad_calibration")
+
+
+def scan_and_touch(m, clock, tmp, log, *, scene="reference", adaptive=0, seed=16):
     """Run panel commands against a surface with known twist and a smooth 0.6 mm bump."""
+    if scene not in SCENES:
+        raise ValueError(scene)
     arm = m.arm
     if not isinstance(arm, SimArm):
         raise TypeError("Only SimArm is supported")
@@ -32,10 +37,29 @@ def scan_and_touch(m, clock, tmp, log):
         if twist is not None:
             u, v = twist._uv(x, y)
             z = twist._k * np.clip(u, 0, twist._umax) * np.clip(v, 0, twist._vmax)
+        dx, dy = x-center[0], y-center[1]
+        if scene == "flat":
+            return 0*x
+        # Outside the interior, taper the extra relief to the four taught contacts.
+        # Otherwise a synthetic surface can contradict its own reference points.
+        taper = 1.
+        if scene in ("wave", "bow", "seam", "pit"):
+            for q in s.corners:
+                if q is not None:
+                    taper = np.minimum(taper, ((x-q[0])**2+(y-q[1])**2)/2500)
+            taper = taper**2 * (3-2*taper)
+        if scene == "wave":
+            return z + taper*.35*np.sin(dx/15)*np.sin(dy/19)
+        if scene == "bow":
+            return z + taper*.85*np.exp(-(dx**2+dy**2)/12000)
+        if scene == "seam":
+            return z + taper*.3*np.tanh(dx/4)
+        if scene == "pit":
+            return z - taper*.65*np.exp(-((dx-30)**2+(dy+15)**2)/220)
         return z + .6 * np.exp(-((x - center[0])**2 + (y - center[1])**2) / 1800.)
 
     cal = calibration()
-    rng = np.random.default_rng(16)
+    rng = np.random.default_rng(seed)
     intr = SimpleNamespace(width=640, height=400, fx=478., fy=478., cx=320., cy=200.)
     v, u = np.indices((intr.height, intr.width))
     rays = np.stack(((u-intr.cx)/intr.fx, (v-intr.cy)/intr.fy, np.ones_like(u)), axis=-1)
@@ -51,7 +75,20 @@ def scan_and_touch(m, clock, tmp, log):
             # A common registration tilt, small per-view bias and independent measurement noise.
             z = actual(x, y) + .002*x - .001*y + .1*math.sin(s.views)
             depth = (z - origin[2]) / ray[:, :, 2]
-        depth += rng.normal(0, .05, depth.shape)
+        if scene == "reference":
+            depth += rng.normal(0, .05, depth.shape)
+        else:
+            # Synthetic radial noise, local common bias, calibration drift, missing and outlying pixels.
+            radial = ((u-intr.cx)/intr.cx)**2 + ((v-intr.cy)/intr.cy)**2
+            bias = .16*np.exp(-((x-center[0]+50)**2 + (y-center[1]+70)**2)/3000.)
+            depth += bias + rng.normal(0, .09 + .08*radial, depth.shape)
+            depth = np.round(depth*20)/20
+            depth[rng.random(depth.shape) < .001] += 3
+            depth[rng.random(depth.shape) < .08 + .04*radial] = 0
+            if scene == "hole":
+                depth[(x-center[0])**2 + (y-center[1])**2 < 48**2] = 0
+            transform = transform.copy()
+            transform[:3, 3] += [.25, -.15, 1.5*s.views if scene == "bad_calibration" else .08]
         return surface_camera.Shot(depth.astype(np.float32), intr, transform, b"")
 
     def tick():
@@ -88,9 +125,12 @@ def scan_and_touch(m, clock, tmp, log):
         if not s.can_control or m.guide:
             raise RuntimeError(m.surface_notice or s.error or "Скан не завершён")
         log(f"СИМ Ferret, кадров {s.views}. {s.error or 'Обход завершён'}")
-        cmd("control", clearance=20)
+        if adaptive:
+            cmd("adaptive", clearance=20, count=adaptive)
+        else:
+            cmd("control", clearance=20)
         cmd("start", owner=owner)
-        for k in range(5):
+        for k in range(adaptive or 5):
             walk()
             if not m.guide or m.guide.index != k:
                 raise RuntimeError(m.surface_notice or "Нет ожидания контрольной точки")
@@ -112,14 +152,17 @@ def scan_and_touch(m, clock, tmp, log):
             m.tick()
             walk()
             cmd("next", owner=owner)
-            log(f"СИМ касание {k+1}/5, X {x:.2f} Y {y:.2f} Z {height:.3f}")
+            log(f"СИМ касание {k+1}/{adaptive or 5}, X {x:.2f} Y {y:.2f} Z {height:.3f}")
         walk()
-        if s.error or len(s.control) != 5:
-            raise RuntimeError(m.surface_notice or s.error or "Нет пяти касаний")
+        if s.error or len(s.control) != (adaptive or 5):
+            raise RuntimeError(m.surface_notice or s.error or "Не завершены касания")
         cmd("apply", reset_z=1)
         errors = np.array([s.grid(x, y) for x, y in s.path]) - actual(*s.path.T)
         result = dict(frames=s.views, controls=len(s.control), coverage=s.result["cover"],
                       loo=s.result["loo"], path_samples=len(errors),
                       max_z_error=float(abs(errors).max()), rms_z_error=float(np.mean(errors**2)**.5))
+        if adaptive or scene != "reference":
+            result.update(scene=scene, seed=seed, contacts=s.control, adaptive=adaptive,
+                          p95_z_error=float(np.percentile(abs(errors),95)))
         log(f"СИМ карта Z {result}")
         return result

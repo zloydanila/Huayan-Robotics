@@ -401,6 +401,43 @@
     return text + '</div>';
   }
 
+  $("tune").onclick = function () { send("tune", {period_ms:+$("servo-period").value}); };
+  $("tune-use").onclick = function () {
+    var t = state.tuning, mode = $("tune-mode").value;
+    if (!t || !t.best || t.period_ms !== +$("servo-period").value) return;
+    var c = t.rows[t.best[mode]];
+    if (window.confirm("Выбрать " + c.acc + " мм/с² и " + c.pct + "%? Потребуется новая проверка пути.")) {
+      send("use_tuning", {token:t.token, period_ms:t.period_ms, profile:mode});
+      $("lim-acc").__dirty = false;
+    }
+  };
+  function renderLab(s, m, available) {
+    var trace = m.trace || {}, link = $("trace-link");
+    $("trace-box").hidden = !trace.id && !trace.error;
+    link.hidden = !trace.ready;
+    if (trace.ready) link.href = API + "/trace/" + trace.id + ".zip";
+    $("trace-info").textContent = (trace.error || (trace.writing ? "Идёт запись…" :
+      (trace.reason === "completed" ? "Выполнено" : "Остановлено") + " · программа, карта Z, кадры глубины и движение")) +
+      (trace.dropped ? " · пропущено записей " + trace.dropped : "");
+    $("tune-panel").hidden = m.mode !== "servo";
+    var t = s.tuning, mode = $("tune-mode").value;
+    var enabled = available && m.check && !m.check.unchecked && m.check.worst !== "bad" && !(m.surface && m.surface.guide);
+    $("tune").disabled = !enabled || !!(t && t.busy);
+    $("tune-use").hidden = true;
+    var note = enabled ? "Сравните планы на текущих настройках." : "Сначала проверьте программу.";
+    if (enabled && t && t.period_ms === +$("servo-period").value) {
+      if (t.best) {
+        var c = t.rows[t.best[mode]], base = t.rows[0];
+        note = c.acc + " мм/с² · " + c.pct + "% · " + t.period_ms + " мс\n" +
+          "Время " + fx(base.seconds/60,2) + " → " + fx(c.seconds/60,2) + " мин\n" +
+          "Пик рывка XYZ " + fx(base.jerk,0) + " → " + fx(c.jerk,0) + " мм/с³";
+        if (!t.best[mode]) note += "\nТекущие параметры уже подходят.";
+        else $("tune-use").hidden = false;
+      } else note = t.error || "Идёт сравнение планов…";
+    }
+    $("tune-report").textContent = note;
+  }
+
   function render(s) {
     var m = s.machine || {}, ready = s.status === "ready", run = m.run, chk = m.checking;
     var walking = !!(m.surface && m.surface.guide && m.surface.guide.active);
@@ -408,6 +445,7 @@
     $("jog-box").hidden = $("speed-box").hidden = walking;
     $("walk-control").hidden = !walking;
     var busy = walking || !!run || !!(m.surface && m.surface.scanning), free = ready && !busy;
+    renderLab(s, m, free && !chk && !s.jogging);
     // шапка
     var st = { ready: ["ok", "подключено"], connecting: ["warn", "подключение…"], error: ["err", "ошибка подключения"],
                disconnected: ["hd", "не подключено"] }[s.status] || ["hd", "—"];
@@ -1029,7 +1067,7 @@
       if (row) table.scrollTop = row.offsetTop - table.firstElementChild.offsetTop - 48;
     }
     if (g.control)
-      $("walk-summary").textContent = "Контрольных касаний "+g.stops.length+": углы рисунка и центр. Переход на Z +"+g.clearance+
+      $("walk-summary").textContent = "Контрольных касаний "+g.stops.length+(g.adaptive ? " · по опоре карты." : " · углы рисунка и центр.")+" Переход на Z +"+g.clearance+
         " мм, ожидание на +"+g.wait_z+" мм над плоскостью UCS. Подводите кнопкой «К детали», касание подтверждаете вы. " +
         "После последнего касания программа проверит итоговую сетку Z.";
     else if (p.mode === "scan" && g.stops.some(function (q) { return q[0] === "frame0"; }) && !frames)
@@ -1073,10 +1111,16 @@
     b.onclick = function () { sfChoose("precise", +b.dataset.size); };
   });
   $("sf-reset").onclick = function () { var p = state.machine.surface; sfChoose(p.mode, p.size); };
+  $("sf-extra").onclick = function () {
+    if ($("walk-height").reportValidity())
+      sfSend("adaptive", {clearance:+$("walk-height").value, count:2});
+  };
   $("sf-control").onclick = function () {
     var p = state.machine.surface;
     if (p.ready && !window.confirm("Применённая карта будет снята до пересчёта. Продолжить?")) return;
-    sfSend("control", {clearance:+$("walk-height").value || 20});
+    var count = +$("sf-strategy").value, height = +$("walk-height").value || 20;
+    if (count) sfSend("adaptive", {clearance:height, count:count});
+    else sfSend("control", {clearance:height});
   };
   $("sf-apply").onclick = function () {
     var z = state.machine.zero[2];
@@ -1140,6 +1184,10 @@
 
   function sfMap(p, live) {
     var canvas = $("sf-canvas"), ctx = canvas.getContext("2d"), nx = p.x.length, ny = p.y.length;
+    var support = p.scan && p.scan.support;
+    $("sf-evidence").hidden = !support;
+    var evidence = support && $("sf-confidence").checked;
+    document.querySelector("#sf-map .sf-scale").hidden = !!evidence;
     var w = 640/nx, h = 376/ny, values = [];
     p.z.forEach(function (row) { row.forEach(function (z) { if (z != null) values.push(z); }); });
     var limit = Math.max(.1, Math.abs(Math.min.apply(null, values.concat(0))), Math.max.apply(null, values.concat(0)));
@@ -1152,8 +1200,9 @@
       row.forEach(function (z, i) {
         var x = 68 + i*w, y = 31 + (ny-1-j)*h, a = Math.abs(z)/limit;
         ctx.fillStyle = z == null ? "#424b58" : "hsl(" + (z < 0 ? 209 : 28) + "," + (a*83) + "%," + (34+16*a) + "%)";
+        if (evidence) ctx.fillStyle = ["#424b58","#c95358","#daac40","#228977"][support[j][i]];
         ctx.fillRect(x+1, y+1, w-1, h-1);
-        if (w >= 70 && h >= 38) {
+        if (!evidence && w >= 70 && h >= 38) {
           ctx.fillStyle = z == null ? "#8f9dae" : "white";
           ctx.fillText(z == null ? "·" : fx(z, 2), x+w/2, y+h/2);
         }
@@ -1287,7 +1336,7 @@
       hint += "\nОтклонение XY " + fx(Math.hypot(t[0]-raw[0], t[1]-raw[1]), 3) + " мм из 0,20 мм. Z " + fx(raw[2], 3) + " мм";
     }
     if (scan && !g && p.error && p.scan && p.scan.can_control)
-      hint = "Проверьте причину ниже. Можно повторить пять касаний без повторного скана или начать заново.";
+      hint = "Проверьте причину ниже. Можно повторить обход без повторного скана или начать заново.";
     if (g && !active) {
       title = "Маршрут рассчитан";
       hint = "Проверьте направление +Z и свободный проход всей руки. Кинематика проверяется перед каждым переходом.";
@@ -1329,8 +1378,11 @@
     $("sf-undo").hidden = active || !p.count;
     $("sf-apply").hidden = !!g || !p.applicable || p.ready;
     $("sf-control").hidden = !scan || !!g || !(p.scan && p.scan.can_control);
-    $("sf-control").disabled = !free;
-    $("sf-control").textContent = sr && sr.control ? "Повторить контрольные касания" : "Контрольные касания (5)";
+    $("sf-extra").hidden = $("sf-control").hidden || !p.scan.can_extend;
+    $("sf-extra").disabled = !free;
+    $("sf-strategy").hidden = $("sf-control").hidden;
+    $("sf-strategy").disabled = $("sf-control").disabled = !free;
+    $("sf-control").textContent = sr && sr.control ? "Повторить контрольные касания" : "Рассчитать касания";
     $("sf-done").hidden = !p.ready || !!g;
     ["scan","undo","apply"].forEach(function(cmd){ $("sf-"+cmd).disabled = !free; });
     $("sf-touch").disabled = !free || !targetOk;

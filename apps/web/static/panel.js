@@ -296,7 +296,7 @@
     '     <button class="rs-b small" data-tool="place" id="rs-tool-place">Вернуть инструмент</button>' +
     '     <button class="rs-b small warn" data-cmd="tool_continue" id="rs-tool-go" style="display:none">Продолжить: вниз в стыковку</button>' +
     '     <span class="rs-muted" id="rs-tool-info"></span></div></div></div>' +
-    '   <div class="rs-box"><div class="h">Сообщения</div><div class="in" id="rs-msgs"></div></div>' +
+    '   <div class="rs-box"><div class="h">Сообщения · <a href="/rawshan/api/trace.zip" download>Журнал ZIP</a></div><div class="in" id="rs-msgs"></div></div>' +
     '  </div>' +
     '  <div class="rs-col">' +
     step(1, "rs-s1", "Калибровка",

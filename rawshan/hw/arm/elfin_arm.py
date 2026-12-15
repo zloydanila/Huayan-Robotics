@@ -259,6 +259,12 @@ class ElfinArm:
         self._check(self.cps.HRIF_ReadActTcpPos(self.box_id, self.rbt_id, result), "ReadActTcpPos")
         return TcpPose(*(float(v) for v in result[0:6]))
 
+    def read_pose_with_joints(self):
+        """One ReadActPos, just like HRIF_ReadActTcpPos, retaining the first six fields."""
+        result = []
+        self._check(self.cps.HRIF_ReadActPos(self.box_id, self.rbt_id, result), "ReadActPos")
+        return tuple(map(float, result[6:12])), tuple(map(float, result[:6]))
+
     def read_joint_pose(self) -> tuple:
         """Current joint angles [J1..J6] in degrees -- used as the IK seed
         for move_to_pose() (see HRIF_ReadActJointPos in CPS_API_REFERENCE.md

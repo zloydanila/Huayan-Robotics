@@ -352,6 +352,9 @@ class ScanSurvey:
         self.start_pose = self.fp = None
         self.folder = None
         self.grid = self.candidate = self.viewer_grid = None
+        self.support = None
+        self.control_count = 5
+        self.adaptive = False
         self.control = []          # контрольные касания после скана: [x, y, z] фланца в UCS
         self.error, self.bias, self.errors, self.controls = "", 0.0, [], []
         self.result = {}
@@ -456,6 +459,7 @@ class ScanSurvey:
         self.error, self.result, self.errors, self.bias = "", {}, [], 0.
         self.grid = self.candidate = self.viewer_grid = None
         self.can_control = False
+        self.support = None
         try:
             if len(self.H) < 2:
                 raise RuntimeError("Мало кадров для карты")
@@ -471,6 +475,7 @@ class ScanSurvey:
             if bad:
                 raise RuntimeError(f"Вдоль реза {bad} узлов без опоры. До ближайших данных до {far:.0f} мм. "
                                    "Переснимите с другим наклоном камеры или выберите «Точный»")
+            self.support = support_map(self, dz)
             self.can_control = True
             touches = []
             points = [(n, c) for n, c in enumerate(self.corners, 1) if c is not None]
@@ -479,9 +484,10 @@ class ScanSurvey:
                 z, dist = map_at(Z, xs, ys, c[0], c[1])
                 touches.append(dict(n=n, xy=list(c[:2]), raw=None if z is None else z - c[2], dist=dist))
             have = [t for t in touches if t["raw"] is not None]
-            if self.control and (len(self.control) != 5 or any(
+            if self.control and (len(self.control) != self.control_count or any(
                     t["raw"] is None for t in touches if isinstance(t["n"], str))):
-                raise RuntimeError("Нужны все пять контрольных касаний на измеренной части карты")
+                count = "семь" if self.control_count == 7 else "пять"
+                raise RuntimeError(f"Нужны все {count} контрольных касаний на измеренной части карты")
             pts = [(t["xy"][0], t["xy"][1], t["raw"]) for t in have]
             if len(pts) < 4:
                 raise RuntimeError(f"Касаний с данными {len(pts)}. Для проверки карты нужны контрольные касания (5)")
@@ -501,7 +507,7 @@ class ScanSurvey:
             notes.append(f"Касаний с данными {len(have)}. Поправка проходит через все касания. "
                          f"При исключении одного ошибка до {max(loo):.2f} мм")
             if not self.control:
-                notes.append("Центр не проверен касанием. Для гравировки выполните контрольные касания (5)")
+                notes.append("Внутренние точки не проверены касанием. Для гравировки выполните контрольные касания (5)")
             if loo and max(loo) > MAX_LOO:
                 raise RuntimeError(f"Карта расходится с касаниями до {max(loo):.2f} мм (допуск {MAX_LOO}). "
                                    "Проверьте касания или переснимите")
@@ -529,6 +535,10 @@ class ScanSurvey:
                     if abs(err) > MAX_TOUCH_ERROR:
                         raise RuntimeError(f"Итоговая сетка расходится с касанием {t['n']} на {err:+.3f} мм. "
                                            "Проверьте касания и скан")
+            if len(self.control) == 5 and max(loo) > .15:
+                notes.append("Заметное расхождение. Проверьте касания. " +
+                             ("Можно добавить ещё две точки до применения карты." if self.adaptive else
+                              "Рассмотрите адаптивный обход из 7 точек."))
             self.bias, self.errors = float(plane[0]), [t.get("loo", 0.0) for t in have[1:]]
             self.result = dict(touches=touches, tilt=round(tilt, 2), shift=round(float(plane[0]), 2),
                                control=len(self.control), seam_error=round(seam_error, 3),
@@ -539,6 +549,11 @@ class ScanSurvey:
             self.candidate = candidate
         except RuntimeError as e:
             self.error = str(e)
+
+    @property
+    def can_extend(self):
+        return bool(self.adaptive and self.grid is None and self.candidate is not None
+                    and self.can_control and len(self.control) == 5 and not self.error)
 
     def snapshot(self):
         z = self.grid.z if self.grid is not None else self.preview
@@ -551,7 +566,7 @@ class ScanSurvey:
                     fit_mm=None, mode=self.mode, size=0, x=self.x, y=self.y, digest=self.digest, z=z,
                     target=None, tolerance=0, missing=self.missing, views=self.views, image=False, count=0,
                     bias=self.bias, errors=self.errors, error=self.error, applicable=self.candidate is not None,
-                    ready=self.grid is not None, scan=dict(self.result, frames=self.views, can_control=self.can_control,
+                    ready=self.grid is not None, scan=dict(self.result, support=self.support, can_extend=self.can_extend, frames=self.views, can_control=self.can_control,
                                                           first=self.start_pose is not None))
 
 
@@ -654,6 +669,60 @@ def _control_positions(path):
     return np.array([a, [b[0], a[1]], b, [a[0], b[1]], ctr])
 
 
+def support_map(s, dz):
+    """Ordinal evidence only. Agreement of many views cannot rule out common bias."""
+    stack = np.stack([s._crop(h) + d for h, d in zip(s.H, dz)])
+    count = np.isfinite(stack).sum(axis=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        spread = np.nanmax(stack, axis=0) - np.nanmin(stack, axis=0)
+    score = np.where((count >= 3) & (spread <= .1), 3,
+                     np.where((count >= 2) & (spread <= .25), 2, 1))
+    score[~np.isfinite(s._crop(s.merged))] = 0
+    return score.tolist()
+
+
+def adaptive_targets(s, count):
+    """One supported node in each quadrant plus centre region, then two optional checks."""
+    if not s.can_control or s.support is None or count not in (5, 7):
+        raise RuntimeError("Нужен проверенный скан и 5 или 7 касаний")
+    x, y = np.meshgrid(s.x, s.y)
+    xy = np.column_stack((x.ravel(), y.ravel()))
+    lo, hi = s.path.min(axis=0), s.path.max(axis=0)
+    extent = hi - lo
+    if np.min(extent) < 10:
+        raise RuntimeError("Недостаточная площадь для адаптивного обхода")
+    uv = (xy - lo) / extent
+    quality = np.asarray(s.support).ravel()
+    valid = (quality > 0) & (np.minimum(xy-lo, hi-xy) >= CONTROL_INSET).all(axis=1)
+    # Check only points near the actual cut. No extrapolation onto the edge or into holes.
+    mask = np.zeros(x.shape, dtype=bool)
+    ix = np.rint((s.path[:, 0]-s.x[0])/(s.x[1]-s.x[0])).astype(int)
+    iy = np.rint((s.path[:, 1]-s.y[0])/(s.y[1]-s.y[0])).astype(int)
+    mask[iy.clip(0, len(s.y)-1), ix.clip(0, len(s.x)-1)] = True
+    near = np.lib.stride_tricks.sliding_window_view(np.pad(mask, 1), (3, 3)).any(axis=(2, 3)).ravel()
+    out = []
+    anchors = ((.24,.24),(.76,.24),(.76,.76),(.24,.76),(.5,.5),None,None)
+    for anchor in anchors[:count]:
+        # Prefer well-spaced checks in low-support areas without sacrificing coverage.
+        distance = np.ones(len(xy))
+        for q in out:
+            distance = np.minimum(distance, np.linalg.norm((xy-q)/extent, axis=1))
+        ok = valid & (distance >= .18)
+        score = (3-quality)*.32 + .38*near + .45*distance
+        if anchor:
+            delta = uv-anchor
+            ok &= (np.abs(delta) <= (.15 if anchor[0] == .5 else .19)).all(axis=1)
+            score -= np.linalg.norm(delta, axis=1)
+        if not ok.any():
+            raise RuntimeError("Для адаптивных точек мало опоры. Проверьте скан или выберите обычные 5 касаний")
+        q = xy[np.argmax(np.where(ok, score, -np.inf))]
+        if any(math.dist(q, prev) < 2 for prev in out) or map_at(s.merged, s.xe, s.ye, *q)[0] is None:
+            raise RuntimeError("Точки контроля слишком близки или без опоры. Проверьте скан")
+        out.append(q)
+    return [q.tolist() for q in out]
+
+
 def control_targets(s):
     """Искать опору в пределах двух шагов сетки, не сводить разные точки в центр."""
     if not s.can_control:
@@ -683,10 +752,10 @@ def control_targets(s):
 
 
 class ControlGuide(Guide):
-    """Контрольные касания после скана: 4 угла рисунка и центр. Подвод -- «держать», касание определяет
+    """Контрольные касания после скана, обычные или по опоре карты. Подвод -- «держать», касание определяет
     оператор. В конце карта пересчитывается: проходит через все касания (UCS и контрольные)."""
 
-    def __init__(self, m, clearance):
+    def __init__(self, m, clearance, adaptive=0):
         s = m.survey
         if s is None or s.mode != "scan":
             raise RuntimeError("Контрольные касания -- после скана камерой")
@@ -694,14 +763,26 @@ class ControlGuide(Guide):
             raise RuntimeError("Высота перехода должна быть от 20 до 80 мм")
         pose = m._working_pose()                      # и ориентация фрезы как при касаниях UCS
         self.clearance = float(clearance)
-        stops = [("contact", [x, y, G.WAIT_Z]) for x, y in control_targets(s)]
+        self.adaptive = adaptive
+        self.touches = []
+        if adaptive == 2:
+            if not s.can_extend:
+                raise RuntimeError("Добавить две точки можно сразу после пяти адаптивных касаний")
+            targets = adaptive_targets(s, 7)[5:]
+            self.touches = list(s.control)
+            if any(math.dist(q, c[:2]) < 2 for q in targets for c in self.touches):
+                raise RuntimeError("Дополнительная точка слишком близко к предыдущим")
+        else:
+            targets = adaptive_targets(s, adaptive) if adaptive else control_targets(s)
+        stops = [("contact", [x, y, G.WAIT_Z]) for x, y in targets]
         self._init_route(stops, pose, m.ucs, s.digest)
         self.rpy = tuple(m.fixed_rpy)
-        self.touches = []
 
     def _begin(self, m, pose):
         # При отмене полусобранный контроль не должен оставлять пригодной старую карту.
         s = m.survey
+        s.control_count = len(self.stops) + len(self.touches)
+        s.adaptive = bool(self.adaptive)
         s.control, s.result, s.errors, s.error = [], {}, [], ""
         s.candidate = s.grid = s.viewer_grid = None
         s._merge()
@@ -737,7 +818,7 @@ class ControlGuide(Guide):
                   f"{s.result.get('loo')} мм. Проверьте и примените карту Z")
 
     def snapshot(self):
-        return dict(super().snapshot(), control=True)
+        return dict(super().snapshot(), control=True, adaptive=self.adaptive)
 
 
 class ScanGuide(Guide):

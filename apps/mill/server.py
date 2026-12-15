@@ -29,7 +29,7 @@ from rawshan.processes.milling.machine import COMMANDS  # noqa: E402
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 SHARED = os.path.join(ROOT, "apps", "web", "static")       # gcode3d.js и three.js -- общие с панелью Rawshan
 PORT = 8100
-NAME_ARGS = {"program", "ucs", "mode", "kind"}         # текстовые аргументы: имя, не путь
+NAME_ARGS = {"profile", "token", "program", "ucs", "mode", "kind"}         # текстовые аргументы: имя, не путь
 ALL_COMMANDS = {**COMMANDS, **SERVICE_COMMANDS}
 NO_STORE = {"Cache-Control": "no-store"}
 log = logging.getLogger("rawshan.mill.web")
@@ -119,6 +119,14 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
         return FileResponse(os.path.join(STATIC, "index.html"), headers={"Cache-Control": "no-cache"})
  
     # --- состояние и команды -----------------------------------------------------
+    @app.get("/mill/api/trace/{trace_id}.zip")
+    async def trace_zip(trace_id: str, request: Request):
+        trace = request.app.state.svc.machine.trace
+        if not trace or trace.id != trace_id or not trace.ready or not trace.path.is_file():
+            return _err("Нет готового архива этого запуска", 404)
+        return FileResponse(trace.path, filename="mill-" + trace.id + ".zip", headers=NO_STORE,
+                            media_type="application/zip")
+
     @app.get("/mill/api/state")
     async def state(request: Request):
         return JSONResponse(request.app.state.svc.snapshot(), headers=NO_STORE,
@@ -156,12 +164,15 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
                     isinstance(v, str) and 0 < len(v) <= 120 for v in expected.values()):
                 return _err("Проверьте выбранную программу и режим")
         args = command_args(name, body)
-        if name in ("surface_setup", "surface_setup_start", "surface_plan", "surface_control", "surface_start", "surface_step",
+        if name in ("surface_setup", "surface_setup_start", "surface_plan", "surface_control", "surface_adaptive", "surface_start", "surface_step",
                     "surface_next", "surface_hold", "surface_release") and (
                 set(body) != ALL_COMMANDS[name] or set(args) != ALL_COMMANDS[name]):
             return _err("Неполная команда обхода поверхности")
         if name.startswith("surface_") and ("rev" not in args or set(body) != set(args)):
             return _err("Неполная команда измерения поверхности")
+        if name in ("tune", "use_tuning") and (set(body) != ALL_COMMANDS[name] or
+                set(args) != ALL_COMMANDS[name] or args.get("period_ms") not in (10, 20)):
+            return _err("Проверьте параметры подбора")
         if name == "surface_anchor":
             keys = set(args) - {"rev"}
             if keys != {"pixels"} and (keys != {"n", "u", "v"} or args["n"] not in (1, 2, 3, 4)

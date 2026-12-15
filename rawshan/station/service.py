@@ -69,6 +69,7 @@ from rawshan.scan.capture import (  # noqa: E402
 )
 from rawshan.motion.arm_route import MOVE_TO_START_SPEED_MM_S, CONFIRM_WINDOW_S  # noqa: E402
 from rawshan.processes import registry as _processes  # noqa: E402
+from rawshan.station.journal import Journal  # noqa: E402
 from rawshan.station.demo import Demo  # noqa: E402
 from rawshan.calib.collect import pose_to_T  # noqa: E402
 
@@ -199,6 +200,7 @@ class RawshanService:
         self._error = ""
         self._last_heartbeat = time.monotonic()
         self._messages: deque = deque(maxlen=30)
+        self.journal = Journal()
         self._snapshot: dict = {}
         self._jpeg: Optional[bytes] = None
         self._frame_no = 0
@@ -315,6 +317,7 @@ class RawshanService:
 
     def _msg(self, text: str, level: str = "info"):
         log.log(logging.WARNING if level != "info" else logging.INFO, text)
+        self.journal.add("message", level=level, text=str(text)[:1024])
         self._messages.append(dict(t=time.strftime("%H:%M:%S"), level=level, text=text))
 
     def _flush_messages(self):
@@ -347,6 +350,7 @@ class RawshanService:
                 name, kw = self._cmds.get_nowait()
             except queue.Empty:
                 return
+            self.journal.command(name, kw)
             handler = getattr(self, "_cmd_" + name, None)
             if handler is None and name in self.process.commands:
                 handler = getattr(self.process, "cmd_" + name, None)
@@ -383,7 +387,10 @@ class RawshanService:
             self._camera_silent()
             return
         self._no_frame_since = None
-        pose = self.arm.read_tcp_pose().as_tuple()
+        if hasattr(type(self.arm), "read_pose_with_joints"):
+            pose, joints = self.arm.read_pose_with_joints()
+        else:
+            pose, joints = self.arm.read_tcp_pose().as_tuple(), None
         self._last_pose = pose
         if self._demo.run is not None:
             if time.monotonic() - self._last_heartbeat > HEARTBEAT_TIMEOUT_S:
@@ -395,6 +402,10 @@ class RawshanService:
                 except RuntimeError as e:
                     self._msg(f"Демо прервано: {e}", "error")
         dist_mm = center_distance_mm(frame.depth_mm)
+        active = self._scan or {}
+        self.journal.add("frame", process=self.process.name, pose=pose, joints=joints,
+                         center_mm=None if dist_mm is None else float(dist_mm),
+                         kind=active.get("kind"), phase=active.get("phase"))
 
         protrusion_text, prot = "", None
         if dist_mm is not None:
