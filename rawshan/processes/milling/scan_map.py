@@ -36,6 +36,7 @@ STEP = 5.0                 # шаг карты, мм
 EXT = 3                    # узлов запаса вокруг программы для касаний UCS
 MARGIN = 10.0              # запас вокруг программы для плана кадров, мм
 OVERLAP = 0.6
+USABLE = 0.7               # для плана -- середина кадра (края дальше от камеры: шумнее, 2026-12-15 верх карты пуст)
 MAX_FRAMES = 40
 TILT_MAX_DEG = 25.0        # наклон камеры к ориентации фрезы при скане
 MIN_DEPTH = 0.35           # доля пикселей с глубиной в кадре 0; меньше -- засвет (2026-12-15: при 20 % дыры у траектории)
@@ -314,7 +315,9 @@ class ScanSurvey:
         lo, hi = self.prog_lo - MARGIN, self.prog_hi + MARGIN
         c0 = np.mean(self.fp, axis=0)
         start = np.asarray(U.to_ucs(self.ucs, self.start_pose[:3]))
-        centers = plan_centers(lo, hi, self.fp, self.path)
+        c = np.mean(self.fp, axis=0)
+        half = (self.fp[1] - self.fp[0]) * USABLE / 2
+        centers = plan_centers(lo, hi, (c - half, c + half), self.path)
         if len(centers) > MAX_FRAMES:
             raise RuntimeError(f"Нужно {len(centers)} кадров (больше {MAX_FRAMES}). Отведите камеру дальше")
         return [("frame", [float(start[0] + c[0] - c0[0]), float(start[1] + c[1] - c0[1]), float(start[2])])
@@ -416,28 +419,33 @@ def _axis_rot(a, deg):
 
 
 def tilt_pose(m, pose, deg=AUTO_TILT_DEG):
-    """Поза фланца с камерой, наклонённой на deg вокруг оси X UCS через точку, куда она смотрит: кадр остаётся
-    на том же месте детали. Из двух сторон -- достижимая, с кончиком не ближе TURN_TIP_CLEAR, дальше от детали."""
+    """Поза фланца с камерой, наклонённой вокруг оси X или Y UCS через точку, куда она смотрит: кадр остаётся
+    на том же месте детали. Перебор: оси X/Y, обе стороны, deg / 10 / 8° -- достижимая, с кончиком не ближе
+    TURN_TIP_CLEAR; из них -- с наибольшим наклоном, затем с кончиком дальше от детали."""
     P = look_point(m, pose)
     if P is None:
         raise RuntimeError("Автонаклон: камера не смотрит на плоскость UCS или нет калибровки камеры. "
                            "Наклоните камеру вручную на 10-15° и снимите кадр 0")
-    axis = U.rot(*m.ucs[3:6])[:, 0]
+    Ru = U.rot(*m.ucs[3:6])
     tip = tip_flange()
     best = None
-    for sign in (1, -1):
-        Rr = _axis_rot(axis, sign * deg)
-        Rf = Rr @ U.rot(*pose[3:6])
-        p = P + Rr @ (np.asarray(pose[:3], float) - P)
-        cand = (*[float(v) for v in p], *U.rpy(Rf))
-        if U.to_ucs(m.ucs, p + Rf @ tip)[2] < TURN_TIP_CLEAR:
-            continue
-        q = m.arm.inverse_kin(cand, m.arm.read_joint_pose(), m._tcp())
-        if q is None or len(q) != 6 or not np.isfinite(q).all():
-            continue
-        h = U.to_ucs(m.ucs, p)[2]
-        if best is None or h > best[0]:
-            best = (h, cand)
+    for angle in (deg, 10.0, 8.0):
+        for axis in (Ru[:, 0], Ru[:, 1]):
+            for sign in (1, -1):
+                Rr = _axis_rot(axis, sign * angle)
+                Rf = Rr @ U.rot(*pose[3:6])
+                p = P + Rr @ (np.asarray(pose[:3], float) - P)
+                cand = (*[float(v) for v in p], *U.rpy(Rf))
+                tip_h = U.to_ucs(m.ucs, p + Rf @ tip)[2]
+                if tip_h < TURN_TIP_CLEAR:
+                    continue
+                q = m.arm.inverse_kin(cand, m.arm.read_joint_pose(), m._tcp())
+                if q is None or len(q) != 6 or not np.isfinite(q).all():
+                    continue
+                if best is None or tip_h > best[0]:
+                    best = (tip_h, cand)
+        if best is not None:
+            break
     if best is None:
         raise RuntimeError("Автонаклон недоступен: рука не дотягивается или фреза окажется близко к детали. "
                            "Поднимите руку по Z+ или наклоните камеру вручную")
@@ -538,7 +546,7 @@ class ScanGuide(Guide):
         kind, destination = self.stops[self.index]
         pose = self._stationary(m)
         if kind == "tilt":
-            self._move_pose(m, pose, self.poses[self.index], kind, f"Наклон камеры на {AUTO_TILT_DEG:g}°")
+            self._move_pose(m, pose, self.poses[self.index], kind, f"Наклон камеры на {U.axis_angle_deg(self.home, self.poses[self.index]):.0f}°")
         elif kind == "home":
             self._move_pose(m, pose, self.home, kind, "Возврат в исходную позу")
         elif kind == "frame0":
