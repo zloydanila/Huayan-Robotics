@@ -308,7 +308,8 @@ class Guide:
         if now - self.sent < .2 or (self.hold_stopped and now - self.stopped_at < .2) or not m.arm.is_motion_done():
             return
         self.expected = tuple(m._working_pose())
-        self.tol = .04
+        # После «держать» рука ещё доседает на сотые: допуск как у ожидания, касание пишется по факту.
+        self.tol = POSE_TOL
         self.step = False
         self.phase, self.label = "wait", "Ожидаю ручное касание"
         m.surface_rev += 1
