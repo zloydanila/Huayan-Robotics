@@ -1,5 +1,7 @@
 # Rawshan · состояние на 16 декабря 2026
 
+[Карта пакетов и маршруты диагностики](README.md) · [Правила для Codex](../AGENTS.md)
+
 **[Герб А4, Ferret и ServoEsJ](../rawshan/processes/milling/README.md#герб-а4-со-сканом-и-пятью-касаниями)**.
 Ветка `codex/mill-scan-z-motion` от `mill-camera-scan` (86ca58d2). В модели прошли
 [скан и пять касаний](milling_surface.md#скан-камерой), применение карты и полный

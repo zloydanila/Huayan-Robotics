@@ -1,0 +1,20 @@
+# Автономный цикл фрезеровки
+
+[Карта проекта](../../docs/README.md)
+
+Используйте `servo_cycle_sim.py` из корня проекта. Он восстанавливает четыре касания UCS по JSON состояния, загружает программу во временный каталог, выполняет проверку и передаёт поток приёмнику CPS в памяти. Вариант `--scan` подключает модель поверхности из `scan_cycle_sim.py` и пять касаний.
+
+
+```sh
+python -m experiments.milling.servo_cycle_sim part.nc --state state.json --scan --preview result.html
+```
+
+Замените имена файлов своими. Нужны четыре точки, поза фланца, параметры движения и скорость. HTML должен быть новым файлом. `--seed-j6` задаёт исходное приближение модели. Для повтора герба использовали 5. Исходный G-code и снимок оператора могут отсутствовать в Git.
+
+Читайте результат по порядку. `survey` содержит покрытие и ошибку относительно виртуальной поверхности. `counts` и `worst` описывают проверку. При `blocked` выясните причину отказа. В выполненном цикле `samples` и `packets` показывают объём передачи, `metrics.transitions` — пики рывка на переходах, `plan_s` — время плана. HTML показывает расчёт снятия материала. Скрипты с именами `*_try` проверяйте отдельно перед любым запуском.
+
+## Проверка и связи
+
+[test_milling_cycle.py](../../tests/test_milling_cycle.py) · [test_milling_servo.py](../../tests/test_milling_servo.py) · [test_milling_scan.py](../../tests/test_milling_scan.py)
+
+[milling](../../rawshan/processes/milling/README.md) · [milling_surface.md](../../docs/milling_surface.md)

@@ -18,6 +18,8 @@
 
 </div>
 
+[Карта проекта и README подсистем](docs/README.md) · [Состояние и результаты](docs/status.md)
+
 [Запуск на ПК и три цикла проверки](docs/pc_start.md)
 
 <p align="center">

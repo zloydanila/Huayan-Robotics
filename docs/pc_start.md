@@ -2,6 +2,12 @@
 
 ## Получить рабочую ветку
 
+Для [версии фрезеровки с обновлённым ServoEsJ](../experiments/milling/README.md) в командах ниже
+замените имя ветки `claude/rawshan-dev` на `codex/mill-scan-z-motion`. Она основана на
+`mill-camera-scan`. В копии с `--single-branch` для получения этой ветки используйте
+`git fetch origin refs/heads/codex/mill-scan-z-motion:refs/remotes/origin/codex/mill-scan-z-motion`.
+Имя локальной папки можно выбрать отдельно.
+
 На Windows установите Git и Python 3.12 x64. В PowerShell для новой папки выполните
 
 ```powershell
