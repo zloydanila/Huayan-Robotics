@@ -169,6 +169,59 @@ class ScanTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.cmd("plan", clearance=20)
 
+    def pump_guide(self):
+        for _ in range(3000):
+            g = self.m.guide
+            if not g:
+                return
+            g.heartbeat(self.owner)
+            self.m.tick()
+            if self.m.scanning:
+                time.sleep(.002)
+        self.fail(self.m.snapshot()["surface"])
+
+    def auto_scan(self, capture):
+        self.go_start()
+        home = list(self.arm.p)
+        look = U.from_ucs(self.m.ucs, [50, 40, 0])
+        with patch.object(SM, "look_point", return_value=np.array(look)):
+            self.cmd("mode", mode="scan")
+            self.cmd("plan", clearance=20)                           # без кадра 0: наклон -> кадр 0 -> план
+        self.assertEqual([q[0] for q in self.m.guide.stops], ["tilt", "frame0"])
+        self.assertTrue(self.m.guide.auto)
+        with patch.object(surface_camera, "capture", side_effect=capture):
+            self.cmd("start", owner=self.owner)
+            self.pump_guide()
+        return home
+
+    def test_auto_tilt_scan_returns_home(self):
+        tilts = []
+
+        def cap(ucs, pose, cancel):
+            tilts.append(U.axis_angle_deg(pose, (0, 0, 0, *self.m.fixed_rpy)))
+            x, y, _ = U.to_ucs(ucs, pose[:3])
+            return FakeShot(x, y)
+        home = self.auto_scan(cap)
+        self.assertIsNone(self.m.guide, self.m.surface_notice)
+        self.assertGreater(len(tilts), 2)
+        self.assertTrue(all(abs(t - SM.AUTO_TILT_DEG) < .05 for t in tilts))      # все кадры -- с наклоном 12°
+        np.testing.assert_allclose(self.arm.p, home, atol=1e-6)                   # и обратно ровно в исходную
+        self.assertEqual(self.m.survey.error, "")
+        self.assertIsNotNone(self.m.survey.candidate)
+        self.m._working_pose()
+
+    def test_auto_tilt_bad_frame0_goes_home_without_frames(self):
+        def cap(ucs, pose, cancel):
+            dark = FakeShot(50, 40)
+            dark.depth[:] = 0
+            dark.depth[:5, :5] = 250
+            return dark
+        home = self.auto_scan(cap)
+        self.assertIsNone(self.m.guide)
+        self.assertIn("мало глубины", self.m.surface_notice)
+        np.testing.assert_allclose(self.arm.p, home, atol=1e-6)
+        self.assertEqual(self.m.survey.views, 0)
+
     def test_needs_tip_calibration(self):
         with patch.object(SM, "tip_flange", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "milling_camera_tip"):

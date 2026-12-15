@@ -497,11 +497,25 @@ class ElfinArm:
         """Clear the controller buffer once. Push a checked batch before servo_begin."""
         self._servo_phase = None
         self._check(self.cps.HRIF_InitServoEsJ(self.box_id, self.rbt_id), "InitServoEsJ")
-        # The controller does not restart its counters on Init: read where they are and count from there.
-        result = []
-        self._check(self.cps.HRIF_ReadServoEsJState(self.box_id, self.rbt_id, result), "ReadServoEsJState")
-        self._servo_base = 0
-        if len(result) == 3:
+        # Counters after Init (robot, 2026-12-15): right after Init they may still show the previous session
+        # (33/33, 299/299, 5/5) and drop to 0/0 a moment later -- or stay. Read until 0/0 or stable.
+        self._servo_base = self._servo_settle()
+        self._servo_sent = 0
+        self._servo_index = None
+        self._servo_pending_since = None
+        self.servo_state_before = None
+        self.servo_count_verified = False
+        self._servo_phase = "prefill"
+
+    def _servo_settle(self, stable=4, max_reads=30):
+        """nCount to count this session from: 0 once the controller has reset after Init, or the value it
+        keeps (same reply `stable` times in a row, 30 ms apart). A busy buffer (index < count) -- refuse."""
+        last, same = None, 0
+        for _ in range(max_reads):
+            result = []
+            self._check(self.cps.HRIF_ReadServoEsJState(self.box_id, self.rbt_id, result), "ReadServoEsJState")
+            if len(result) != 3:
+                return 0
             try:
                 index, count = int(float(result[1])), int(float(result[2]))
             except (TypeError, ValueError) as exc:
@@ -509,14 +523,14 @@ class ElfinArm:
             if index != count or count < 0:
                 raise ElfinError(f"после InitServoEsJ буфер не пуст: индекс {index}, принято {count}. "
                                  "Участок не запущен")
-            self._servo_base = count
             time.sleep(0.03)                  # ReadServoEsJState -- не чаще раза в 20 мс (SDK)
-        self._servo_sent = 0
-        self._servo_index = None
-        self._servo_pending_since = None
-        self.servo_state_before = None
-        self.servo_count_verified = False
-        self._servo_phase = "prefill"
+            if count == 0:
+                return 0
+            same = same + 1 if count == last else 1
+            last = count
+            if same >= stable:
+                return count
+        return last or 0
 
     def _servo_launch(self, dt_s, lookahead_s):
         if not 0 < dt_s <= 1 or not 0 <= lookahead_s <= 1:
@@ -545,6 +559,14 @@ class ElfinArm:
         result = []
         self._check(self.cps.HRIF_ReadServoEsJState(self.box_id, self.rbt_id, result), "ReadServoEsJState")
         base = getattr(self, "_servo_base", 0)
+        if not self._servo_sent and len(result) == 3:
+            # Nothing sent yet and the buffer is empty at another count: the controller finished its reset late.
+            try:
+                raw_index, raw_count = int(float(result[1])), int(float(result[2]))
+            except (TypeError, ValueError):
+                raw_index = raw_count = None
+            if raw_index is not None and raw_index == raw_count >= 0 and raw_count != base:
+                self._servo_base = base = raw_count
         allowed, index = _servo_esj_status(result, self._servo_sent, size, base)
         count = int(float(result[2])) - base if len(result) == 3 else self._servo_sent
         if count < self._servo_sent:

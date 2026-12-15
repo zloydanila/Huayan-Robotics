@@ -11,8 +11,8 @@ UCS = (100.0, 50.0, 20.0, 0.0, 0.0, 0.0)
 RPY = (180.0, 0.0, 0.0)            # tool down: flange = tip + TCP along +Z of the base
 
 
-def build(text, tcp=(0, 0, 0), lift=0.0, here=(100.0, 50.0, 60.0)):
-    return S.build(G.parse(text), UCS, (0, 0, 0), RPY, tcp, here, lift)
+def build(text, tcp=(0, 0, 0), lift=0.0, here=(100.0, 50.0, 60.0), zero=(0, 0, 0)):
+    return S.build(G.parse(text), UCS, zero, RPY, tcp, here, lift)
 
 
 class Build(unittest.TestCase):
@@ -56,7 +56,12 @@ class Build(unittest.TestCase):
     def test_lines_and_approach(self):
         cmds, pauses = build("G21 G90\nG0 Z5\nG0 X10 Y0\nG1 Z-1 F600\nG1 X40\nG0 Z5\nM30\n",
                              here=(130.0, 50.0, 60.0))                       # to the side, above the safe height
-        self.assertEqual([c["kind"] for c in cmds], ["L"] * 6)
+        self.assertEqual([c["kind"] for c in cmds], ["L"] * 7)              # врезание Z5 -> Z-1 -- из двух
+        plunge = [c for c in cmds if c["line"] == 4]
+        self.assertEqual(len(plunge), 2)
+        self.assertTrue(plunge[0]["fast"] and plunge[0]["speed"] > 10.0)     # воздух -- на холостом ходу
+        self.assertAlmostEqual(plunge[0]["prog"][2], S.FAST_APPROACH_MM)       # до 1 мм над поверхностью
+        self.assertAlmostEqual(plunge[1]["speed"], 10.0)                     # дальше -- F600
         self.assertEqual([c["line"] for c in cmds[:3]], [0, 2, 3])          # above, then direct to G0 Z5
         self.assertAlmostEqual(cmds[0]["to"][2], 60.0)                       # over the first point at Z60
         self.assertAlmostEqual(cmds[0]["to"][0], 100.0)
@@ -70,6 +75,18 @@ class Build(unittest.TestCase):
         self.assertEqual(cmds[0]["radius"], 0)
         self.assertTrue(all(0 < c["radius"] <= S.BLEND_MM for c in cmds[1:-1]))
         self.assertEqual(pauses, {})
+
+    def test_fast_approach_respects_zero_z_and_air_run(self):
+        # Ноль Z на 2 мм ниже поверхности: материал начинается на Z+2 программы -- быстро только до Z+3.
+        cmds, _ = build("G21 G90\nG0 X10 Y0 Z5\nG1 Z-1 F120\nM30\n", zero=(0, 0, -2.0))
+        fast = [c for c in cmds if c.get("fast")]
+        self.assertEqual(len(fast), 1)
+        self.assertAlmostEqual(fast[0]["prog"][2], 3.0)
+        air, _ = build("G21 G90\nG0 X10 Y0 Z5\nG1 Z-1 F120\nM30\n", lift=10)
+        fast = [c for c in air if c.get("fast")]
+        self.assertAlmostEqual(fast[0]["prog"][2], S.FAST_APPROACH_MM)       # в воздухе -- как при резке
+        low, _ = build("G21 G90\nG0 X10 Y0 Z0.5\nG1 Z-1 F120\nM30\n")
+        self.assertFalse([c for c in low if c.get("fast")])                 # начало ниже 1 мм -- вся на подаче
 
     def test_air_run_must_clear_the_surface(self):
         with self.assertRaisesRegex(RuntimeError, "задевает"):

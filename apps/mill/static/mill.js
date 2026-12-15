@@ -970,7 +970,7 @@
 
   function walkUi(p, raw, free, targetOk) {
     var g = p.guide, active = !!(g && g.active);
-    var canPlan = !p.image && !p.scanning && !p.error && !p.applicable && !p.ready && (p.mode === "precise" || p.views > 0);
+    var canPlan = !p.image && !p.scanning && !p.error && !p.applicable && !p.ready && (p.mode === "precise" || p.mode === "scan" || p.views > 0);
     $("walk-plan").hidden = active || !canPlan;
     $("walk-height").hidden = $("walk-height-label").hidden = p.mode === "scan";
     $("walk-calc").disabled = !free;
@@ -981,7 +981,7 @@
     var list = '<div><b>№</b><b>В UCS</b><b>X</b><b>Y</b><b>Z</b></div>';
     list += [["start", g.start]].concat(g.stops).map(function (q,i) {
       return '<div class="' + (active && i === g.index+1 ? "now" : "") + '"><span>'+(i || "·")+'</span><span>'+
-        ({start:"Старт",frame:"Кадр",contact:"Касание",orient:"Возврат"})[q[0]]+'</span>'+
+        ({start:"Старт",frame:"Кадр",contact:"Касание",orient:"Возврат",tilt:"Наклон",frame0:"Кадр 0",back:"Назад",home:"Исходная"})[q[0]]+'</span>'+
         q[1].map(function(v){ return "<span>"+fx(v,1)+"</span>"; }).join("")+"</div>";
     }).join("");
     var table = $("walk-list");
@@ -991,8 +991,13 @@
       var row = table.querySelector(".now");
       if (row) table.scrollTop = row.offsetTop - table.firstElementChild.offsetTop - 48;
     }
-    if (p.mode === "scan") $("walk-summary").textContent = "Кадров "+frames+(g.unreachable ? " (недостижимо "+g.unreachable+" — там будут дыры)" : "")+
-      ". Позиции фланца в осях UCS. Рука едет на той же высоте и с тем же наклоном, в конце вернётся в старт и повернёт фрезу к ориентации UCS.";
+    if (p.mode === "scan" && g.stops.some(function (q) { return q[0] === "frame0"; }) && !frames)
+      $("walk-summary").textContent = (g.auto_tilt ? "Рука сама наклонит камеру на 12° вокруг точки, куда она смотрит, " :
+        "Камера уже наклонена — ") + "снимет кадр 0, по нему рассчитает кадры над траекторией фрезы, объедет их на той же высоте и " +
+        (g.auto_tilt ? "вернётся в исходную позу." : "в конце повернёт фрезу к ориентации UCS.") + " Если в кадре 0 мало глубины — сразу вернётся, кадры не снимает.";
+    else if (p.mode === "scan") $("walk-summary").textContent = "Кадров "+frames+(g.unreachable ? " (недостижимо "+g.unreachable+" — там будут дыры)" : "")+
+      ". Позиции фланца в осях UCS. Рука едет на той же высоте и с тем же наклоном, в конце " +
+      (g.auto_tilt ? "вернётся в исходную позу." : "вернётся в старт и повернёт фрезу к ориентации UCS.");
     else $("walk-summary").textContent = "Кадров до "+frames+" · касаний "+(g.stops.length-frames)+
       ". Переход на Z от +"+g.clearance+" мм. Ожидание на +"+g.wait_z+" мм от плоскости UCS. Сверьте маршрут и свободное пространство.";
     $("walk-start").disabled = !free || +$("walk-height").value !== g.clearance;
@@ -1189,10 +1194,11 @@
     } else if (photo) {
       title = "Привязка Ferret"; hint = "Выберите номер касания UCS. На снимке нажмите точно на ту же метку и подтвердите. Красным отмечены пропуски глубины.";
     } else if (scan && !p.views && !g) {
-      title = "Кадр 0";
-      hint = "Шпиндель выключен. Поставьте руку так, чтобы камера была в 240–280 мм от детали и смотрела в середину рисунка. " +
-        "Против засвета наклоните камеру на 10–15° (до 25°) — карта всё равно считается под ориентацию фрезы из UCS. " +
-        "Касания UCS должны попасть в кадры. Нажмите «Снять кадр 0».";
+      title = "Скан камерой";
+      hint = "Шпиндель выключен. Поставьте руку как для резки (фреза перпендикулярно детали), но отведите по Z+ так, чтобы камера " +
+        "была в 250–280 мм от детали («Деталь Z» около 170–180) и смотрела в середину рисунка. Нажмите «Рассчитать обход»: " +
+        "рука сама наклонит камеру на 12° против засвета, снимет, объедет и вернётся в исходную позу. " +
+        "«Снять кадр 0» — если камеру уже наклонили вручную.";
     } else if (scan && !g && !p.error && !p.applicable && !p.ready) {
       title = "Кадр 0 снят";
       hint = "Рассчитайте обход: кадры над траекторией фрезы, сдвигами на этой же высоте. Расчёт без движения.";
@@ -1201,7 +1207,8 @@
       hint = p.views ? "Сместите камеру к серой зоне. Оставьте в кадре минимум три уже измеренных узла." :
         "В кадре нужна контрастная метка на месте одного из касаний UCS, немного в стороне от кромки. Для «По 3 меткам» все три метки UCS должны быть видны одновременно.";
     } else if (p.error) {
-      title = "Карта отклонена"; hint = "Отмените последнее касание или начните заново.";
+      title = "Карта отклонена"; hint = scan ? "Причина — ниже. Нажмите «Начать заново», поправьте позу камеры и снимите снова." :
+        "Отмените последнее касание или начните заново.";
     } else if (t && raw) {
       var dx = t[0]-raw[0], dy = t[1]-raw[1];
       targetOk = Math.hypot(dx, dy) <= p.tolerance && Math.abs(raw[2]) <= 6 && lv.turn <= .1;

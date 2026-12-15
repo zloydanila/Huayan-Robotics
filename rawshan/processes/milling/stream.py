@@ -33,6 +33,7 @@ ARC_MAX_DEG = 170.0         # одна MoveC -- не больше этого
 HELIX_MM = 0.01             # дуга со сменой третьей оси больше этого -- винтовая, MoveL
 HELIX_GAP_MM = 1.0          # шаг точек винтовой дуги
 MERGE_TOL_MM = 0.05         # точки G1 ближе этого к прямой -- одна MoveL (TEST_RELIEF2: 32835 -> 15727 команд)
+FAST_APPROACH_MM = 1.0      # врезание G1 сверху: до этой высоты над поверхностью -- на скорости холостого хода
 MERGE_MAX_PTS = 200         # не больше стольких G1 в одной MoveL (перебор при слиянии -- квадратичный)
 
 
@@ -100,9 +101,12 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
         merge_tol = min(merge_tol, CHORD_ERROR_MM)
     cmds = []
     entry = entry_rapid(prog, from_line)
+    # Material top in program Z (без подъёма прогона в воздухе: в воздухе разгон и врезание -- как при резке).
+    clear_z = FAST_APPROACH_MM - float(zero[2])
     for m in moves:
         speed = rapid if m.kind == "rapid" else min(m.feed / 60.0, max_feed)
-        pts = [corrected(p) for p in surface_points(m, z0, zcorr, initial=m is entry)]
+        raw = surface_points(m, z0, zcorr, initial=m is entry)
+        pts = [corrected(p) for p in raw]
         if len(pts) < 2 or all(math.dist(pts[0], p) < 1e-6 for p in pts[1:]):
             continue
         # A warped circle is generally not a circle. Follow the parser's chord-toleranced
@@ -114,16 +118,28 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
                 cmds.append(dict(kind="C", via=pose(via), to=pose(end), speed=speed, line=m.line,
                                  length=sum(math.dist(p, q) for p, q in zip(seg, seg[1:])), prog=end))
             continue
-        last = pts[0]
+        last, raw_last = pts[0], raw[0]
         for i, p in enumerate(pts[1:], 1):                   # G0 / G1 (2 точки) и винтовые дуги (по точкам)
             end = i == len(pts) - 1
             if math.dist(p, last) < 1e-6:
                 continue
             if not end and helix and math.dist(p, last) < HELIX_GAP_MM:
                 continue
+            za, zb = raw_last[2], raw[i][2]
+            if m.kind != "rapid" and speed < rapid and za > clear_z + 1e-6 and zb < za:
+                # Врезание сверху (CAM: G0 Z5, затем G1 вниз на подаче врезания): воздух до FAST_APPROACH_MM над
+                # поверхностью -- на холостом ходу, дальше -- на подаче программы.
+                t = min(1.0, (za - max(zb, clear_z)) / (za - zb))
+                q = tuple(a + (b - a) * t for a, b in zip(last, p))
+                cmds.append(dict(kind="L", to=pose(q), speed=rapid, line=m.line, length=math.dist(last, q), prog=q,
+                                 rapid=True, frm=last, fast=True))
+                last = q
+                if t >= 1.0 or math.dist(p, last) < 1e-6:
+                    raw_last = raw[i]
+                    continue
             cmds.append(dict(kind="L", to=pose(p), speed=speed, line=m.line, length=math.dist(last, p), prog=p, rapid=m.kind == "rapid",
                              frm=last))
-            last = p
+            last, raw_last = p, raw[i]
     if merge_tol > 0:
         cmds = _merge_lines(cmds, [e.line for e in events], merge_tol)
     if not cmds:

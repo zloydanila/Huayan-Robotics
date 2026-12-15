@@ -213,3 +213,33 @@ class ServoProtocol(unittest.TestCase):
         self.wire.sendAndRecv.side_effect = reply
         with self.assertRaisesRegex(ElfinError, "буфер не пуст"):
             self.arm.servo_prepare()
+
+    def test_late_reset_after_init(self):
+        """2026-12-15: right after Init 5/5, then 0/0 -- «индекс 0, принято 0, отправлено 0 (с начала сеанса 5)»."""
+        replies = iter([["0", "5", "5"], ["0", "0", "0"]])
+        state = ["0", "0", "0"]
+
+        def reply(cmd, result):
+            if cmd.startswith("ReadServoEsJState"):
+                result.extend(next(replies, state))
+            return 0
+        self.wire.sendAndRecv.side_effect = reply
+        self.arm.servo_prepare()
+        self.assertEqual(self.arm._servo_base, 0)
+        self.arm.servo_push([[0]*6])
+        self.assertTrue(self.wire.sendAndRecv.call_args.args[0].startswith("PushServoEsJ,0,1,0,"))
+
+    def test_reset_after_settle_before_first_push(self):
+        replies = iter([["0", "7", "7"]] * 4 + [["0", "0", "0"]])
+
+        def reply(cmd, result):
+            if cmd.startswith("ReadServoEsJState"):
+                result.extend(next(replies, ["0", "0", "0"]))
+            return 0
+        self.wire.sendAndRecv.side_effect = reply
+        self.arm.servo_prepare()
+        self.assertEqual(self.arm._servo_base, 7)
+        self.assertTrue(self.arm.servo_can_push(1))          # сброс пришёл позже -- считаем от 0
+        self.assertEqual(self.arm._servo_base, 0)
+        self.arm.servo_push([[0]*6])
+        self.assertTrue(self.wire.sendAndRecv.call_args.args[0].startswith("PushServoEsJ,0,1,0,"))

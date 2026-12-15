@@ -24,6 +24,7 @@ import warnings
 import numpy as np
 
 from rawshan.core.paths import DATA_DIR, calib_file
+from rawshan.motion.arm_route import route_check
 from rawshan.processes.milling import check as C, ucs as U
 from rawshan.processes.milling import guided as G
 from rawshan.processes.milling.guided import Guide, legs
@@ -37,7 +38,7 @@ MARGIN = 10.0              # запас вокруг программы для �
 OVERLAP = 0.6
 MAX_FRAMES = 40
 TILT_MAX_DEG = 25.0        # наклон камеры к ориентации фрезы при скане
-MIN_DEPTH = 0.20           # доля пикселей с глубиной в кадре 0; меньше -- засвет или далеко
+MIN_DEPTH = 0.35           # доля пикселей с глубиной в кадре 0; меньше -- засвет (2026-12-15: при 20 % дыры у траектории)
 MAX_ABS_Z = 30.0           # узлы дальше от плоскости UCS -- не деталь (стена, стол за краем)
 NODE_SPREAD = 1.2          # разброс высоты в узле внутри кадра (10-90 %), мм
 JUMP = 2.0                 # выброс: отличие узла от медианы 5x5, мм
@@ -45,6 +46,8 @@ FILL_REACH = 15.0          # дыры заполняются, если данн�
 PATH_REACH = 8.0           # ... или до траектории фрезы дальше этого, мм
 MAX_LOO = 0.5              # допуск проверки «по очереди» на касаниях UCS, мм
 MAX_SEAM = 3.0             # поправка кадра по Z больше -- кадры не сходятся
+AUTO_TILT_DEG = 12.0       # автонаклон камеры против засвета (вокруг точки, куда она смотрит)
+MANUAL_TILT_DEG = 3.0      # камера уже наклонена больше -- автонаклона нет
 TURN_TIP_CLEAR = 15.0      # при повороте к ориентации фрезы кончик не ближе к плоскости UCS, мм
 
 
@@ -387,20 +390,98 @@ class ScanSurvey:
                                                           first=self.start_pose is not None))
 
 
+def look_point(m, pose):
+    """Где ось камеры глубины пересекает плоскость UCS (база, мм). None -- нет калибровки или не смотрит."""
+    from rawshan.calib.to_base import calibration
+    cal = calibration()
+    if cal is None:
+        return None
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = U.rot(*pose[3:6]), pose[:3]
+    cam = T @ np.asarray(cal[0], float) @ np.asarray(cal[1], float)
+    o, z = cam[:3, 3], cam[:3, 2]
+    n = U.rot(*m.ucs[3:6])[:, 2]
+    den = float(n @ z)
+    if abs(den) < 1e-3:
+        return None
+    t = float(n @ (np.asarray(m.ucs[:3], float) - o)) / den
+    return o + t * z if 50 < t < 600 else None
+
+
+def _axis_rot(a, deg):
+    a = np.asarray(a, float) / np.linalg.norm(a)
+    k = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
+    t = math.radians(deg)
+    return np.eye(3) + math.sin(t) * k + (1 - math.cos(t)) * k @ k
+
+
+def tilt_pose(m, pose, deg=AUTO_TILT_DEG):
+    """Поза фланца с камерой, наклонённой на deg вокруг оси X UCS через точку, куда она смотрит: кадр остаётся
+    на том же месте детали. Из двух сторон -- достижимая, с кончиком не ближе TURN_TIP_CLEAR, дальше от детали."""
+    P = look_point(m, pose)
+    if P is None:
+        raise RuntimeError("Автонаклон: камера не смотрит на плоскость UCS или нет калибровки камеры. "
+                           "Наклоните камеру вручную на 10-15° и снимите кадр 0")
+    axis = U.rot(*m.ucs[3:6])[:, 0]
+    tip = tip_flange()
+    best = None
+    for sign in (1, -1):
+        Rr = _axis_rot(axis, sign * deg)
+        Rf = Rr @ U.rot(*pose[3:6])
+        p = P + Rr @ (np.asarray(pose[:3], float) - P)
+        cand = (*[float(v) for v in p], *U.rpy(Rf))
+        if U.to_ucs(m.ucs, p + Rf @ tip)[2] < TURN_TIP_CLEAR:
+            continue
+        q = m.arm.inverse_kin(cand, m.arm.read_joint_pose(), m._tcp())
+        if q is None or len(q) != 6 or not np.isfinite(q).all():
+            continue
+        h = U.to_ucs(m.ucs, p)[2]
+        if best is None or h > best[0]:
+            best = (h, cand)
+    if best is None:
+        raise RuntimeError("Автонаклон недоступен: рука не дотягивается или фреза окажется близко к детали. "
+                           "Поднимите руку по Z+ или наклоните камеру вручную")
+    return list(best[1])
+
+
 class ScanGuide(Guide):
-    """Объезд кадров скана. Движения -- сдвиги на высоте кадра 0; в конце возврат и поворот к ориентации фрезы."""
+    """Скан камерой одним запуском. Без кадра 0: (автонаклон камеры) -> кадр 0 -> план -> кадры -> возврат
+    в исходную позу. С кадром 0, снятым вручную: кадры -> возврат в старт -> поворот к ориентации фрезы."""
+
+    MOVE_SPEED = 10.0       # наклон и возврат в исходную позу, мм/с
 
     def __init__(self, m, clearance=20):
         s = m.survey
         self.clearance = float(clearance)
         pose = m._scan_pose()
-        if s.start_pose is None:
-            raise RuntimeError("Сначала снимите кадр 0")
-        if math.dist(pose[:3], s.start_pose[:3]) > .5 or U.axis_angle_deg(pose, s.start_pose) > .1:
-            raise RuntimeError("Рука сдвинулась после кадра 0. Начните скан заново")
-        stops = s.plan_stops()
+        self.home = list(pose)
+        self.final_rpy = list(s.cut_rpy)
+        self.poses = {}
+        self.unreachable = 0
+        self.failed = ""
+        self.turn_target = None
+        if s.views:
+            if math.dist(pose[:3], s.start_pose[:3]) > .5 or U.axis_angle_deg(pose, s.start_pose) > .1:
+                raise RuntimeError("Рука сдвинулась после кадра 0. Начните скан заново")
+            self.auto = False
+            stops = self._frames(m, pose) + [("orient", list(U.to_ucs(m.ucs, pose[:3])))]
+        else:
+            self.auto = U.axis_angle_deg(pose, (0, 0, 0, *self.final_rpy)) < MANUAL_TILT_DEG
+            stops = []
+            at = pose
+            if self.auto:
+                at = tilt_pose(m, pose)
+                self.poses[0] = at
+                stops.append(("tilt", list(U.to_ucs(m.ucs, at[:3]))))
+            stops.append(("frame0", list(U.to_ucs(m.ucs, at[:3]))))
+        self._init_route(stops, pose, m.ucs, s.digest)
+        self.rpy = tuple(pose[3:6])
+        if s.views:
+            self._check_turn(m, pose)
+
+    def _frames(self, m, pose):
         good, bad, seed = [], 0, m.arm.read_joint_pose()
-        for kind, xyz in stops:
+        for kind, xyz in m.survey.plan_stops():
             q = m.arm.inverse_kin((*U.from_ucs(m.ucs, xyz), *pose[3:6]), seed, m._tcp())
             if q is None or len(q) != 6 or not np.isfinite(q).all():
                 bad += 1
@@ -410,13 +491,7 @@ class ScanGuide(Guide):
         if not good:
             raise RuntimeError("Ни одна позиция скана не достижима рукой. Сдвиньте старт")
         self.unreachable = bad
-        self.final_rpy = list(s.cut_rpy)
-        start = U.to_ucs(m.ucs, pose[:3])
-        good.append(("orient", list(start)))
-        self._init_route(good, pose, m.ucs, s.digest)
-        self.rpy = tuple(pose[3:6])
-        self.turn_target = None
-        self._check_turn(m, pose)
+        return good
 
     def _check_turn(self, m, pose):
         if U.axis_angle_deg(pose, (0, 0, 0, *self.final_rpy)) <= .05:
@@ -429,7 +504,7 @@ class ScanGuide(Guide):
 
     def snapshot(self):
         d = super().snapshot()
-        d.update(scan=True, unreachable=self.unreachable)
+        d.update(scan=True, unreachable=self.unreachable, auto_tilt=self.auto)
         return d
 
     def _stationary(self, m):
@@ -439,13 +514,40 @@ class ScanGuide(Guide):
             raise RuntimeError("Поза изменилась. Начните скан заново")
         return pose
 
+    def _move_pose(self, m, pose, target, kind, label):
+        """Один MoveL с поворотом (наклон камеры / возврат в исходную позу), с проверкой пути."""
+        self.expected = tuple(pose)
+        self.route = [(tuple(target), min(self.MOVE_SPEED, m.limits_run["rapid"]), label)]
+        self.kind, self.step = kind, False
+        self.phase, self.label = "check", "Проверка: " + label.lower()
+
+        def ik(p, seed):
+            solution = m.arm.inverse_kin(p, seed, m._tcp())
+            if solution is None or len(solution) != 6 or not np.isfinite(solution).all():
+                raise RuntimeError(f"{label}: нет решения кинематики")
+            return solution
+
+        self.check = route_check(self.route, ik, pose, m.arm.read_joint_pose(), m.limits, m.vmax, m.space,
+                                 start_speed=self.route[0][1], step_mm=5.)
+        self.deadline = time.monotonic() + 30
+
     def _advance(self, m):
-        if self.index < len(self.stops):
-            kind, destination = self.stops[self.index]
-            pose = self._stationary(m)
-            self._prepare(m, pose, legs(U.to_ucs(self.frame, pose[:3]), destination, -1e9), kind)
-        else:
+        if self.index >= len(self.stops):
             self._finish(m)
+            return
+        kind, destination = self.stops[self.index]
+        pose = self._stationary(m)
+        if kind == "tilt":
+            self._move_pose(m, pose, self.poses[self.index], kind, f"Наклон камеры на {AUTO_TILT_DEG:g}°")
+        elif kind == "home":
+            self._move_pose(m, pose, self.home, kind, "Возврат в исходную позу")
+        elif kind == "frame0":
+            self.kind = kind
+            self.phase, self.label = "scan", "Съёмка кадра 0"
+            self.deadline = time.monotonic() + 35
+            m.surface_scan()
+        else:
+            self._prepare(m, pose, legs(U.to_ucs(self.frame, pose[:3]), destination, -1e9), kind)
 
     def _arrive(self, m):
         self._stationary(m)
@@ -458,7 +560,7 @@ class ScanGuide(Guide):
             pose = m._scan_pose()
             if U.axis_angle_deg(pose, (0, 0, 0, *self.final_rpy)) <= .05:
                 self.index += 1
-                self._finish(m)
+                self._advance(m)
                 return
             target = (*pose[:3], *self.final_rpy)
             q = m.arm.inverse_kin(target, m.arm.read_joint_pose(), m._tcp())
@@ -469,11 +571,49 @@ class ScanGuide(Guide):
             self.phase, self.label = "turning", "Поворот к ориентации фрезы"
             self.sent = time.monotonic()
             self.deadline = self.sent + 30
-        else:
-            self._finish(m)
+        else:                                     # tilt, home, back
+            self.index += 1
+            self._advance(m)
+
+    def _after_scan(self, m):
+        kind = self.stops[self.index][0]
+        reason = m.surface_notice or m.survey.error
+        if reason:
+            if kind == "frame0":
+                self._fail(m, reason)
+                return
+            raise RuntimeError(reason)
+        if kind == "frame0":
+            pose = m._scan_pose()
+            try:
+                frames = self._frames(m, pose)
+            except RuntimeError as exc:
+                self._fail(m, str(exc))
+                return
+            tail = [("back", list(U.to_ucs(m.ucs, pose[:3])))]
+            tail.append(("home", list(U.to_ucs(m.ucs, self.home[:3]))) if self.auto else
+                        ("orient", list(U.to_ucs(m.ucs, pose[:3]))))
+            if not self.auto:
+                self._check_turn(m, pose)
+            self.stops[self.index + 1:] = frames + tail
+            m.surface_rev += 1
+        self.index += 1
+        self._advance(m)
+
+    def _fail(self, m, reason):
+        """Кадр 0 не годится: никаких кадров, только назад в исходную позу (если наклоняли)."""
+        self.failed = reason
+        m.surface_notice = ""
+        self.stops[self.index + 1:] = [("home", list(U.to_ucs(m.ucs, self.home[:3])))] if self.auto else []
+        self.index += 1
+        self._advance(m)
 
     def _finish(self, m):
         m.guide = None
+        if self.failed:
+            m.surface_notice = self.failed
+            m.msg("Скан: " + self.failed + (" Рука вернулась в исходную позу." if self.auto else ""), "warn")
+            return
         m.survey.solve()
         s = m.survey
         if s.error:
@@ -485,18 +625,40 @@ class ScanGuide(Guide):
                   (f", проверка по касаниям до {r['loo']:.2f} мм" if r["loo"] is not None else "") +
                   ". Проверьте карту и примените")
 
-    def tick(self, m):
-        if self.phase != "turning":
-            return super().tick(m)
+    def _basic(self, m):
         if m.stop_requested() or not self.alive():
             raise RuntimeError("Обход прерван. Потеряна связь со страницей или нажат СТОП")
+        state = m.arm.read_state()
+        if (state.error or state.emergency_stop or getattr(state, "light_curtain_tripped", False)
+                or getattr(state, "paused", False) or not getattr(state, "enabled", True)):
+            raise RuntimeError("Контроллер не готов к движению")
         if time.monotonic() > self.deadline:
-            raise RuntimeError("Поворот не закончился за 30 с")
-        if time.monotonic() - self.sent < G.SETTLE or not m.arm.is_motion_done():
-            return
-        pose = m._scan_pose()
-        if U.axis_angle_deg(pose, (0, 0, 0, *self.final_rpy)) > .1 or math.dist(pose[:3], self.turn_target[:3]) > .5:
-            raise RuntimeError("Ориентация фрезы не восстановилась. Проверьте руку")
-        self.index += 1
-        self._finish(m)
+            raise RuntimeError("Истекло время этапа обхода")
 
+    def tick(self, m):
+        if self.phase == "turning":
+            self._basic(m)
+            if time.monotonic() - self.sent < G.SETTLE or not m.arm.is_motion_done():
+                return
+            pose = m._scan_pose()
+            if (U.axis_angle_deg(pose, (0, 0, 0, *self.final_rpy)) > .1 or
+                    math.dist(pose[:3], self.turn_target[:3]) > .5):
+                raise RuntimeError("Ориентация фрезы не восстановилась. Проверьте руку")
+            self.index += 1
+            self._advance(m)
+            return
+        if self.phase == "moving" and self.kind in ("tilt", "home"):
+            self._basic(m)
+            if time.monotonic() - self.sent < G.SETTLE or not m.arm.is_motion_done():
+                return
+            pose = m._scan_pose()
+            if math.dist(pose[:3], self.expected[:3]) > .5 or U.axis_angle_deg(pose, self.expected) > .1:
+                raise RuntimeError("Рука не дошла до позы наклона / возврата. Проверьте руку")
+            self.rpy = tuple(self.expected[3:6])
+            self.phase = "send"
+            return
+        if self.phase == "scan" and not m.scanning:
+            self._basic(m)
+            self._after_scan(m)
+            return
+        return super().tick(m)
