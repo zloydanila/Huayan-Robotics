@@ -156,7 +156,8 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
                     isinstance(v, str) and 0 < len(v) <= 120 for v in expected.values()):
                 return _err("Проверьте выбранную программу и режим")
         args = command_args(name, body)
-        if name in ("surface_setup", "surface_setup_start", "surface_plan", "surface_start", "surface_step", "surface_next") and (
+        if name in ("surface_setup", "surface_setup_start", "surface_plan", "surface_control", "surface_start", "surface_step",
+                    "surface_next", "surface_hold", "surface_release") and (
                 set(body) != ALL_COMMANDS[name] or set(args) != ALL_COMMANDS[name]):
             return _err("Неполная команда обхода поверхности")
         if name.startswith("surface_") and ("rev" not in args or set(body) != set(args)):

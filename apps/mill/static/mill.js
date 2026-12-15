@@ -954,7 +954,7 @@
   $("walk-start").onclick = function () {
     var p = state.machine.surface;
     if (!p.guide || p.guide.setup || p.guide.active || !walkVisible()) return;
-    if (window.confirm(p.mode === "scan" ?
+    if (window.confirm(p.mode === "scan" && !p.guide.control ?
         "Запустить скан? Рука проедет по кадрам на текущей высоте и с текущим наклоном, в конце вернётся в старт " +
         "и повернёт фрезу к ориентации UCS. Шпиндель выключен, вокруг руки, камеры, фрезы и проводов свободно." :
         "Запустить автоматические перемещения? Проверьте весь маршрут, в том числе вылет камеры и фрезы. " +
@@ -1027,7 +1027,11 @@
       var row = table.querySelector(".now");
       if (row) table.scrollTop = row.offsetTop - table.firstElementChild.offsetTop - 48;
     }
-    if (p.mode === "scan" && g.stops.some(function (q) { return q[0] === "frame0"; }) && !frames)
+    if (g.control)
+      $("walk-summary").textContent = "Контрольных касаний "+g.stops.length+": углы рисунка и центр. Переход на Z +"+g.clearance+
+        " мм, ожидание на +"+g.wait_z+" мм над плоскостью UCS. Подводите кнопкой «К детали», касание подтверждаете вы. " +
+        "В конце карта пройдёт через все касания.";
+    else if (p.mode === "scan" && g.stops.some(function (q) { return q[0] === "frame0"; }) && !frames)
       $("walk-summary").textContent = (g.auto_tilt ? "Рука сама наклонит камеру на 8–12° вокруг точки, куда она смотрит, " :
         "Камера уже наклонена — ") + "снимет кадр 0, по нему рассчитает кадры над траекторией фрезы, объедет их на той же высоте и " +
         (g.auto_tilt ? "вернётся в исходную позу." : "в конце повернёт фрезу к ориентации UCS.") + " Если в кадре 0 мало глубины — сразу вернётся, кадры не снимает.";
@@ -1068,6 +1072,11 @@
     b.onclick = function () { sfChoose("precise", +b.dataset.size); };
   });
   $("sf-reset").onclick = function () { var p = state.machine.surface; sfChoose(p.mode, p.size); };
+  $("sf-control").onclick = function () {
+    var p = state.machine.surface;
+    if (p.ready && !window.confirm("Применённая карта будет снята до пересчёта. Продолжить?")) return;
+    sfSend("control", {clearance:+$("walk-height").value || 20});
+  };
   $("sf-apply").onclick = function () {
     var z = state.machine.zero[2];
     if (z && !window.confirm("Заменить смещение Z " + fx(z, 3) + " мм нулём по карте? X и Y сохранятся.")) return;
@@ -1301,6 +1310,9 @@
     $("sf-touch").hidden = active || !t;
     $("sf-undo").hidden = active || !p.count;
     $("sf-apply").hidden = active || !p.applicable || p.ready;
+    $("sf-control").hidden = !scan || !!g || !(p.applicable || p.ready);
+    $("sf-control").disabled = !free;
+    $("sf-control").textContent = sr && sr.control ? "Повторить контрольные касания" : "Контрольные касания (5)";
     $("sf-done").hidden = !p.ready;
     ["scan","undo","apply"].forEach(function(cmd){ $("sf-"+cmd).disabled = !free; });
     $("sf-touch").disabled = !free || !targetOk;

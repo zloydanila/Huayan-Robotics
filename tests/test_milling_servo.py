@@ -113,3 +113,45 @@ class Servo(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class JointFilterTest(unittest.TestCase):
+    """Углы контроллера с шагом 0,001° -> модель + плавная поправка: шум уходит, путь и калибровка остаются."""
+
+    def setup(self, n=400):
+        t = np.linspace(0, 1, n)[:, None]
+        nom = np.c_[10 + 5 * t, -20 + 3 * t ** 2, 90 - 4 * t, np.sin(3 * t), 30 + t, -t]
+        off = 0.05 * np.sin(2 * np.pi * (2 * t + np.arange(6) / 6))       # калибровка контроллера, плавная
+        return nom, off, np.round(nom + off, 3)
+
+    def run_filter(self, nom, raw, chunk=37):
+        f = SV.JointFilter()
+        out = []
+        for k in range(len(raw)):
+            f.add(raw[k], nom[k])
+            if k % chunk == 0:
+                out += f.take()
+        out += f.take(final=True)
+        return f, np.array(out)
+
+    def test_removes_rounding_noise_keeps_calibration(self):
+        nom, off, raw = self.setup()
+        f, out = self.run_filter(nom, raw)
+        self.assertTrue(f.ok)
+        self.assertEqual(len(out), len(raw))
+        true = nom + off
+        self.assertLess(np.abs(out - true).max(), 0.0012)                  # не хуже округления
+        noise = lambda q: np.abs(np.diff(q - true, 2, axis=0)).max()      # noqa: E731
+        self.assertLess(noise(out), noise(raw) / 4)
+
+    def test_falls_back_to_controller_angles(self):
+        nom, off, raw = self.setup()
+        nom = nom.copy()
+        nom[200:, 3] += 30.0                                               # другая ветвь у модели
+        f, out = self.run_filter(nom, raw)
+        self.assertFalse(f.ok)
+        self.assertEqual(len(out), len(raw))
+        np.testing.assert_allclose(out[200:], raw[200:])
+        self.assertLess(np.abs(out[:200] - (nom + off)[:200]).max(), 0.0012)
+        f, out = self.run_filter([None] * len(raw), raw)
+        np.testing.assert_allclose(out, raw)

@@ -54,6 +54,7 @@ MAX_LOO = 0.5              # допуск проверки «по очереди
 MAX_SEAM = 3.0             # поправка кадра по Z больше -- кадры не сходятся
 AUTO_TILT_DEG = 12.0       # автонаклон камеры против засвета (вокруг точки, куда она смотрит)
 MANUAL_TILT_DEG = 3.0      # камера уже наклонена больше -- автонаклона нет
+CONTROL_INSET = 3.0        # контрольные касания: углы рисунка внутрь на столько, мм
 TURN_TIP_CLEAR = 15.0      # при повороте к ориентации фрезы кончик не ближе к плоскости UCS, мм
 
 
@@ -178,6 +179,44 @@ def fit_plane(pts):
     return np.array([sol[0] - sol[1] * c[0] - sol[2] * c[1], sol[1], sol[2]])
 
 
+def tps(pts, vals):
+    """Тонкая пластина через точки [(x, y)] со значениями vals: гладкая поправка, проходит ровно через них.
+    -> f(X, Y). Меньше 3 точек -- ноль."""
+    pts = np.asarray(pts, float) / 100.0             # масштаб для обусловленности
+    v = np.asarray(vals, float)
+    n = len(pts)
+    if n < 3:
+        return lambda X, Y: np.zeros(np.shape(X))
+
+    def kern(r):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(r > 0, r * r * np.log(np.maximum(r, 1e-12)), 0.0)
+    K = kern(np.hypot(*(pts[:, None, :] - pts[None, :, :]).transpose(2, 0, 1)))
+    P = np.c_[np.ones(n), pts]
+    A = np.block([[K, P], [P.T, np.zeros((3, 3))]])
+    sol = np.linalg.lstsq(A, np.r_[v, np.zeros(3)], rcond=None)[0]
+    w, a = sol[:n], sol[n:]
+
+    def f(X, Y):
+        X, Y = np.asarray(X, float) / 100.0, np.asarray(Y, float) / 100.0
+        out = a[0] + a[1] * X + a[2] * Y
+        for (px, py), wi in zip(pts, w):
+            out = out + wi * kern(np.hypot(X - px, Y - py))
+        return out
+    return f
+
+
+def surface_fix(have):
+    """Поправка карты по касаниям [(x, y, r)] (r -- карта минус касание): плоскость, а при 4 и больше
+    касаниях -- ещё гладкая пластина через остатки (карта проходит ровно через все касания). -> f(X, Y)."""
+    plane = fit_plane(have)
+    base = lambda X, Y: plane[0] + plane[1] * np.asarray(X, float) + plane[2] * np.asarray(Y, float)  # noqa: E731
+    if len(have) < 4:
+        return base
+    rest = tps([(x, y) for x, y, _ in have], [r - float(base(x, y)) for x, y, r in have])
+    return lambda X, Y: base(X, Y) + rest(X, Y)
+
+
 def fill(Z, xs, ys, path):
     """Дыры карты: гладкое заполнение по соседям. Узел без данных ближе FILL_REACH, но у траектории
     фрезы (ближе PATH_REACH) -- отказ: там угадывать нельзя. -> (Z, сколько у траектории без данных)."""
@@ -244,6 +283,7 @@ class ScanSurvey:
         self.start_pose = self.fp = None
         self.folder = None
         self.grid = self.candidate = None
+        self.control = []          # контрольные касания после скана: [x, y, z] фланца в UCS
         self.error, self.bias, self.errors, self.controls = "", 0.0, [], []
         self.result = {}
         self.missing = len(self.x) * len(self.y)
@@ -352,9 +392,9 @@ class ScanSurvey:
                 raise RuntimeError(f"Кадры расходятся по Z на {np.max(np.abs(dz)):.1f} мм. Проверьте калибровку "
                                    "камеры (hand-eye) и что рука стояла неподвижно")
             touches = []
-            for n, c in enumerate(self.corners, 1):
-                if c is None:
-                    continue
+            points = [(n, c) for n, c in enumerate(self.corners, 1) if c is not None]
+            points += [(f"К{k}", c) for k, c in enumerate(self.control, 1)]
+            for n, c in points:
                 z, dist = map_at(Z, xs, ys, c[0], c[1])
                 touches.append(dict(n=n, xy=[round(c[0], 1), round(c[1], 1)],
                                     raw=None if z is None else round(z - c[2], 3), dist=dist))
@@ -362,23 +402,29 @@ class ScanSurvey:
             if not have:
                 raise RuntimeError("Ни у одного касания UCS нет данных карты -- Z не к чему привязать. "
                                    "Касания должны попасть в кадры (не в засвет и не на кромку)")
-            plane = fit_plane([(t["xy"][0], t["xy"][1], t["raw"]) for t in have])
+            pts = [(t["xy"][0], t["xy"][1], t["raw"]) for t in have]
+            plane = fit_plane(pts)
             tilt = math.degrees(math.atan(math.hypot(plane[1], plane[2])))
+            fix = surface_fix(pts)
             for t in have:
-                others = [q for q in have if q is not t]
+                others = [p for q, p in zip(have, pts) if q is not t]
                 if len(others) >= 3:
-                    pl = fit_plane([(q["xy"][0], q["xy"][1], q["raw"]) for q in others])
-                    t["loo"] = round(t["raw"] - (pl[0] + pl[1] * t["xy"][0] + pl[2] * t["xy"][1]), 3)
+                    t["loo"] = round(t["raw"] - float(surface_fix(others)(*t["xy"])), 3)
             loo = [abs(t["loo"]) for t in have if "loo" in t]
             if len(have) < 3:
-                notes.append(f"Касаний с данными {len(have)} -- наклон карты не исправлен и не проверен")
+                notes.append(f"Касаний с данными {len(have)} -- наклон карты не исправлен и не проверен. "
+                             "Сделайте «Контрольные касания»")
             elif len(have) == 3:
-                notes.append("Касаний с данными 3 -- плоскость проходит через них, независимой проверки нет")
+                notes.append("Касаний с данными 3 -- плоскость проходит через них, независимой проверки нет. "
+                             "Сделайте «Контрольные касания»")
+            elif len(have) >= 4:
+                notes.append(f"Касаний с данными {len(have)} -- карта проходит через все; без одной касания "
+                             f"карта ошибается до {max(loo):.2f} мм")
             if loo and max(loo) > MAX_LOO:
                 raise RuntimeError(f"Карта расходится с касаниями UCS до {max(loo):.2f} мм (допуск {MAX_LOO}). "
                                    "Проверьте касания или переснимите")
             X, Y = np.meshgrid(xs, ys)
-            Zfit = Z - (plane[0] + plane[1] * X + plane[2] * Y)
+            Zfit = Z - fix(X, Y)
             cover = float(np.isfinite(self._crop(Zfit)).mean())
             filled, bad, far = fill(Zfit, xs, ys, self.path)
             filled = self._crop(filled)
@@ -390,6 +436,7 @@ class ScanSurvey:
                              "Проверьте там высоту касанием")
             self.bias, self.errors = float(plane[0]), [t.get("loo", 0.0) for t in have[1:]]
             self.result = dict(touches=touches, tilt=round(tilt, 2), shift=round(float(plane[0]), 2),
+                               control=len(self.control),
                                seams=[round(float(v), 2) for v in dz], cover=round(100 * cover, 1),
                                loo=round(max(loo), 3) if loo else None, notes=notes, folder=self.folder)
             self.preview = [[round(float(v), 3) for v in row] for row in filled]
@@ -460,8 +507,10 @@ def tilt_pose(m, pose, deg=AUTO_TILT_DEG):
         raise RuntimeError("Автонаклон: камера не смотрит на плоскость UCS или нет калибровки камеры "
                            f"({_look_diag(m, pose)}). Наклоните камеру вручную на 10-15° и снимите кадр 0")
     Ru = U.rot(*m.ucs[3:6])
+    P_ucs = U.to_ucs(m.ucs, P)
     tip = tip_flange()
     best = None
+    low, no_ik, tips = 0, 0, []
     for angle in (deg, 10.0, 8.0):
         for axis in (Ru[:, 0], Ru[:, 1]):
             for sign in (1, -1):
@@ -470,26 +519,109 @@ def tilt_pose(m, pose, deg=AUTO_TILT_DEG):
                 p = P + Rr @ (np.asarray(pose[:3], float) - P)
                 cand = (*[float(v) for v in p], *U.rpy(Rf))
                 tip_h = U.to_ucs(m.ucs, p + Rf @ tip)[2]
+                tips.append(tip_h)
                 if tip_h < TURN_TIP_CLEAR:
+                    low += 1
                     continue
                 q = m.arm.inverse_kin(cand, m.arm.read_joint_pose(), m._tcp())
                 if q is None or len(q) != 6 or not np.isfinite(q).all():
+                    no_ik += 1
                     continue
                 if best is None or tip_h > best[0]:
                     best = (tip_h, cand)
         if best is not None:
             break
     if best is None:
-        raise RuntimeError("Автонаклон недоступен: рука не дотягивается или фреза окажется близко к детали. "
-                           "Поднимите руку по Z+ или наклоните камеру вручную")
+        now_tip = U.to_ucs(m.ucs, np.asarray(pose[:3], float) + U.rot(*pose[3:6]) @ tip)[2]
+        cam = U.to_ucs(m.ucs, pose[:3])
+        raise RuntimeError(
+            f"Автонаклон недоступен: из {len(tips)} вариантов кончик ближе {TURN_TIP_CLEAR:.0f} мм к детали -- {low}, "
+            f"нет решения кинематики -- {no_ik}. Кончик сейчас {now_tip:.0f} мм над UCS, после наклона "
+            f"{min(tips):.0f}-{max(tips):.0f} мм; камера смотрит в X {P_ucs[0]:.0f}, Y {P_ucs[1]:.0f} UCS, "
+            f"фланец в X {cam[0]:.0f}, Y {cam[1]:.0f}, Z {cam[2]:.0f}. "
+            + ("Поднимите руку по Z+." if low and not no_ik else
+               "Рука на краю досягаемости: подвиньте её ближе к основанию робота или к центру детали." if no_ik and not low
+               else "Поднимите руку по Z+ и подвиньте ближе к центру детали.")
+            + " Или наклоните камеру вручную на 10-15°")
     return list(best[1])
+
+
+def control_targets(s):
+    """Контрольные касания: 4 угла рисунка (внутрь на CONTROL_INSET) и центр, там, где у карты есть данные."""
+    if getattr(s, "merged", None) is None:
+        raise RuntimeError("Сначала снимите скан камерой")
+    lo, hi = s.path.min(axis=0), s.path.max(axis=0)
+    ctr = (lo + hi) / 2
+    out = []
+    for c in ((lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1]), tuple(ctr)):
+        p = np.array(c, float)
+        p += np.sign(ctr - p) * CONTROL_INSET
+        for _ in range(12):
+            if map_at(s.merged, s.xe, s.ye, *p, reach=0)[0] is not None:
+                break
+            p += (ctr - p) * 0.15                    # засвет или дыра -- ближе к центру
+        else:
+            raise RuntimeError("У угла рисунка нет данных карты. Переснимите скан")
+        out.append([round(float(p[0]), 1), round(float(p[1]), 1)])
+    return out
+
+
+class ControlGuide(Guide):
+    """Контрольные касания после скана: 4 угла рисунка и центр. Подвод -- «держать», касание определяет
+    оператор. В конце карта пересчитывается: проходит через все касания (UCS и контрольные)."""
+
+    def __init__(self, m, clearance):
+        s = m.survey
+        if s is None or s.mode != "scan":
+            raise RuntimeError("Контрольные касания -- после скана камерой")
+        if not G.TRANSFER <= float(clearance) <= 80:
+            raise RuntimeError("Высота перехода должна быть от 20 до 80 мм")
+        pose = m._working_pose()                      # и ориентация фрезы как при касаниях UCS
+        self.clearance = float(clearance)
+        stops = [("contact", [x, y, G.WAIT_Z]) for x, y in control_targets(s)]
+        self._init_route(stops, pose, m.ucs, s.digest)
+        self.rpy = tuple(m.fixed_rpy)
+        self.touches = []
+
+    def _contact(self, m):
+        return self.stops[self.index][1][:2], .2
+
+    def _record(self, m, pose, p):
+        if abs(p[2]) > G.MAX_Z:
+            raise RuntimeError("Проверьте касание. Отклонение от плоскости UCS больше 6 мм")
+        self.touches.append([float(v) for v in p])
+
+    def _advance(self, m):
+        if self.index < len(self.stops):
+            self._travel(m, self.stops[self.index][1], "contact")
+        else:
+            self._travel(m, None, "finish")
+
+    def _arrive(self, m):
+        if self.kind != "finish":
+            return super()._arrive(m)
+        self._stationary(m)
+        s = m.survey
+        s.control, s.grid = list(self.touches), None
+        s.solve()
+        m.guide = None
+        m.surface_rev += 1
+        if s.error:
+            m.surface_notice = s.error
+            m.msg(f"Контрольные касания: {s.error}", "warn")
+        else:
+            m.msg(f"Карта пересчитана по {len(self.touches)} контрольным касаниям: без одной касания ошибка до "
+                  f"{s.result.get('loo')} мм. Проверьте и примените карту Z")
+
+    def snapshot(self):
+        return dict(super().snapshot(), control=True)
 
 
 class ScanGuide(Guide):
     """Скан камерой одним запуском. Без кадра 0: (автонаклон камеры) -> кадр 0 -> план -> кадры -> возврат
     в исходную позу. С кадром 0, снятым вручную: кадры -> возврат в старт -> поворот к ориентации фрезы."""
 
-    MOVE_SPEED = 10.0       # наклон и возврат в исходную позу, мм/с
+    MOVE_SPEED = 20.0       # наклон и возврат в исходную позу, мм/с
 
     def __init__(self, m, clearance=20):
         s = m.survey
@@ -607,7 +739,7 @@ class ScanGuide(Guide):
             q = m.arm.inverse_kin(target, m.arm.read_joint_pose(), m._tcp())
             if q is None or len(q) != 6 or not np.isfinite(q).all():
                 raise RuntimeError("Поворот к ориентации фрезы недоступен. Верните ориентацию вручную")
-            m.arm.move_to_pose(target, speed_mm_s=5., acc_mm_s2=min(50., m.limits_run["acc"]), radius_mm=0.)
+            m.arm.move_to_pose(target, speed_mm_s=10., acc_mm_s2=G.WALK_ACC, radius_mm=0.)
             self.turn_target = target
             self.phase, self.label = "turning", "Поворот к ориентации фрезы"
             self.sent = time.monotonic()
@@ -640,6 +772,11 @@ class ScanGuide(Guide):
             m.surface_rev += 1
         self.index += 1
         self._advance(m)
+
+    def _begin(self, m, pose):
+        super()._begin(m, pose)
+        from rawshan.processes.milling import surface_camera
+        surface_camera.session_begin()            # камера открыта весь скан; закроет machine после обхода
 
     def _fail(self, m, reason):
         """Кадр 0 не годится: никаких кадров, только назад в исходную позу (если наклоняли)."""

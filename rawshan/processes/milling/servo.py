@@ -247,6 +247,77 @@ def smooth_path(s, n):
     return out
 
 
+FILTER_HALF = 7          # окно поправки контроллера: 2*7+1 точек (0,15 с при 10 мс)
+FILTER_STEP_DEG = 0.005  # поправка между соседними точками скачет больше -- модель не совпала, без фильтра
+FILTER_MAX_DEG = 2.0     # поправка больше -- другая ветвь решения, без фильтра
+
+
+class JointFilter:
+    """Углы ServoEsJ без шума округления контроллера (2026-12-15).
+
+    HRIF_GetInverseKin отдаёт углы с шагом 0,001° -- на кончике E10-L это ступенька ~0,015 мм, случайная в
+    каждой точке. Через 10 мс это ~150 мм/с² дрожи (медиана), втрое больше самого движения при ускорении
+    50: рука трясётся при любых настройках. Наша модель (elfin_kinematics) считает углы точно, но без
+    калибровки контроллера. Поэтому: угол = модель + поправка (контроллер − модель), сглаженная прямой по 2*half+1
+    соседним точкам. Поправка калибровки плавная и остаётся, шум округления усредняется. Отклонение пути --
+    сотые мм. Если поправка не плавная (другая ветвь, модель не та) -- дальше идут углы контроллера как есть."""
+
+    def __init__(self, half=FILTER_HALF):
+        self.half = half
+        self.nom, self.raw, self.d = [], [], []
+        self.out = 0             # сколько точек уже отдано
+        self.ok = True
+        self.reason = ""
+
+    def add(self, q_ctrl, q_nom):
+        q_ctrl = np.asarray(q_ctrl, float)
+        self.raw.append(q_ctrl)
+        if self.ok:
+            if q_nom is None:
+                self._off("модель не нашла решения")
+            else:
+                d = q_ctrl - np.asarray(q_nom, float)
+                if not np.isfinite(d).all() or np.abs(d).max() > FILTER_MAX_DEG:
+                    self._off(f"модель расходится с контроллером на {np.abs(d).max():.2f}°")
+                elif self.d and np.abs(d - self.d[-1]).max() > FILTER_STEP_DEG:
+                    self._off("поправка контроллера не плавная")
+                else:
+                    self.nom.append(np.asarray(q_nom, float))
+                    self.d.append(d)
+
+    def _off(self, reason):
+        self.ok, self.reason = False, reason
+
+    def take(self, final=False):
+        """Готовые точки по порядку: точке нужны half следующих (в конце куска -- сколько есть)."""
+        out = []
+        while self.out < len(self.raw):
+            k = self.out
+            if self.ok and k < len(self.d):
+                if not final and k + self.half >= len(self.d):
+                    break
+                lo, hi = max(0, k - self.half), min(len(self.d), k + self.half + 1)
+                q = self.nom[k] + _local_line(np.asarray(self.d[lo:hi]), k - lo)
+            elif not self.ok or final:
+                q = self.raw[k]  # после отказа -- как есть (шаг на переходе меньше 0,001°)
+            else:
+                break
+            out.append([float(v) for v in q])
+            self.out += 1
+        return out
+
+
+def _local_line(d, at):
+    """Прямая по точкам d (M, 6) методом наименьших квадратов, значение в точке at: без смещения от наклона и
+    на краю окна (в начале и конце куска)."""
+    if len(d) < 3:
+        return d[at]
+    x = np.arange(len(d), dtype=float) - at
+    xm = x.mean()
+    b = ((x - xm)[:, None] * (d - d.mean(axis=0))).sum(axis=0) / ((x - xm) ** 2).sum()
+    return d.mean(axis=0) - b * xm
+
+
 def jump_limits(vmax):
     """Предел скорости суставов между соседними точками, град/с."""
     if vmax:

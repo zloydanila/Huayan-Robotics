@@ -175,7 +175,7 @@ class MillService:
                         if name != "run" and expected["digest"] != self.machine.ucs_targets().get("digest"):
                             raise RuntimeError("файл программы изменён, откройте его заново")
                     if name in ("run", "check", "ucs_goto", "ucs_point", "zero_xy", "zero_here", "surface_scan", "surface_touch",
-                                "surface_setup", "surface_setup_start", "surface_plan", "surface_start"):
+                                "surface_setup", "surface_setup_start", "surface_plan", "surface_control", "surface_start"):
                         self._jog_halt()
                     self.machine.command(name, **kw)
                 else:

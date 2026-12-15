@@ -37,6 +37,7 @@ from rawshan.processes.milling.guided import Guide
 from rawshan.processes.milling import scan_map as SM
 from rawshan.processes.milling.setup_walk import SetupGuide
 from rawshan.processes.milling import ucs as U, wrist
+from rawshan.hw.arm import elfin_kinematics as KIN
 
 CHECK_CALLS_PER_TICK = 400          # расчётов кинематики за такт -- не больше, и не дольше CHECK_TICK_BUDGET_S
 CHECK_TICK_BUDGET_S = 0.08           # (было 20 за такт + пауза 50 мс: ~210 в секунду, TEST_RELIEF2 -- 2,5 мин;
@@ -60,6 +61,7 @@ COMMANDS = {
     "surface_setup_start": {"rev", "owner", "kind", "size", "clearance"},
     "surface_setup": {"rev", "kind", "size", "clearance"},
     "surface_plan": {"rev", "clearance"},
+    "surface_control": {"rev", "clearance"},       # контрольные касания после скана
     "surface_start": {"rev", "owner"},
     "surface_step": {"rev", "owner", "step"},
     "surface_next": {"rev", "owner"},
@@ -203,6 +205,7 @@ class Machine:
         self.stop_requested = lambda: False
         self._speed_pct = 30
         self._ovr_pending = None
+        self._walk_ovr = False         # обход поднял override до 100% -- вернуть ползунок после
         self._store = self._load_store()
 
     # --- подключение -----------------------------------------------------------------------------------
@@ -846,6 +849,9 @@ class Machine:
     def surface_plan(self, clearance=20):
         self.guide = SM.ScanGuide(self, clearance) if self.survey.mode == "scan" else Guide(self, clearance)
 
+    def surface_control(self, clearance=20):
+        self.guide = SM.ControlGuide(self, clearance)
+
     def surface_setup_start(self, owner=None, kind="", size=None, clearance=None):
         g = self.guide
         if not isinstance(g, SetupGuide) or (kind, size, clearance) != (g.axes["kind"], g.size, g.clearance):
@@ -1373,8 +1379,30 @@ class Machine:
             what += f" ПОТОКОМ (ServoEsJ, {dt*1000:g} мс, {len(self.job['servo']['chunks'])} кусков, по расчёту {tot / 60:.1f} мин)"
         effective_pct = self._speed_pct * SV.DT_S / dt
         self.msg(f"{what}: «{self.program}», {len(cmds)} команд ({len(cmds) - n_arc} прямых, {n_arc} дуг), "
-                 f"скорость {effective_pct:g}%. СТОП -- красная кнопка. Сначала отход по +Z детали и переход "
-                 "к первой точке")
+                 f"скорость {effective_pct:g}%. Z: {self._z_source()}. СТОП -- красная кнопка. Сначала отход по +Z "
+                 "детали и переход к первой точке")
+
+    def _walk_done(self):
+        """После обхода: вернуть скорость ползунка и закрыть камеру скана (USB свободен)."""
+        if self._walk_ovr:
+            self._walk_ovr = False
+            self._ovr_pending = self._speed_pct     # применится, когда рука встанет (как после потока)
+        if not self.scanning and not (self.guide and isinstance(self.guide, SM.ScanGuide)):
+            from rawshan.processes.milling import surface_camera
+            if surface_camera.session_open() or surface_camera._session["keep"]:
+                surface_camera.session_end()
+
+    def _z_source(self):
+        """Для сообщения при запуске: по чему берётся высота поверхности."""
+        if self.surface_method == "fast":
+            return "плоскость UCS по касаниям (карта не используется)"
+        s = self.survey
+        if s is not None and s.mode == "scan":
+            r = getattr(s, "result", None) or {}
+            n = r.get("control", 0)
+            return (f"карта скана камерой, контрольных касаний {n}" if n else
+                    "карта скана камерой без контрольных касаний")
+        return "карта Z по касаниям"
 
     def pause(self):
         s = self.job
@@ -1552,7 +1580,9 @@ class Machine:
     def _servo_solve(self, s, sv, ch, n):
         """Keep a bounded lookahead and validate the actual sampled motion, including lift and resume."""
         arm = self.arm
-        if not sv["k_ik"]:
+        if not sv.get("k_raw"):
+            sv["filter"] = SV.JointFilter()
+            sv["k_raw"] = 0
             self._working_pose()
             S.verify_target(arm, dict(to=ch["poses"][0], approach="начало участка ServoEsJ"))
             sv["seed"] = list(arm.read_joint_pose())
@@ -1562,10 +1592,12 @@ class Machine:
         want = self._servo_target(sv, n)
         t_end = time.monotonic() + SV.IK_BUDGET_S
         tcp = self._tcp()
-        while sv["k_ik"] < want and time.monotonic() < t_end:
+        filt = sv["filter"]
+        want = min(n, want + filt.half)
+        while sv["k_raw"] < want and time.monotonic() < t_end:
             if self.stop_requested():
                 return
-            k = sv["k_ik"]
+            k = sv["k_raw"]
             q = arm.inverse_kin(tuple(float(v) for v in ch["poses"][k]), sv["seed"], tcp)
             line = s["cmds"][min(int(ch["cmd"][k]), len(s["cmds"]) - 1)]["line"]
             if q is None:
@@ -1586,9 +1618,21 @@ class Machine:
                 j = int(np.argmax(rate / sv["jump"]))
                 raise RuntimeError(f"поток: сустав J{j + 1} -- {rate[j]:.0f} °/с между точками (строка {line}): "
                                    "рядом сингулярность или смена решения -- не еду")
-            sv["joints"].append(list(q))
+            q_nom = None
+            if filt.ok:
+                try:
+                    q_nom = KIN.ik(tuple(float(v) for v in ch["poses"][k]), q, tcp)
+                except Exception:                         # noqa: BLE001 -- без фильтра, как раньше
+                    q_nom = None
+            filt.add(q, q_nom)
+            if not filt.ok and not sv.get("filter_note"):
+                sv["filter_note"] = filt.reason
+                self.msg(f"Поток: фильтр углов выключен ({filt.reason}) -- углы контроллера как есть", "warn")
             sv["seed"] = list(q)
-            sv["k_ik"] += 1
+            sv["k_raw"] += 1
+        ready = filt.take(final=sv["k_raw"] >= n)
+        sv["joints"].extend(ready)
+        sv["k_ik"] += len(ready)
 
     def _servo_tick(self, s: dict) -> bool:
         """Поток (servo.py): суставы -- IK контроллера на AHEAD_S вперёд, пачками в ServoEsJ; кусок за куском,
@@ -1726,7 +1770,7 @@ class Machine:
             arm.wait_until_ready()                        # ... и дождаться StandBy: следующий кусок / MoveL
             if ch["pause_k"] is not None:
                 s["asked"].discard(ch["pause_k"])
-            sv.update(ci=sv["ci"] + 1, joints=[], k_ik=0, k_push=0, started=None, prepared=None,
+            sv.update(ci=sv["ci"] + 1, joints=[], k_ik=0, k_raw=0, k_push=0, started=None, prepared=None,
                       feedback=None, ik_per_s=None, operation="ik")
             if sv["ci"] >= len(sv["chunks"]):
                 self._set_override(self._speed_pct)
@@ -1809,6 +1853,8 @@ class Machine:
             return
         if self.scanning:
             self._scan_tick()
+        if not self.guiding:
+            self._walk_done()
         if self.guiding:
             try:
                 self.guide.tick(self)

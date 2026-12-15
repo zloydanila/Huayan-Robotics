@@ -85,7 +85,7 @@ class ScanTest(unittest.TestCase):
 
     def move(self, pose, speed_mm_s, acc_mm_s2, radius_mm):
         self.assertEqual(radius_mm, 0)
-        self.assertLessEqual(speed_mm_s, 20)
+        self.assertLessEqual(speed_mm_s, 40)
         self.arm.moves.append(tuple(pose))
         self.arm.p[:] = pose
 
@@ -145,6 +145,55 @@ class ScanTest(unittest.TestCase):
         self.cmd("apply", reset_z=1)
         self.assertIs(self.m._zcorr(), s.grid)
         self.assertTrue(self.m.snapshot()["surface"]["ready"])
+
+    def test_control_touches_bend_map_through_them(self):
+        """Камера не видит прогиб листа 0,4 мм -- контрольные касания (4 угла рисунка + центр) его вносят."""
+        self.go_start()
+        s = self.run_scan()
+        self.assertEqual(s.error, "")
+
+        def true_z(x, y):                    # физическая поверхность: бугор (видит камера) + прогиб (не видит)
+            return 0.8 * np.exp(-((x - 50) ** 2 + (y - 40) ** 2) / 400) - 0.4 * (1 - ((x - 50) / 50) ** 2)
+
+        def move(pose, speed_mm_s, acc_mm_s2, radius_mm):
+            p = U.to_ucs(self.m.ucs, pose[:3])
+            p[2] = max(p[2], true_z(p[0], p[1]))                    # упёрлись в лист
+            self.arm.p[:] = (*U.from_ucs(self.m.ucs, p), *pose[3:6])
+        self.arm.move_to_pose = move
+        self.arm.stop = lambda: None
+        self.cmd("control", clearance=20)
+        g = self.m.guide
+        self.assertEqual(len(g.stops), 5)
+        np.testing.assert_allclose(g.stops[-1][1][:2], [50, 40])     # центр рисунка
+        self.cmd("start", owner=self.owner)
+        for _ in range(5):
+            self.pump_guide_until_wait()
+            g.heartbeat(self.owner)
+            self.m.command("surface_hold", rev=0, owner=self.owner, dir="z-", speed=10)
+            self.m.command("surface_release", rev=0, owner=self.owner)
+            g.sent -= 1
+            self.m.tick()
+            g.stopped_at = getattr(g, "stopped_at", 0) - 1
+            self.m.tick()
+            self.assertEqual(g.phase, "wait")
+            self.cmd("next", owner=self.owner)
+        self.pump_guide()
+        self.assertEqual(s.error, "", s.error)
+        self.assertEqual(s.result["control"], 5)
+        self.assertIsNone(s.grid)
+        for x, y in g.stops and [q[1][:2] for q in g.stops]:
+            self.assertAlmostEqual(s.candidate(x, y), true_z(x, y), delta=0.03)
+        self.assertAlmostEqual(s.candidate(25, 60), true_z(25, 60), delta=0.12)   # между касаниями
+        self.assertTrue(any("проходит через все" in n for n in s.result["notes"]))
+
+    def pump_guide_until_wait(self):
+        for _ in range(3000):
+            g = self.m.guide
+            if g.phase == "wait":
+                return
+            g.heartbeat(self.owner)
+            self.m.tick()
+        self.fail(self.m.snapshot()["surface"])
 
     def test_tilted_camera_returns_to_cutter_orientation(self):
         self.go_start(rpy=(0, 78, 0))                               # 12° против засвета
@@ -211,6 +260,12 @@ class ScanTest(unittest.TestCase):
         self.assertIsNotNone(self.m.survey.candidate)
         self.m._working_pose()
 
+    def test_auto_tilt_refusal_says_why(self):
+        self.arm.inverse_kin = lambda *a, **k: None
+        with self.assertRaises(RuntimeError) as e:
+            self.auto_scan(lambda ucs, pose, cancel: FakeShot(*U.to_ucs(ucs, pose[:3])[:2]))
+        self.assertIn("нет решения кинематики -- 12", str(e.exception))
+
     def test_auto_tilt_bad_frame0_goes_home_without_frames(self):
         def cap(ucs, pose, cancel):
             dark = FakeShot(50, 40)
@@ -256,3 +311,39 @@ class J6AdviceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CameraSessionTest(unittest.TestCase):
+    """Скан: камера открывается один раз (прогрев 3 с), дальше кадры -- только сброс снятого на ходу."""
+
+    def test_one_open_per_scan(self):
+        opened, closed, warm = [], [], []
+
+        class Ctx:
+            def __exit__(self, *a):
+                closed.append(1)
+        cam = SimpleNamespace(intrinsics=SimpleNamespace(width=4, height=2, fx=1., fy=1., cx=2., cy=1.))
+
+        def fake_open():
+            opened.append(1)
+            return Ctx(), cam
+
+        def fake_average(c, cancel, frames=24, warmup=3.0, stats=None):
+            warm.append(warmup)
+            d = np.full((2, 4), 250.0, np.float32)
+            return d, d
+        cancel = SimpleNamespace(is_set=lambda: False)
+        with patch.object(surface_camera, "_open_camera", side_effect=fake_open), \
+                patch.object(surface_camera, "average", side_effect=fake_average), \
+                patch.object(surface_camera, "_preview", return_value=b""), \
+                patch.dict("sys.modules", {"pyorbbecsdk": SimpleNamespace(),
+                                           "rawshan.hw.camera.ferret_camera": SimpleNamespace()}):
+            surface_camera.session_begin()
+            for _ in range(3):
+                surface_camera.capture(None, None, cancel, raw=True)
+            self.assertEqual((len(opened), len(closed)), (1, 0))
+            self.assertEqual(warm, [3.0, surface_camera.REWARM_S, surface_camera.REWARM_S])
+            surface_camera.session_end()
+            self.assertEqual(len(closed), 1)
+            surface_camera.capture(None, None, cancel, raw=True)       # вне скана -- открыл и закрыл
+            self.assertEqual((len(opened), len(closed)), (2, 2))

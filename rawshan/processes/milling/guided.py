@@ -18,6 +18,9 @@ POSE_TOL = .2
 HOLD_SPEEDS = (2., 10., 30.)   # мм/с, «держать» в панели обхода
 HOLD_WATCHDOG = .35            # нет повтора от страницы столько -- стоп
 HOLD_ACC = 300.                # торможение: на 30 мм/с ~1,5 мм, на 2 мм/с -- сотые
+WALK_ACC = 300.                # переезды обходов: своё ускорение, не из панели резки (там 50 -- для фрезы)
+WALK_TRAVEL = 40.              # переход над деталью на высоте перехода, мм/с
+WALK_Z = 20.                   # отход и опускание до высоты ожидания, мм/с
 
 
 def _frames(survey, low, high, clearance):
@@ -92,13 +95,13 @@ def legs(start, destination, clearance):
     top = max(z, clearance, destination[2] if destination else clearance)
     route = []
     if top-z > .001:
-        route.append(("Отход по +Z детали", [x, y, top], 10.))
+        route.append(("Отход по +Z детали", [x, y, top], WALK_Z))
     if destination:
         a, b, h = destination
         if math.hypot(a-x, b-y) > .001:
-            route.append(("Переход над деталью", [a, b, top], 20.))
+            route.append(("Переход над деталью", [a, b, top], WALK_TRAVEL))
         if top-h > .001:
-            route.append(("Позиционирование по Z", [a, b, h], 10.))
+            route.append(("Позиционирование по Z", [a, b, h], WALK_Z))
     return route
 
 
@@ -157,6 +160,9 @@ class Guide:
         pose = self._stationary(m)
         wrist.require_start(m.arm.read_joint_pose(), m.limits, guided=True)
         self._begin(m, pose)
+        # Обход едет на 100% скорости контроллера: ползунок -- для резки. После обхода machine.tick вернёт его.
+        if m._speed_pct != 100 and m._set_override(100, quiet=True):
+            m._walk_ovr = True
         self.last_seen = time.monotonic()
         self.owner = owner
         self.phase, self.label = "armed", "Ожидаю связь с панелью"
@@ -193,7 +199,7 @@ class Guide:
         self.route = [((*U.from_ucs(self.frame, xyz), *pose[3:6]),
                        min(speed, m.lin_vmax, m.limits_run["rapid"]), name)
                       for name, xyz, speed in legs_to_check]
-        if any(not np.isfinite(p).all() or not 0 < speed <= 20 for p, speed, _ in self.route):
+        if any(not np.isfinite(p).all() or not 0 < speed <= WALK_TRAVEL for p, speed, _ in self.route):
             raise RuntimeError("Некорректный маршрут")
         self.kind = kind
         self.step = manual_step
@@ -273,7 +279,7 @@ class Guide:
             raise RuntimeError("Подвод недоступен. Нет решения кинематики")
         v = min(speed, m.lin_vmax, m.limits_run["rapid"])
         try:
-            m.arm.move_to_pose(dest, speed_mm_s=v, acc_mm_s2=min(HOLD_ACC, m.limits_run["acc"]), radius_mm=0.)
+            m.arm.move_to_pose(dest, speed_mm_s=v, acc_mm_s2=HOLD_ACC, radius_mm=0.)
         except RuntimeError as e:
             # 20018 -- ещё тормозит после прошлого отпускания, 49606 -- ещё едет: следующий повтор пройдёт
             if "code=20018" in str(e) or "code=49606" in str(e):
@@ -375,11 +381,12 @@ class Guide:
         actual = self._stationary(m)
         if not self.alive() or m.stop_requested():
             raise RuntimeError("Переход отменён")
-        m.arm.move_to_pose(dest, speed_mm_s=speed, acc_mm_s2=min(100., m.limits_run["acc"]), radius_mm=0.)
+        m.arm.move_to_pose(dest, speed_mm_s=speed, acc_mm_s2=WALK_ACC, radius_mm=0.)
         # A concurrent STOP can race the controller's blocking MoveL call.
         if m.stop_requested() or not self.alive():
             raise RuntimeError("Обход прерван при отправке движения")
         self.sent = time.monotonic()
-        self.deadline = self.sent + 5. + math.dist(dest[:3], actual[:3])/speed * 100/max(1, m._speed_pct) * 2
+        pct = 100 if getattr(m, "_walk_ovr", False) else m._speed_pct
+        self.deadline = self.sent + 5. + math.dist(dest[:3], actual[:3])/speed * 100/max(1, pct) * 2
         self.tol = .04 if self.step else POSE_TOL
         self.expected, self.phase = dest, "moving"

@@ -196,6 +196,50 @@ def _preview(depth, ir):
     return jpeg.tobytes()
 
 
+import threading
+
+REWARM_S = 0.5      # камера уже открыта (скан): только сбросить кадры, снятые на ходу
+_session = dict(keep=False, ctx=None, cam=None)
+_session_lock = threading.Lock()
+
+
+def session_begin():
+    """Скан: камера остаётся открытой между кадрами (открытие + прогрев 3 с -- на первом кадре)."""
+    with _session_lock:
+        _session["keep"] = True
+
+
+def session_end():
+    """Закрыть камеру скана (USB свободен для других программ)."""
+    with _session_lock:
+        _session["keep"] = False
+        _close()
+
+
+def session_open():
+    return _session["cam"] is not None
+
+
+def _close():
+    ctx, _session["ctx"], _session["cam"] = _session["ctx"], None, None
+    if ctx is not None:
+        try:
+            ctx.__exit__(None, None, None)
+        except Exception:      # noqa: BLE001 -- закрытие не должно ронять скан
+            pass
+
+
+def _open_camera():
+    from pyorbbecsdk import OBDepthPrecisionLevel
+    from rawshan.hw.camera.ferret_camera import FerretCamera
+    try:
+        camera = FerretCamera(surface_only=True, enable_imu=False,
+                              depth_precision=OBDepthPrecisionLevel.ZERO_POINT_ZERO_FIVE_MM)
+        return camera, camera.__enter__()
+    except Exception as exc:
+        raise RuntimeError(f"Не удалось открыть потоки Ferret (ИК + глубина). {exc}") from exc
+
+
 def capture(ucs, pose, cancel, *, raw=False):
     from rawshan.hw.camera.depth_pattern import apply_pattern
     transform = np.eye(4)
@@ -206,20 +250,30 @@ def capture(ucs, pose, cancel, *, raw=False):
         except (RuntimeError, ValueError, OSError, KeyError, TypeError, ImportError) as exc:
             raise CalibrationError(str(exc)) from exc
     try:
-        from pyorbbecsdk import OBDepthPrecisionLevel
-        from rawshan.hw.camera.ferret_camera import FerretCamera
+        import pyorbbecsdk  # noqa: F401
+        import rawshan.hw.camera.ferret_camera  # noqa: F401
     except ImportError as e:
         raise RuntimeError(f"Не установлен драйвер камеры или зависимость Ferret ({e})") from e
     stats = {}
     if cancel.is_set():
         raise RuntimeError("Съёмка отменена")
-    try:
-        camera = FerretCamera(surface_only=True, enable_imu=False,
-                              depth_precision=OBDepthPrecisionLevel.ZERO_POINT_ZERO_FIVE_MM)
-    except Exception as exc:
-        raise RuntimeError(f"Не удалось открыть потоки Ferret (ИК + глубина). {exc}") from exc
-    with camera as cam:
-        depth, ir = average(cam, cancel, stats=stats)
-        intr = cam.intrinsics
+    with _session_lock:
+        if _session["keep"]:
+            fresh = _session["cam"] is None
+            if fresh:
+                _session["ctx"], _session["cam"] = _open_camera()
+            try:
+                depth, ir = average(_session["cam"], cancel, warmup=3.0 if fresh else REWARM_S, stats=stats)
+                intr = _session["cam"].intrinsics
+            except Exception:
+                _close()               # следующий кадр откроет камеру заново
+                raise
+        else:
+            ctx, cam = _open_camera()
+            try:
+                depth, ir = average(cam, cancel, stats=stats)
+                intr = cam.intrinsics
+            finally:
+                ctx.__exit__(None, None, None)
     depth = apply_pattern(depth)
     return Shot(depth, intr, transform, _preview(depth, ir), **stats)

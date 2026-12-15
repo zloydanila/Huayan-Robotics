@@ -27,7 +27,7 @@ class GuidedTest(unittest.TestCase):
 
     def move(self, pose, speed_mm_s, acc_mm_s2, radius_mm):
         self.assertEqual(radius_mm, 0)
-        self.assertLessEqual(speed_mm_s, 20)
+        self.assertLessEqual(speed_mm_s, 40)
         self.arm.moves.append(tuple(pose))
         self.arm.p[:] = pose
 
