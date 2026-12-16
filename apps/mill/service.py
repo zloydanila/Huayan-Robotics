@@ -10,6 +10,8 @@ import time
 
 import numpy as np
 
+from apps.mill.stock_capture import StockCapture
+
 from rawshan.core import paths
 from rawshan.hw.arm.elfin_arm import ElfinArm, ElfinError
 from rawshan.processes.milling import ucs as U, tuning
@@ -32,13 +34,13 @@ ORIENT_FIX_TRIES = 10
 JOG_DIRS = {"x+": (0, 1), "x-": (0, -1), "y+": (1, 1), "y-": (1, -1), "z+": (2, 1), "z-": (2, -1)}
 # команды самого сервиса (не станка): имя -> аргументы (сервер пропускает только их)
 SERVICE_COMMANDS = {"tune": {"period_ms"}, "use_tuning": {"period_ms", "profile", "token"},
-                    "connect": set(), "disconnect": set(),
+                    "connect": set(), "disconnect": set(), "stock_capture": set(),
                     "jog": {"dir", "speed", "frame"},         # frame 0 -- оси базы, 1 -- оси детали (UCS)
                     "jog_step": {"dir", "dist", "speed", "frame"},
                     "jog_stop": set()}
 # Два одинаковых запроса, пока первый ещё в очереди/обработке, не являются
 # подтверждением дальнего хода. К «держать» это не относится: там идёт поток.
-SINGLE_COMMANDS = {"run", "check", "ucs_goto", "resume", "pause", "ucs_point"}
+SINGLE_COMMANDS = {"run", "check", "ucs_goto", "resume", "pause", "ucs_point", "stock_capture"}
 
 
 class MillService:
@@ -50,6 +52,7 @@ class MillService:
         self.machine = Machine(None, self.msg, store_file or paths.calib_file("milling.json"))
         self.machine.trace_root = os.path.join(paths.MILLING_DIR, "telemetry")
         self.machine.recent_messages = lambda: list(self.messages)
+        self.stock = StockCapture()
         self._cmds = queue.Queue()
         self._generation = 0
         self._command_lock = threading.Lock()
@@ -135,6 +138,8 @@ class MillService:
                     self.msg(f"Внутренняя ошибка: {e}", "error")
                     if self.machine.guiding or self.machine.job is not None:   # программа не идёт дальше на сломанном такте
                         self._stop_after_error("внутренняя ошибка")
+            if self.stock.busy:
+                self.stock.poll(self.machine)
             self._update_snapshot()
             # IK already consumes a bounded time slice. Do not sleep another 50 ms with work pending.
             time.sleep(CHECK_TICK_S if self.machine.calculation_pending else TICK_S)
@@ -209,7 +214,10 @@ class MillService:
             try:
                 if generation != self._generation and name != "disconnect":
                     continue
+                if self.stock.busy and name not in ("stop", "disconnect", "jog_stop"):
+                    raise RuntimeError("Дождитесь распознавания заготовки или нажмите СТОП")
                 if name == "stop":
+                    self.stock.cancel()
                     self._jog_until = 0.0
                     self._orient_fix = False
                     self.machine.stop()
@@ -217,6 +225,10 @@ class MillService:
                     self._connect()
                 elif name == "disconnect":
                     self._disconnect()
+                elif name == "stock_capture":
+                    if self._jog_until or self._orient_fix or self._stopping.is_set():
+                        raise RuntimeError("Дождитесь полной остановки руки")
+                    self.stock.start(self.machine)
                 elif name in ("jog", "jog_step", "jog_stop"):
                     getattr(self, "_" + name)(**kw)
                 elif name in ("tune", "use_tuning"):
@@ -241,7 +253,8 @@ class MillService:
                         if name != "run" and expected["digest"] != self.machine.ucs_targets().get("digest"):
                             raise RuntimeError("файл программы изменён, откройте его заново")
                     if name in ("run", "check", "ucs_goto", "ucs_point", "zero_xy", "zero_here", "surface_scan", "surface_touch",
-                                "surface_setup", "surface_setup_start", "surface_plan", "surface_control", "surface_adaptive", "surface_start"):
+                                "surface_setup", "surface_setup_start", "surface_plan", "surface_control", "surface_start",
+                                "surface_adaptive", "surface_rescan", "surface_verify"):
                         self._jog_halt()
                     self.machine.command(name, **kw)
                 else:
@@ -257,6 +270,8 @@ class MillService:
                     continue
                 if name.startswith("surface_"):
                     self.machine.surface_notice = str(e)
+                if name == "stock_capture" and not self.stock.busy:
+                    self.stock.reject(str(e))
                 self.msg(f"«{name}» не выполнена: {e}", "warn")
             except Exception:
                 log.exception("Command failed: %s", name)
@@ -420,6 +435,7 @@ class MillService:
             self._disconnect(keep_status=True)
 
     def _disconnect(self, keep_status=False):
+        self.stock.cancel()
         if self.arm is not None:
             try:
                 self.arm.stop()
@@ -450,6 +466,6 @@ class MillService:
 
     def _update_snapshot(self):
         snap = dict(tuning=self._current_trial(), status=self.status, host=self.host, messages=list(self.messages)[-30:],
-                    jogging=bool(self._jog_until), machine=self.machine.snapshot())
+                    jogging=bool(self._jog_until), machine=self.machine.snapshot(), stock=self.stock.status)
         with self._lock:
             self._snapshot = snap

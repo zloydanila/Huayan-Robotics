@@ -11,10 +11,10 @@ from rawshan.processes.milling import guided, scan_map, surface_camera, ucs as U
 from rawshan.station.sim.arm import SimArm
 
 
-SCENES = ("reference", "foam", "wave", "bow", "seam", "flat", "pit", "hole", "bad_calibration")
+SCENES = ("reference", "foam", "foam_gap", "wave", "bow", "seam", "flat", "pit", "hole", "bad_calibration")
 
 
-def scan_and_touch(m, clock, tmp, log, *, scene="reference", adaptive=0, seed=16):
+def scan_and_touch(m, clock, tmp, log, *, scene="reference", adaptive=0, seed=16, verify=0):
     """Run panel commands against a surface with known twist and a smooth 0.6 mm bump."""
     if scene not in SCENES:
         raise ValueError(scene)
@@ -85,6 +85,10 @@ def scan_and_touch(m, clock, tmp, log, *, scene="reference", adaptive=0, seed=16
             depth = np.round(depth*20)/20
             depth[rng.random(depth.shape) < .001] += 3
             depth[rng.random(depth.shape) < .08 + .04*radial] = 0
+            # Same fixture as foam, but a temporary loss of depth until a real
+            # supplementary tour starts. A permanent hole remains a refusal case.
+            if scene == "foam_gap" and not s.extra_rounds:
+                depth[(x-center[0])**2 + (y-center[1])**2 < 15**2] = 0
             if scene == "hole":
                 depth[(x-center[0])**2 + (y-center[1])**2 < 48**2] = 0
             transform = transform.copy()
@@ -106,31 +110,9 @@ def scan_and_touch(m, clock, tmp, log, *, scene="reference", adaptive=0, seed=16
             tick()
         raise RuntimeError("Обход превысил время симуляции")
 
-    # The simulated operator places the camera over the drawing before starting the survey.
-    rpy = s.cut_rpy
-    base = (*U.from_ucs(m.ucs, (*center, 130.)), *rpy)
-    t = surface_camera.transform_for(m.ucs, base, cal)
-    o, axis = t[:3, 3] - s.offset, t[:3, 2]
-    look = (o - axis * o[2] / axis[2])[:2]
-    xy = center + (center - look)
-    arm.p[:] = (*U.from_ucs(m.ucs, (*xy, 130.)), *rpy)
-    arm.q = list(arm.inverse_kin(arm.p, arm.q))
-    with patch.object(scan_map, "OUT", tmp), patch.object(guided, "time", clock), \
-            patch.object(scan_map, "time", clock), patch.object(surface_camera, "capture", capture):
-        tick()
-        cmd("plan", clearance=20)
+    def contacts(count, kind):
         cmd("start", owner=owner)
-        walk()
-        tick()
-        if not s.can_control or m.guide:
-            raise RuntimeError(m.surface_notice or s.error or "Скан не завершён")
-        log(f"СИМ Ferret, кадров {s.views}. {s.error or 'Обход завершён'}")
-        if adaptive:
-            cmd("adaptive", clearance=20, count=adaptive)
-        else:
-            cmd("control", clearance=20)
-        cmd("start", owner=owner)
-        for k in range(adaptive or 5):
+        for k in range(count):
             walk()
             if not m.guide or m.guide.index != k:
                 raise RuntimeError(m.surface_notice or "Нет ожидания контрольной точки")
@@ -152,15 +134,64 @@ def scan_and_touch(m, clock, tmp, log, *, scene="reference", adaptive=0, seed=16
             m.tick()
             walk()
             cmd("next", owner=owner)
-            log(f"СИМ касание {k+1}/{adaptive or 5}, X {x:.2f} Y {y:.2f} Z {height:.3f}")
+            log(f"СИМ {kind} {k+1}/{count}, X {x:.2f} Y {y:.2f} Z {height:.3f}")
         walk()
+
+    # The simulated operator places the camera over the drawing before starting the survey.
+    rpy = s.cut_rpy
+    base = (*U.from_ucs(m.ucs, (*center, 130.)), *rpy)
+    t = surface_camera.transform_for(m.ucs, base, cal)
+    o, axis = t[:3, 3] - s.offset, t[:3, 2]
+    look = (o - axis * o[2] / axis[2])[:2]
+    xy = center + (center - look)
+    arm.p[:] = (*U.from_ucs(m.ucs, (*xy, 130.)), *rpy)
+    arm.q = list(arm.inverse_kin(arm.p, arm.q))
+    with patch.object(scan_map, "OUT", tmp), patch.object(guided, "time", clock), \
+            patch.object(scan_map, "time", clock), patch.object(surface_camera, "capture", capture):
+        tick()
+        cmd("plan", clearance=20)
+        cmd("start", owner=owner)
+        walk()
+        tick()
+        first_views = s.views
+        first_quality = dict(s.quality)
+        # Each rescan must be offered by the planner. Never bypass a blocked map.
+        while s.quality["can_rescan"] and not m.guide:
+            before = s.views
+            cmd("rescan", clearance=20)
+            cmd("start", owner=owner)
+            walk()
+            tick()
+            if s.views <= before:
+                raise RuntimeError(m.surface_notice or s.error or "Нет кадров досъёмки")
+            log(f"СИМ досъёмка, добавлено {s.views - before} кадров")
+        if not s.can_control or m.guide:
+            raise RuntimeError(m.surface_notice or s.error or "Скан не завершён")
+        log(f"СИМ Ferret, кадров {s.views}. {s.error or 'Обход завершён'}")
+        if adaptive:
+            cmd("adaptive", clearance=20, count=adaptive)
+        else:
+            cmd("control", clearance=20)
+        contacts(adaptive or 5, "касание")
         if s.error or len(s.control) != (adaptive or 5):
             raise RuntimeError(m.surface_notice or s.error or "Не завершены касания")
+        if verify:
+            fitted = tuple(map(tuple, s.control))
+            cmd("verify", clearance=20, count=verify)
+            contacts(verify, "независимое касание")
+            if s.error or not s.verification or not s.verification["passed"] or m.guide:
+                raise RuntimeError(s.error or m.surface_notice or "Контроль высоты не завершён")
+            if tuple(map(tuple, s.control)) != fitted:
+                raise AssertionError("Проверочные точки изменили набор касаний подгонки")
         cmd("apply", reset_z=1)
         errors = np.array([s.grid(x, y) for x, y in s.path]) - actual(*s.path.T)
         result = dict(frames=s.views, controls=len(s.control), coverage=s.result["cover"],
                       loo=s.result["loo"], path_samples=len(errors),
                       max_z_error=float(abs(errors).max()), rms_z_error=float(np.mean(errors**2)**.5))
+        result.update(initial_frames=first_views, extra_frames=s.views-first_views,
+                      initial_missing=first_quality["weak"], missing=s.quality["weak"],
+                      path_nodes=s.quality["path_nodes"], measured=s.quality["measured"],
+                      edge_missing=s.quality["edge_missing"], verification=s.verification)
         if adaptive or scene != "reference":
             result.update(scene=scene, seed=seed, contacts=s.control, adaptive=adaptive,
                           p95_z_error=float(np.percentile(abs(errors),95)))

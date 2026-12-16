@@ -2,11 +2,16 @@
 
 ## Получить рабочую ветку
 
-Для [версии фрезеровки с обновлённым ServoEsJ](../experiments/milling/README.md) в командах ниже
-замените имя ветки `claude/rawshan-dev` на `codex/mill-scan-z-motion`. Она основана на
-`mill-camera-scan`. В копии с `--single-branch` для получения этой ветки используйте
-`git fetch origin refs/heads/codex/mill-scan-z-motion:refs/remotes/origin/codex/mill-scan-z-motion`.
-Имя локальной папки можно выбрать отдельно.
+Для [объединённой фрезеровки](milling_integration.md) используйте отдельную ветку `codex/mill-integration`.
+Следующие команды не меняют существующую копию проекта. Выберите имя новой папки.
+
+```powershell
+git clone --branch codex/mill-integration --single-branch https://github.com/zloydanila/Huayan-Robotics.git mill-integration
+cd mill-integration
+```
+
+После подготовки окружения откройте [автономную панель](milling_prep.md#открыть-без-оборудования).
+Ниже приведён отдельный вариант для общей ветки `claude/rawshan-dev`.
 
 На Windows установите Git и Python 3.12 x64. В PowerShell для новой папки выполните
 
@@ -47,6 +52,10 @@ git pull --ff-only origin claude/rawshan-dev
 Проверка занятых портов действует на этом ПК и не учитывает другие компьютеры.
 
 ## 1. Фрезеровка
+
+В ветках `codex/mill-integration` и `codex/mill-smart-prep` доступна [автономная подготовка](milling_prep.md#открыть-без-оборудования).
+Используйте `python apps/mill/server.py --offline --port 8110` в окружении проекта
+и [страницу подготовки](http://127.0.0.1:8110/mill/#prep). Обычные ярлыки Mill запускают рабочую панель с доступом к оборудованию.
 
 1. Сверьтесь с [чек-листом выезда, раздел 6](robot_test_checklist.md).
    Начните с короткой программы и выключенного шпинделя. До первого касания

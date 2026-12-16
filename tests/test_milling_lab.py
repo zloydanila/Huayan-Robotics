@@ -15,8 +15,8 @@ from experiments.milling.trace_report import report
 from rawshan.processes.milling import tuning
 from rawshan.hw.arm.elfin_arm import ElfinArm
 
-STATE = dict(points=[[672, 266, 885], [667, 58, 885], [664, 266, 1180], [658, 58, 1180]],
-             live=dict(flange=[0, 0, 0, 92, -.52, 178]), limits=dict(rapid=150), speed_pct=100)
+STATE = json.loads((Path(__file__).resolve().parents[1] / "experiments" / "milling" / "wall_sim.json")
+                   .read_text(encoding="utf-8"))
 
 
 class Lab(unittest.TestCase):

@@ -17,6 +17,8 @@
 | Панель станции, API | [Веб-панель](apps/web/README.md) | `apps/web/`, `rawshan/station/service.py` |
 | Покраска, карта слоя, движение | [Модель](rawshan/processes/paint/README.md) · [Интерфейс](docs/simulation.md#покраска-3d) | `apps/web/paint/`, `experiments/paint/`, `rawshan/processes/paint/` |
 | Скан детали, стол, качество сетки | [Скан объекта](docs/object_scan.md) | `rawshan/scan/object/` |
+| Объединение подготовки и лаборатории, полный цикл А4 | [Прогоны, ограничения и команды](docs/milling_integration.md) | `experiments/milling/{scan_cycle_sim,servo_cycle_sim}.py`, `tests/test_milling_integration.py` |
+| Подготовка фрезеровки, Ferret и проверка Z | [Панель без оборудования и карта кода](docs/milling_prep.md) · [G-code](docs/milling_optimize.md) · [Контур](docs/milling_stock.md) · [Досъёмка](docs/milling_rescan.md) | `apps/mill/static/prep.js`, `apps/mill/stock_capture.py`, `rawshan/processes/milling/{optimize,stock,scan_quality,scan_map}.py` |
 | Фрезеровка, UCS, G-code | [Подход](rawshan/processes/milling/README.md) · [Карта Z](docs/milling_surface.md) | `apps/mill/` (8100), `rawshan/processes/milling/` |
 | Журналы, подбор ServoEsJ, адаптивные касания, сравнение А4 | [Результаты и команды](docs/milling_lab.md) | `rawshan/processes/milling/{telemetry,tuning,scan_map}.py`, `rawshan/station/journal.py`, `experiments/milling/trace_report.py`, `tests/test_milling_lab.py` |
 | ServoEsJ, тряска, скан и пять касаний | [Цикл в модели](rawshan/processes/milling/README.md#герб-а4-со-сканом-и-пятью-касаниями) · [Скан камерой](docs/milling_surface.md#скан-камерой) | `rawshan/processes/milling/{servo,scan_map,guided,machine}.py`, `experiments/milling/{servo_cycle_sim,scan_cycle_sim}.py`, `tests/test_milling_{cycle,scan,servo}.py` |
@@ -27,11 +29,11 @@
 | Проверки | [Тесты по задаче](tests/README.md) · [Запуск Mac](docs/mac.md) · [Выезд](docs/robot_test_checklist.md) | `tests/`, `rawshan/station/sim/` |
 
 - Общайся по-русски. Рабочая ветка проекта на GitHub — `claude/rawshan-dev`.
-  Для фрезеровки исходная ветка — `mill-camera-scan`.
+  Для совместной проверки подготовки и лаборатории фрезеровки — `codex/mill-integration`. База `mill-camera-scan` вошла в `claude/rawshan-dev` на `86ca58d2`.
   Проверяй фактические ветку и адрес перед отправкой. В `master` без прямой просьбы не сливай.
 - По умолчанию работай в симуляторе. На Mac для покраски есть `./Paint-sim.command`.
   На экране покраски есть переход к симуляции слоя штукатурки. Для скана стены используй `python apps/web/server.py --sim wall` в окружении проекта.
-  Сервер без `--sim` работает с оборудованием. Для испытаний на роботе нужно явное поручение.
+  Для панели фрезеровщика без оборудования — `python apps/mill/server.py --offline --port 8110`. Штатная панель без `--offline` и общая станция без `--sim` работают с оборудованием. Для испытаний на роботе нужно явное поручение.
 - Python 3.12. Windows использует включённую в Git `.venv` с патчами Ferret, Mac использует
   локальную `.venv-mac`. Не перезаписывай калибровки и сканы. В связанном worktree
   поставь путь текущего репозитория первым в `PYTHONPATH`.

@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -25,14 +26,21 @@ def _wall_hw():
 
 
 class Arm(unittest.TestCase):
-    def test_armed_output_switches_that_far_before_the_end_of_the_move(self):
+    @patch("rawshan.station.sim.arm.time")
+    def test_armed_output_switches_that_far_before_the_end_of_the_move(self, clock):
+        # A scheduler pause of 15 ms at 400 mm/s consumes the entire 6 mm tolerance.
+        # Advance only this simulated arm, in the intended 2 ms increments.
+        clock.monotonic.return_value = 0.0
         arm = SimArm()
         arm.move_to_pose([200.0, 0.0, 0.0, 0.0, 0.0, 0.0], speed_mm_s=400.0)
         arm.box_do_before_target(1, True, 50.0)
         self.assertFalse(arm.read_box_do(1))
-        while arm.target is not None:
+        for tick in range(1, 501):
+            clock.monotonic.return_value = tick * 0.002
             arm.physics()
-            time.sleep(0.002)
+            if arm.target is None:
+                break
+        self.assertIsNone(arm.target)
         fired = [e for e in arm.io_log if e[1] == "fired"]
         self.assertEqual(len(fired), 1)
         self.assertTrue(arm.read_box_do(1))

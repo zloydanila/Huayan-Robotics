@@ -182,12 +182,18 @@ class PaintOnStation(unittest.TestCase):
         self.assertEqual(self.paint()["settings"], before["settings"])
 
     def test_run_needs_plan_and_check(self):
-        self.cmd("paint_run", air=1)
-        self.assertIn("Траектория", self.msgs())
+        def expect_refusal(step):
+            # The worker publishes its snapshot asynchronously. The plan itself
+            # also mentions «Проверить», so match the actual command refusal.
+            self.svc.command("paint_run", air=1)
+            refusal = f"Команда «paint_run» не выполнена: сначала «{step}»"
+            self.assertTrue(fakes.wait_for(lambda: refusal in self.msgs(), 5, self.svc), self.msgs())
+            self.assertIsNone(self.svc.snapshot().get("scan"))
+
+        expect_refusal("Траектория")
         self.cmd("paint_plan")
         self.assertTrue(fakes.wait_for(lambda: self.paint()["plan"] is not None, 60, self.svc), self.msgs())
-        self.cmd("paint_run", air=1)
-        self.assertIn("Проверить", self.msgs())
+        expect_refusal("Проверить")
 
     def test_air_run_never_opens_the_valve(self):
         self.plan_and_check(away=30.0)

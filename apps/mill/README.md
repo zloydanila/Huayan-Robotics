@@ -1,10 +1,22 @@
-# Отдельный фрезеровщик · 8100
+# Отдельный фрезеровщик
+
+[Проверка объединённой панели на гербе А4](../../docs/milling_integration.md) охватывает подготовку, досъёмку, контроль точности Z, ServoEsJ и просмотр результата в 3D.
+
+[Автономная подготовка и примеры](../../docs/milling_prep.md) · [UCS и команда запуска](../../rawshan/processes/milling/README.md) · [Поверхность Z](../../docs/milling_surface.md)
 
 [Подбор ServoEsJ, адаптивные касания и журнал](../../docs/milling_lab.md#панель-фрезеровщика). Команда `tune` рассчитывает варианты в фоне, `use_tuning` проверяет токен и сбрасывает проверку пути. `surface_adaptive` принимает 5, 7 или 2 для дополнения пяти. Последний завершённый архив доступен через `GET /mill/api/trace/{id}.zip`.
 
 [Карта проекта](../../docs/README.md)
 
-Страница `/mill/` использует `static/mill.js`. FastAPI в `server.py` принимает запросы. `MillService` в `service.py` обслуживает очередь, связь с рукой, ручное перемещение и вызовы `Machine.tick()`. Ferret открывается по запросу. Стандартный запуск работает с оборудованием.
+Страница `/mill/` использует `static/mill.js`. FastAPI в `server.py` принимает запросы. `MillService` в `service.py` обслуживает очередь, связь с рукой, ручное перемещение и вызовы `Machine.tick()`. Ferret открывается по запросу. Стандартный запуск на 8100 работает с оборудованием.
+
+## Подготовка детали
+
+При запуске `python apps/mill/server.py --offline --port 8110` сервер слушает только 127.0.0.1. Прокси пульта и пересылка портов отключены. Доступны выбор программы, остановка, операции с файлами и учебные примеры. Для [автономной панели](http://127.0.0.1:8110/mill/#prep) и рабочего сервера штукатурки на одном ПК используйте разные порты.
+
+Вкладки и команды связаны в `static/index.html` и `static/mill.js`. Маршруты, контур заготовки и учебные карты рисует `static/prep.js`. Примеры из `prep_demo.py` изолированы от рабочего объекта `Machine`. В рабочем режиме `stock_capture.py` снимает неподвижную заготовку в отдельном потоке и при подключённой руке проверяет позу.
+
+`surface_rescan` планирует досъёмку, `surface_verify` — контроль по 1–3 независимым точкам после 5 или 7 касаний подгонки. `surface_discard` снимает ещё не запущенный план. Движение начинается отдельной командой с ревизией и владельцем страницы. [Отчёт проверки Z](../../docs/milling_rescan.md) сохраняется в JSON. Журнал движения ServoEsJ доступен отдельно в ZIP.
 
 ## Симулятор · 3D
 
@@ -15,7 +27,7 @@
 
 При нажатии [Анализ](../../rawshan/processes/milling/README.md#анализ-в-3d)
 добавляется `review=true`. Сцена сверяет входные данные с уже открытым планом.
-Оптимизация доступна только в симуляторе. Отдельной команды движения нет.
+Изменение времени движения в «Анализе» доступно только в симуляторе. Отдельной команды движения нет.
 
 ## Команды и состояние
 
@@ -31,6 +43,6 @@
 
 ## Проверка и связи
 
-[test_mill_service.py](../../tests/test_mill_service.py) · [test_milling_machine.py](../../tests/test_milling_machine.py) · [test_milling_cycle.py](../../tests/test_milling_cycle.py) · [test_milling_scan.py](../../tests/test_milling_scan.py) · [test_milling_servo.py](../../tests/test_milling_servo.py)
+[test_mill_prep.py](../../tests/test_mill_prep.py) · [test_mill_service.py](../../tests/test_mill_service.py) · [test_milling_machine.py](../../tests/test_milling_machine.py) · [test_milling_cycle.py](../../tests/test_milling_cycle.py) · [test_milling_scan.py](../../tests/test_milling_scan.py) · [test_milling_servo.py](../../tests/test_milling_servo.py)
 
 [milling](../../rawshan/processes/milling/README.md) · [milling_surface.md](../../docs/milling_surface.md) · [milling](../../experiments/milling/README.md)

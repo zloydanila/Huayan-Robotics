@@ -63,7 +63,7 @@ class Cycle(unittest.TestCase):
                      live=dict(flange=[0, 0, 0, 92, -.52, 178]), limits=dict(rapid=150), speed_pct=100)
         self.file.write_text("G21 G90\nG0 Z5\nM3\nG0 X5 Y5\nG1 Z-.3 F100\n"
                              "G1 X205 Y292 F1800\nG0 Z5\nM5\nM30\n", encoding="utf-8")
-        preview = self.file.with_suffix(".html")
+        preview = self.file.parent / "build" / "example.html"
         result = replay(self.file, state, seed_j6=5, scan=True, preview=preview, log=lambda text: None)
         self.assertFalse(result["blocked"])
         self.assertEqual(result["survey"]["controls"], 5)

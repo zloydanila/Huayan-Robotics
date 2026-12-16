@@ -181,7 +181,9 @@ class OptimizedReplay(M.Machine):
 
 def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_ms=10, scan=False, preview=None,
            scene="reference", adaptive=0, seed=16, stress="ideal", profile=None, trace_dir=None,
-           survey_only=False, optimize=False):
+           survey_only=False, optimize=False, verify=0):
+    if verify:
+        scan = True
     # The panel downloads /mill/api/state. Older captures only contain its machine field.
     state = state.get("machine", state)
     if (len(state.get("points", [])) != 4 or any(p is None for p in state["points"])
@@ -250,7 +252,7 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
             survey = None
             if scan:
                 from experiments.milling.scan_cycle_sim import scan_and_touch
-                survey = scan_and_touch(m, clock, tmp, log, scene=scene, adaptive=adaptive, seed=seed)
+                survey = scan_and_touch(m, clock, tmp, log, scene=scene, adaptive=adaptive, seed=seed, verify=verify)
                 if survey_only:
                     return dict(survey=survey)
             m.command("check")
@@ -308,7 +310,10 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
             captured = m.snapshot()
             captured["live"]["flange"] = list(m.pose)
             snapshot.write_text(json.dumps(captured, ensure_ascii=False), encoding="utf-8")
-            preview.write_text(page(file, snapshot, period_ms=period_ms, lift_mm=lift), encoding="utf-8")
+            html = page(file, snapshot, period_ms=period_ms, lift_mm=lift)
+            preview.parent.mkdir(parents=True, exist_ok=True)
+            with preview.open("x", encoding="utf-8") as output:
+                output.write(html)
         m.command("run", lift=lift, period_ms=period_ms)
         if m._confirm:
             m.command("run", lift=lift, period_ms=period_ms)
@@ -375,6 +380,8 @@ if __name__ == "__main__":
     from experiments.milling.scan_cycle_sim import SCENES
     parser.add_argument("--scene", choices=SCENES, default="reference")
     parser.add_argument("--adaptive", type=int, choices=(5,7), default=0)
+    parser.add_argument("--verify", type=int, choices=(1, 2, 3), default=0,
+                        help="Independent simulated height contacts before applying the map")
     parser.add_argument("--seed", type=int, default=16)
     parser.add_argument("--stress", choices=("ideal","jitter","stall","slow_ik"), default="ideal")
     parser.add_argument("--optimize", action="store_true", help="Подбор времени в симуляторе")
@@ -386,6 +393,6 @@ if __name__ == "__main__":
     snapshot = json.loads(args.state.read_text(encoding="utf-8-sig"))
     print(json.dumps(replay(args.program, snapshot, args.seed_j6, args.lift, auto_j6=args.auto_j6,
                             period_ms=args.period_ms, scan=bool(args.scan or args.adaptive or args.survey_only or args.scene != "reference"),
-                            preview=args.preview, scene=args.scene, adaptive=args.adaptive, seed=args.seed,
+                            preview=args.preview, scene=args.scene, adaptive=args.adaptive, seed=args.seed, verify=args.verify,
                             stress=args.stress, profile=args.profile, trace_dir=args.trace_dir,
                             survey_only=args.survey_only, optimize=args.optimize), ensure_ascii=False))

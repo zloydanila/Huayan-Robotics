@@ -211,9 +211,13 @@
     rd.onerror = function () { showProgram({ error: "не удалось прочитать файл" }); };
     rd.readAsText(f);
   });
-  function openSaved(n, readOnly) {
+  function openSaved(n, readOnly, expectedDigest) {
     beginOpen(n);
     api("GET", "/program?name=" + encodeURIComponent(n)).then(function (d) {
+      if (expectedDigest && d.digest !== expectedDigest) {
+        showProgram({error:"Сохранённая копия изменилась. Выполните сравнение заново."});
+        return;
+      }
       showProgram(d, readOnly);
     })["catch"](function () { showProgram(null); });
   }
@@ -444,14 +448,22 @@
     document.body.classList.toggle("walking", walking);
     $("jog-box").hidden = $("speed-box").hidden = walking;
     $("walk-control").hidden = !walking;
-    var busy = walking || !!run || !!(m.surface && m.surface.scanning), free = ready && !busy;
+    var stockBusy = !!(s.stock && s.stock.busy);
+    var busy = walking || !!run || !!(m.surface && m.surface.scanning) || stockBusy, free = ready && !busy;
+    if (tab === "prep" && (walking || run)) {
+      setTab(walking ? (m.surface.guide.setup ? "ucs" : "surface") : "mill");
+      return;
+    }
+    document.querySelectorAll('[data-tab="prep"]').forEach(function(b){ b.disabled = busy; });
+    prep.render(s, preview, busy || !!chk || opening);
     renderLab(s, m, free && !chk && !s.jogging);
     // шапка
     var st = { ready: ["ok", "подключено"], connecting: ["warn", "подключение…"], error: ["err", "ошибка подключения"],
                disconnected: ["hd", "не подключено"] }[s.status] || ["hd", "—"];
     tag($("conn"), st[0], st[1]);
-    $("host").textContent = s.host ? "контроллер " + s.host : "";
-    $("b-connect").disabled = ready || s.status === "connecting";
+    if (s.offline) tag($("conn"), "hd", "Автономно");
+    $("host").textContent = s.offline ? "Без оборудования" : s.host ? "контроллер " + s.host : "";
+    $("b-connect").disabled = s.offline || stockBusy || ready || s.status === "connecting";
     $("b-disconnect").disabled = !ready || busy;
     var rt = $("runtag");
     if (run) { rt.style.display = ""; rt.className = "rs-tag " + (run.paused ? "warn" : "ok");
@@ -658,7 +670,8 @@
   var tab = "mill", wz = 1, wzTake = 0, wzTakeKey = "", wzComputed = "";
   try {
     tab = localStorage.getItem("mill.tab");
-    if (tab !== "surface" && tab !== "ucs") tab = "mill";
+    if (tab !== "surface" && tab !== "ucs" && tab !== "prep") tab = "mill";
+    if (location.hash === "#prep") tab = "prep";
     wz = Math.max(1, Math.min(5, +localStorage.getItem("mill.wz") || 1));
   } catch (e) { /* ничего */ }
   function wzMove(d) { setWz(wz + d); }
@@ -667,6 +680,7 @@
     if (t !== tab) stopWalk();
     tab = t; save("mill.tab", t);
     document.body.classList.toggle("tab-ucs", t === "ucs");
+    document.body.classList.toggle("tab-prep", t === "prep");
     document.body.classList.toggle("tab-surface", t === "surface");
     $("tabs").querySelectorAll("button").forEach(function (b) { b.classList.toggle("on", b.getAttribute("data-tab") === t); });
     render(state);
@@ -988,12 +1002,16 @@
     if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
   });
   $("walk-calc").onclick = function () {
-    if ($("walk-height").reportValidity()) sfSend("plan", {clearance:+$("walk-height").value});
+    if (state.machine.surface.mode === "scan") sfSend("plan", {clearance:20});
+    else if ($("walk-height").reportValidity()) sfSend("plan", {clearance:+$("walk-height").value});
   };
+  $("walk-discard").onclick = function () { sfSend("discard"); };
   $("walk-start").onclick = function () {
     var p = state.machine.surface;
     if (!p.guide || p.guide.setup || p.guide.active || !walkVisible()) return;
-    if (window.confirm(p.mode === "scan" && !p.guide.control ?
+    if (window.confirm(p.guide.rescan ?
+        "Запустить только досъёмку? Сверьте наклон, переезды и возврат. Рука и деталь должны остаться в положении после первого скана. Шпиндель выключен, рабочая зона свободна." :
+        p.mode === "scan" && !p.guide.control ?
         "Запустить скан? Рука проедет по кадрам на текущей высоте и с текущим наклоном, в конце вернётся в старт " +
         "и повернёт фрезу к ориентации UCS. Шпиндель выключен, вокруг руки, камеры, фрезы и проводов свободно." :
         "Запустить автоматические перемещения? Проверьте весь маршрут, в том числе вылет камеры и фрезы. " +
@@ -1045,9 +1063,14 @@
 
   function walkUi(p, raw, free, targetOk) {
     var g = p.guide, active = !!(g && g.active);
-    var canPlan = !p.image && !p.scanning && !p.error && !p.applicable && !p.ready && (p.mode === "precise" || p.mode === "scan" || p.views > 0);
-    $("walk-plan").hidden = active || !canPlan || !!(p.scan && p.scan.can_control);
-    $("walk-height").hidden = $("walk-height-label").hidden = p.mode === "scan";
+    var scan = p.mode === "scan";
+    var contacts = scan && p.scan && p.scan.can_control;
+    var canPlan = !contacts && !p.image && !p.scanning && !p.error && !p.applicable && !p.ready &&
+      (p.mode === "precise" || scan || p.views > 0);
+    $("walk-plan").hidden = !!g || (!canPlan && !contacts);
+    $("walk-calc").hidden = !canPlan;
+    $("walk-height").hidden = $("walk-height-label").hidden = scan && !contacts;
+    $("walk-height").disabled = !free;
     $("walk-calc").disabled = !free;
     $("walk-list").hidden = !g;
     $("walk-preview").hidden = !g || active;
@@ -1066,7 +1089,13 @@
       var row = table.querySelector(".now");
       if (row) table.scrollTop = row.offsetTop - table.firstElementChild.offsetTop - 48;
     }
-    if (g.control)
+    if (g.verify)
+      $("walk-summary").textContent = "Независимая проверка Z, точек " + g.stops.length +
+        ". Переход на Z +" + g.clearance + " мм. Подтверждайте только фактическое касание. Замеры не меняют форму карты. При превышении допуска карта будет отклонена.";
+    else if (g.rescan)
+      $("walk-summary").textContent = "Досъёмка, дополнительных кадров " + frames + ". Кадры первого обхода сохраняются. " +
+        "Проверьте все переходы, наклон камеры и возврат. Не изменяйте положение детали и руки.";
+    else if (g.control)
       $("walk-summary").textContent = "Контрольных касаний "+g.stops.length+(g.adaptive ? " · по опоре карты." : " · углы рисунка и центр.")+" Переход на Z +"+g.clearance+
         " мм, ожидание на +"+g.wait_z+" мм над плоскостью UCS. Подводите кнопкой «К детали», касание подтверждаете вы. " +
         "После последнего касания программа проверит итоговую сетку Z.";
@@ -1079,7 +1108,8 @@
       (g.auto_tilt ? "вернётся и восстановит ориентацию фрезы UCS." : "вернётся в старт и повернёт фрезу к ориентации UCS.");
     else $("walk-summary").textContent = "Кадров до "+frames+" · касаний "+(g.stops.length-frames)+
       ". Переход на Z от +"+g.clearance+" мм. Ожидание на +"+g.wait_z+" мм от плоскости UCS. Сверьте маршрут и свободное пространство.";
-    $("walk-start").disabled = !free || (p.mode !== "scan" && +$("walk-height").value !== g.clearance);
+    $("walk-start").disabled = !free || ((!scan || g.control) && +$("walk-height").value !== g.clearance);
+    $("walk-discard").disabled = !free || active;
     if (!active) return;
     walkControls(g, raw, targetOk);
   }
@@ -1112,18 +1142,43 @@
   });
   $("sf-reset").onclick = function () { var p = state.machine.surface; sfChoose(p.mode, p.size); };
   $("sf-extra").onclick = function () {
-    if ($("walk-height").reportValidity())
-      sfSend("adaptive", {clearance:+$("walk-height").value, count:2});
+    if (!$("walk-height").reportValidity()) return;
+    var scan = state.machine.surface.scan;
+    if (scan.verification && !window.confirm("Два новых касания изменят подгонку карты. После пересчёта нужна новая независимая проверка. Продолжить?")) return;
+    sfSend("adaptive", {clearance:+$("walk-height").value, count:2});
   };
   $("sf-control").onclick = function () {
+    if (!$("walk-height").reportValidity()) return;
     var p = state.machine.surface;
     if (p.ready && !window.confirm("Применённая карта будет снята до пересчёта. Продолжить?")) return;
-    var count = +$("sf-strategy").value, height = +$("walk-height").value || 20;
+    var count = +$("sf-strategy").value, height = +$("walk-height").value;
     if (count) sfSend("adaptive", {clearance:height, count:count});
     else sfSend("control", {clearance:height});
   };
+  $("sf-rescan").onclick = function () {
+    sfSend("rescan", {clearance:20});
+  };
+  $("sf-verify").onclick = function () {
+    if ($("walk-height").reportValidity())
+      sfSend("verify", {clearance:+$("walk-height").value, count:+$("sf-verify-count").value});
+  };
+  $("sf-report").onclick = function () {
+    var m = state.machine, p = m.surface;
+    if (!p.scan || !p.scan.quality || !lastRendered || p.scanning || (p.guide && p.guide.active)) return;
+    var report = {schema:"rawshan.mill.quality.v1", exported_at:new Date().toISOString(),
+      program:m.program, digest:p.digest, ucs:m.ucs, zero:m.zero, points:m.ucs_points,
+      applied:p.ready, applicable:p.applicable, error:p.error, scan:p.scan};
+    var a = document.createElement("a");
+    a.download = "mill-z-" + p.rev + ".json";
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(report,null,2)], {type:"application/json"}));
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 10000);
+  };
   $("sf-apply").onclick = function () {
-    var z = state.machine.zero[2];
+    var z = state.machine.zero[2], scan = state.machine.surface.scan;
+    if (scan && !scan.verification && !window.confirm(scan.control >= 5 ?
+        "Независимая проверка высоты ещё не выполнена. Для неё нужна неприменённая карта. Применить без этой проверки?" :
+        "Пять контрольных касаний ещё не выполнены. Для гравировки сначала уточните поверхность. Применить предварительную карту?")) return;
     if (z && !window.confirm("Заменить смещение Z " + fx(z, 3) + " мм нулём по карте? X и Y сохранятся.")) return;
     sfSend("apply", {reset_z: z ? 1 : 0});
   };
@@ -1216,6 +1271,12 @@
       ctx.strokeStyle = "#202732"; ctx.lineWidth = 7; ctx.stroke();
       ctx.strokeStyle = color; ctx.lineWidth = 4; ctx.stroke();
     }
+    if (p.scan && p.scan.quality) {
+      p.scan.quality.zones.forEach(function(q) { point([q.x, q.y], 12, "#ffaf48"); });
+      if (p.scan.verification) p.scan.verification.points.forEach(function(q) {
+        point([q.x, q.y], 9, Math.abs(q.delta) > p.scan.verification.tolerance ? "#ff4066" : "#6ce8ed");
+      });
+    }
     var control = p.guide && p.guide.control ? p.guide : null;
     if (control) control.stops.forEach(function (stop, i) {
       point(stop[1], i === control.index ? 17 : 9, i < control.index ? "#6ffacc" : "#ffd880");
@@ -1306,6 +1367,8 @@
       title = p.views ? "Осталось узлов — " + p.missing : "Первый кадр Ferret";
       hint = p.views ? "Сместите камеру к серой зоне. Оставьте в кадре минимум три уже измеренных узла." :
         "В кадре нужна контрастная метка на месте одного из касаний UCS, немного в стороне от кромки. Для «По 3 меткам» все три метки UCS должны быть видны одновременно.";
+    } else if (scan && p.scan && p.scan.quality && p.scan.quality.can_rescan) {
+      title = "Нужна досъёмка"; hint = "Оранжевым отмечены центры пропусков. Оставьте руку и заготовку на месте. Рассчитайте только дополнительные кадры.";
     } else if (p.error) {
       title = "Карта отклонена"; hint = scan ? "Причина — ниже. Нажмите «Начать заново», поправьте позу камеры и снимите снова." :
         "Отмените последнее касание или начните заново.";
@@ -1323,7 +1386,7 @@
     }
     if (active && g.control && g.index < g.stops.length) {
       // контрольные касания: цель -- из маршрута обхода (у скана нет цели в карте)
-      title = "Контрольное касание " + (g.index + 1) + " из " + g.stops.length;
+      title = (g.verify ? "Независимое касание " : "Контрольное касание ") + (g.index + 1) + " из " + g.stops.length;
       t = g.stops[g.index][1];
       targetOk = !!raw && Math.hypot(t[0]-raw[0], t[1]-raw[1]) <= .2 && Math.abs(raw[2]) <= 6 && lv.turn <= .1;
     }
@@ -1361,7 +1424,7 @@
     $("sf-title").textContent = title;
     $("sf-info").textContent = hint;
     setHtml($("sf-progress"), bar(100*found/total));
-    $("sf-warning").textContent = p.error || p.notice || (!g && frame === 0 && !p.scanning ?
+    $("sf-warning").textContent = p.notice || (!active && !g && p.error) || (!g && frame === 0 && !p.scanning ?
       "Джойстик в осях базы. Цель и смещения указаны в осях детали." : "");
     var sr = scan && p.scan && p.scan.touches ? p.scan : null;
     $("sf-errors").textContent = sr ? "Наклон к касаниям "+fx(sr.tilt,2)+"°, сдвиг Z "+fx(sr.shift,2)+" мм, покрыто "+fx(sr.cover,1)+"%\n" +
@@ -1377,6 +1440,7 @@
     $("sf-touch").hidden = active || !t;
     $("sf-undo").hidden = active || !p.count;
     $("sf-apply").hidden = !!g || !p.applicable || p.ready;
+    prep.quality(p, free);
     $("sf-control").hidden = !scan || !!g || !(p.scan && p.scan.can_control);
     $("sf-extra").hidden = $("sf-control").hidden || !p.scan.can_extend;
     $("sf-extra").disabled = !free;
@@ -1388,6 +1452,8 @@
     $("sf-touch").disabled = !free || !targetOk;
   }
 
+  var prep = window.MillPrep({api:api, send:send, open:openSaved, list:loadList, setTab:setTab});
+  document.body.classList.toggle("tab-prep", tab === "prep");
   document.body.classList.toggle("tab-surface", tab === "surface");
   document.body.classList.toggle("tab-ucs", tab === "ucs");
   $("tabs").querySelectorAll("button").forEach(function (b) { b.classList.toggle("on", b.getAttribute("data-tab") === tab); });

@@ -63,6 +63,9 @@ COMMANDS = {
     "surface_plan": {"rev", "clearance"},
     "surface_adaptive": {"rev", "clearance", "count"},
     "surface_control": {"rev", "clearance"},       # контрольные касания после скана
+    "surface_rescan": {"rev", "clearance"},
+    "surface_verify": {"rev", "clearance", "count"},
+    "surface_discard": {"rev"},
     "surface_start": {"rev", "owner"},
     "surface_step": {"rev", "owner", "step"},
     "surface_next": {"rev", "owner"},
@@ -373,6 +376,13 @@ class Machine:
                 raise RuntimeError("Карта уже изменилась. Проверьте текущий шаг")
             if name not in ("surface_mode", "surface_setup") and self._discard_stale_program_state():
                 raise RuntimeError(self.surface_notice)
+            if name == "surface_discard":
+                if self.guide is None or self.guide.active or isinstance(self.guide, SetupGuide):
+                    raise RuntimeError("Можно снять только неподтверждённый план поверхности")
+                self.guide = None
+                self.surface_rev += 1
+                self.surface_notice = ""
+                return
             if name in ("surface_step", "surface_next", "surface_start", "surface_setup_start"):
                 if not self.guide:
                     raise RuntimeError("Сначала рассчитайте маршрут")
@@ -887,6 +897,16 @@ class Machine:
 
     def surface_control(self, clearance=20):
         self.guide = SM.ControlGuide(self, clearance)
+
+    def surface_rescan(self, clearance):
+        if self.survey.mode != "scan" or not 20 <= float(clearance) <= 80:
+            raise RuntimeError("Для досъёмки нужен скан Ferret и переход 20–80 мм")
+        self.guide = SM.ScanGuide(self, clearance, rescan=True)
+
+    def surface_verify(self, clearance, count):
+        if self.survey.mode != "scan" or type(count) is not int or count not in (1, 2, 3):
+            raise RuntimeError("Для независимой проверки нужно 1–3 касания после скана")
+        self.guide = SM.VerifyGuide(self, clearance, count)
 
     def surface_setup_start(self, owner=None, kind="", size=None, clearance=None):
         g = self.guide
@@ -1507,6 +1527,8 @@ class Machine:
             self.surface_rev += 1
             self.surface_notice = "Съёмка отменена"
         if self.guide:
+            if isinstance(self.guide, SM.ScanGuide) and self.guide.active and self.survey.views:
+                self.survey.abort_scan()
             self.guide = None
             self.surface_rev += 1
             self.surface_notice = reason or "Обход отменён. Для продолжения пересчитайте маршрут"

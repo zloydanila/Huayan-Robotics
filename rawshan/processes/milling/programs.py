@@ -141,3 +141,51 @@ def preview(name: str, text: str = None, rapid_mm_s: float = 50.0) -> dict:
     d = G.preview_data(prog, rapid_mm_s=rapid_mm_s)
     d.update(name=name, ok=prog.ok, lines=prog.lines)
     return d
+
+
+def _save_route_copy(name, text):
+    """Publish a complete file, exclusively. Never replace an upload or an earlier copy."""
+    stem, ext = os.path.splitext(clean_name(name))
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=folder(), encoding="utf-8",
+                                         newline="\n", suffix=".part", delete=False) as f:
+            tmp = f.name
+            f.write(text)
+        for i in range(1, 1000):
+            suffix = ("_opt" if i == 1 else f"_opt_{i}") + ext
+            dest = clean_name(stem[:120-len(suffix)] + suffix)
+            try:
+                os.link(tmp, os.path.join(folder(), dest))
+                return dest
+            except FileExistsError:
+                continue
+        raise ProgramError("Слишком много копий с этим именем")
+    finally:
+        if tmp is not None:
+            os.unlink(tmp)
+
+
+def optimize_saved(name, digest, *, save_copy=False, candidate=None, confirmed=False):
+    """No client-provided G-code or metrics. Bind both sides of the comparison by content."""
+    from rawshan.processes.milling.optimize import optimize
+
+    name = clean_name(name)
+    source = load_text(name)
+    if hashlib.sha256(source.encode()).hexdigest() != digest:
+        raise ProgramError("Исходный файл изменился. Откройте его заново")
+    optimized, metrics = optimize(source)
+    result_digest = hashlib.sha256(optimized.encode()).hexdigest()
+    if save_copy:
+        if not metrics["changed"] or candidate != result_digest or confirmed is not True:
+            raise ProgramError("Сначала сравните варианты и подтвердите независимость штрихов и свободные переходы")
+        if source != load_text(name):
+            raise ProgramError("Исходный файл изменился при пересчёте. Повторите сравнение")
+        return dict(name=_save_route_copy(name, optimized), digest=result_digest)
+
+    # Exclude the entry from the program origin, same as the optimizer's XY metric.
+    def transfers(text):
+        moves = [m for m in G.parse(text).moves if m.kind == "rapid" and m.pts[0][2] == m.pts[-1][2]]
+        return [[*m.pts[0][:2], *m.pts[-1][:2]] for m in moves[1:]]
+
+    return dict(metrics=metrics, candidate=result_digest, before=transfers(source), after=transfers(optimized))
