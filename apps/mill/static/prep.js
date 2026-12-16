@@ -1,0 +1,297 @@
+/* Local comparison and camera overlays. Nothing here changes the UCS or starts a motion. */
+window.MillPrep = function (actions) {
+  "use strict";
+  const {api, send, open, list, setTab} = actions;
+  const $ = id => document.getElementById(id);
+  const fmt = (n, digits=1) => Number(n).toFixed(digits).replace(".", ",");
+  let program, comparison, saved, comparing = false, blocked = true;
+  let photo, observation, stockRev, requestId = 0, stockLoading = false;
+
+  function note(id, text, cls="") {
+    $(id).textContent = text;
+    $(id).className = cls;
+  }
+  function metrics(id, entries) {
+    $(id).hidden = !entries.length;
+    $(id).replaceChildren(...entries.map(([value, name]) => {
+      const row = document.createElement("div"), b = document.createElement("b");
+      b.textContent = value;
+      row.append(b, name);
+      return row;
+    }));
+  }
+  function cuts(ctx, project, color, width) {
+    if (!program || !program.ok) return;
+    ctx.beginPath();
+    for (const path of program.paths) {
+      if (path.kind !== "cut") continue;
+      path.pts.forEach(([x, y], i) => {
+        const [u,v] = project(x,y);
+        if (!i) ctx.moveTo(u,v);
+        else ctx.lineTo(u,v);
+      });
+    }
+    ctx.lineWidth = width;
+    ctx.strokeStyle = color;
+    ctx.stroke();
+  }
+  function route(id, edges, color) {
+    const canvas = $(id), ctx = canvas.getContext("2d");
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    if (!program || !program.ok || !edges) {
+      ctx.fillStyle = "#90a8be"; ctx.font = "24px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText(!program ? "Нет файла" : "Нет сравнения",270,220);
+      return;
+    }
+    const [[a,b],[c,d]] = program.cut_bounds || program.bounds;
+    const k = Math.min(484/Math.max(c-a,1),410/Math.max(d-b,1));
+    const xy = (x,y) => [270+k*(x-(a+c)/2),230-k*(y-(b+d)/2)];
+    cuts(ctx,xy,"#b2d1f87d",1.3);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.7;
+    ctx.beginPath();
+    for (const [x0,y0,x1,y1] of edges) {
+      ctx.moveTo(...xy(x0,y0)); ctx.lineTo(...xy(x1,y1));
+    }
+    ctx.stroke();
+  }
+  function comparePlots() {
+    const m = comparison && comparison.metrics;
+    $("opt-a").textContent = m ? "До · " + fmt(m.before_mm) + " мм" : "Исходный";
+    $("opt-b").textContent = m ? "После · " + fmt(m.after_mm) + " мм" : "Предложенный";
+    route("opt-before", comparison ? comparison.before : [], "#ffb065");
+    route("opt-after", comparison && comparison.after, "#54efcc");
+    metrics("opt-result", m ? [["−"+fmt(m.saved_pct)+"%", "Холостой путь XY"],
+      [fmt(m.saved_mm)+" мм","Сокращение пути"],[m.strokes,"Штрихов"]] : []);
+  }
+
+  $("prep-upload").onclick = () => $("file").click();
+  $("prep-a4").onclick = () => open("Gerb_A4_V30.nc",false);
+  async function optimize(save) {
+    const original = program;
+    if (blocked || comparing || !original || !original.ok) return;
+    const body = {name:original.name,digest:original.digest};
+    if (save) {
+      if (!comparison || !comparison.metrics.changed || saved) return;
+      if (!window.confirm("Это однопроходная гравировка с независимыми штрихами? Проверьте, что вся плоскость переходов Z " +
+          fmt(comparison.metrics.clearance_mm,3)+" мм свободна с учётом фрезы и оснастки. Сохранить отдельный файл?")) return;
+      body.confirmed = true;
+      body.candidate = comparison.candidate;
+    }
+    comparing = true;
+    note("opt-note", save ? "Перепроверяю исходник и копию…" : "Сравниваю порядок штрихов и проверяю все резы…");
+    try {
+      const d = await api("POST","/optimize",body);
+      if (d.error) throw new Error(d.error);
+      if (program !== original) return;
+      if (save) {
+        saved = d;
+        list();
+        note("opt-note", "Создан файл «"+saved.name+"». Исходная программа по-прежнему выбрана. После смены файла заново измерьте Z и проверьте путь.", "good");
+      } else {
+        comparison = d;
+        saved = null;
+        comparePlots();
+        note("opt-note", d.metrics.changed ?
+          "Перемещено штрихов " + d.metrics.moved + ". Цветом показаны холостые переходы между ними. Процент относится к длине XY, время цикла зависит от разгона и торможения." :
+          "Более короткий порядок не найден. Копия не нужна.");
+      }
+    } catch (e) {
+      if (program === original) {
+        comparison = null;
+        comparePlots();
+        note("opt-note",e.message,"problem");
+      }
+    } finally { comparing = false; }
+  }
+  $("opt-preview").onclick = () => optimize(false);
+  $("opt-save").onclick = () => optimize(true);
+  $("opt-open").onclick = () => {
+    if (!saved || blocked) return;
+    const copy = saved;
+    if (!window.confirm("При открытии копии карта Z и проверка пути будут сброшены. Открыть «"+copy.name+"»?")) return;
+    open(copy.name, false, copy.digest);
+    setTab("mill");
+  };
+
+  function drawStock() {
+    const canvas = $("stock-view"), ctx = canvas.getContext("2d");
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    $("stock-placeholder").hidden = !!photo;
+    note("stock-fit", "");
+    if (!photo) return;
+    canvas.width = photo.naturalWidth;
+    canvas.height = photo.naturalHeight;
+    ctx.drawImage(photo,0,0);
+    const d = observation.result;
+    if (!d) return;
+    const corners = d.corners_px;
+    const scale = canvas.width/960;
+    ctx.lineWidth = 3*scale;
+    ctx.strokeStyle = "#52ffcb";
+    ctx.beginPath();
+    corners.forEach(([u,v],i) => i ? ctx.lineTo(u,v) : ctx.moveTo(u,v));
+    ctx.closePath(); ctx.stroke();
+    if (program && program.ok && program.cut_bounds) {
+      const [[x0,y0],[x1,y1]] = program.cut_bounds;
+      const w = x1-x0, h = y1-y0;
+      const margin = (w,h) => Math.min(d.width_mm-w,d.height_mm-h)/2;
+      const rotate = margin(h,w) > margin(w,h);
+      const gap = rotate ? margin(h,w) : margin(w,h);
+      if (gap < 0) {
+        note("stock-fit", "Габариты резания превышают размеры детали даже с поворотом на 90°.", "problem");
+      } else {
+        // Interpolate on the measured plane, then project perspectively via the corner depths.
+        cuts(ctx, (x,y) => {
+          const X = x-(x0+x1)/2, Y = y-(y0+y1)/2;
+          const u = .5+(rotate ? -Y : X)/d.width_mm, v = .5+(rotate ? X : Y)/d.height_mm;
+          const weights = [(1-u)*(1-v),u*(1-v),u*v,(1-u)*v].map((k,i)=>k*d.corners_camera_mm[i][2]);
+          const sum = weights.reduce((s,n)=>s+n,0);
+          return [0,1].map(a=>weights.reduce((s,k,i)=>s+corners[i][a]*k,0)/sum);
+        }, "#042f52", 1.55*scale);
+        note("stock-fit", "Примерка по центру"+(rotate ? " с поворотом на 90°" : "")+
+          ". До кромки от оси фрезы ≈ "+fmt(gap)+" мм. Радиус и прижимы не учтены. Положение программы не меняется.");
+      }
+    }
+    const order = observation.base ? observation.base.corner_indices : [0,1,2,3];
+    order.forEach((j,i) => {
+      const [x,y] = corners[j];
+      ctx.fillStyle = "#53ffcc"; ctx.beginPath(); ctx.arc(x,y,15*scale,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle = "#102332"; ctx.font = "bold "+18*scale+"px sans-serif";
+      ctx.textBaseline = "middle"; ctx.textAlign = "center"; ctx.fillText([1,2,4,3][i],x,y);
+    });
+  }
+
+  function showStock(data) {
+    const ticket = ++requestId;
+    observation = data;
+    photo = null;
+    drawStock();
+    metrics("stock-values",[]);
+    const d = data.result, b = data.base;
+    $("stock-source").textContent = data.example ? "Модель А4" : "Ferret · снимок";
+    $("stock-source").className = "rs-tag "+(data.example ? "warn" : "info");
+    $("stock-placeholder").textContent = data.busy ? "Сбор глубины и ИК…" : "Кадр отсутствует";
+    if (data.busy) { note("stock-note","Не двигайте руку и деталь. Для отмены нажмите СТОП."); return; }
+    note("stock-note", data.error || "", data.error ? "problem" : "");
+    if (!data.image && !data.jpeg) return;
+    const img = new Image();
+    img.onload = function() {
+      if (ticket !== requestId) return;
+      photo = img;
+      drawStock();
+      if (!d) return;
+      metrics("stock-values",[[fmt(d.width_mm)+" × "+fmt(d.height_mm),"Стороны в кадре, мм"],
+        [fmt(d.angle_deg)+"°","Угол в кадре"],[fmt(d.tilt_deg)+"°","Наклон к камере"],
+        [fmt(d.coverage_pct)+"%","Глубина в контуре"],[fmt(d.relief_mm,2)+" мм","Рельеф P95−P5"],[fmt(d.step_mm)+" мм","Над фоном"]]);
+      const base = b ? ({wall:"Стена",table:"Пол или стол",inclined:"Наклонная плоскость"})[b.kind] +
+        ". Угол относительно осей детали " + fmt(b.angle_deg) + "°. " : (data.base_error || "Углы пронумерованы относительно кадра")+". ";
+      note("stock-note",base+"Сверьте контур. Это оценка по снимку, без записи UCS и нуля."+
+        (b ? " Размеры по осям детали ≈ "+fmt(b.width_mm)+" × "+fmt(b.height_mm)+" мм. Поворот листа не переносится в мастер автоматически." : ""));
+    };
+    img.onerror = () => { if (ticket === requestId) note("stock-note","Снимок недоступен. Повторите съёмку.","problem"); };
+    img.src = data.jpeg || "/mill/api/stock/"+data.rev+".jpg";
+  }
+  $("stock-capture").onclick = () => {
+    if (blocked) return;
+    send("stock_capture");
+  };
+  $("stock-demo").onclick = async () => {
+    const ticket = ++requestId;
+    stockLoading = true;
+    try {
+      const d = await api("GET","/demo/stock");
+      if (ticket === requestId) showStock(d);
+    } catch (e) { if (ticket === requestId) note("stock-note",e.message,"problem"); }
+    finally { stockLoading = false; }
+  };
+
+  function quality(p, free) {
+    const scan = p.scan, q = scan && scan.quality, v = scan && scan.verification;
+    $("sf-quality").hidden = !q || !p.views || !!(p.guide && p.guide.active);
+    if ($("sf-quality").hidden) return;
+    note("sf-coverage", "Полоса реза · "+fmt(q.coverage,2)+"% · "+q.measured+" из "+q.path_nodes,
+      q.weak || q.conflict ? "problem" : "");
+    const warnings = ["По одному кадру "+q.single, "без опоры "+q.weak, "расхождений "+q.conflict];
+    if (q.edge_missing) warnings.push("вне опоры у кромки "+q.edge_missing);
+    note("sf-quality-note", warnings.join(" · ")+(q.note && q.note !== p.error ? ". "+q.note : "")+
+      (q.extra.length ? ". Дополнительных кадров "+q.extra.length : "")+
+      (q.zones.length ? ". Центры зон в UCS (мм) "+q.zones.map(z=>"X "+fmt(z.x)+" Y "+fmt(z.y)).join(", ") : ""));
+    $("sf-rescan").hidden = !!p.guide || !q.can_rescan;
+    $("sf-report").disabled = !!p.scanning || q.state === "collecting";
+    $("sf-rescan").disabled = !free;
+    $("sf-verify-row").hidden = !!p.guide || !q.eligible_verify || p.ready;
+    $("sf-verify").disabled = !free;
+    note("sf-verified", v ? (v.passed ? "Независимый контроль в допуске" : "Контроль не пройден")+
+      " · максимум "+fmt(v.max_abs,4)+" мм при пороге "+fmt(v.tolerance,2)+" мм\n"+
+      v.points.map((a,i)=> (i+1)+". Измерено "+fmt(a.actual,3)+" · карта "+fmt(a.predicted,3)+" · Δ "+fmt(a.delta,4)+" мм").join("\n") :
+      q.eligible_verify ? "Проверьте высоту в новых точках до применения карты. Эти замеры не участвуют в её подгонке." :
+      q.state === "ok" && !p.ready && !scan.control ? "Для гравировки сначала уточните высоту по пяти касаниям." :
+      q.state === "ok" && !p.ready && scan.control === 5 ? "Независимый контроль недоступен. Проверьте, есть ли данные для всех четырёх углов UCS." : "",
+      v && !v.passed ? "problem" : "");
+  }
+
+  function demoPlot(label,s,marks,caption,band) {
+    const tile = document.createElement("div"), canvas = document.createElement("canvas");
+    tile.className = "z-plot";
+    const nx = s.x.length, ny = s.y.length;
+    canvas.width = 20*nx; canvas.height = 20*ny;
+    const ctx = canvas.getContext("2d");
+    s.z.forEach((row,j)=>row.forEach((z,i)=>{
+      ctx.fillStyle = !band[j][i] ? "#263749" : z == null ? "#ffaf48" : "hsl("+(z < 0 ? 210 : 173)+",55%,"+(31+Math.min(1,Math.abs(z)*2)*28)+"%)";
+      ctx.fillRect(20*i, 20*(s.y.length-1-j), 19,19);
+    }));
+    marks.forEach(p=>{
+      ctx.strokeStyle = "#fff"; ctx.lineWidth = nx/7; ctx.beginPath();
+      ctx.arc(10+20*(p.x-s.x[0])/(s.x[1]-s.x[0]),canvas.height-10-20*(p.y-s.y[0])/(s.y[1]-s.y[0]),nx*.43,0,Math.PI*2); ctx.stroke();
+    });
+    tile.append(label,canvas,caption);
+    return tile;
+  }
+  $("z-demo").onclick = $("z-small").onclick = async function() {
+    const a4 = this.id === "z-demo";
+    $("z-demo").disabled = $("z-small").disabled = true;
+    $("z-demo-results").hidden = true;
+    note("z-demo-note","Рассчитываю покрытие и контрольные точки…");
+    try {
+      const d = await api("GET","/demo/surface?a4="+a4);
+      if (d.error) throw new Error(d.error);
+      const a = d.before, b = d.after, v = b.scan.verification;
+      $("z-demo-results").replaceChildren(
+        demoPlot("1 · Пропуски у реза", a, a.scan.quality.zones, "Покрытие "+fmt(a.scan.quality.coverage,2)+"% · пропущено "+a.scan.quality.weak,d.band),
+        demoPlot("2 · Досъёмка и 5 касаний", b, b.scan.touches.slice(4).map(t=>({x:t.xy[0],y:t.xy[1]})), "Покрытие "+fmt(b.scan.quality.coverage,2)+"% · добавлено кадров "+(b.views-a.views),d.band),
+        demoPlot("3 · Независимый контроль", b, v.points, "Максимальное отклонение "+fmt(v.max_abs,4)+" мм",d.band));
+      $("z-demo-results").hidden = false;
+      note("z-demo-note",(a4 ? "Образец «Герб А4»" : "Образец 120 × 80 мм")+" · виртуальных кадров "+a.views+" + "+(b.views-a.views)+
+        ". Оранжевым выделены пропуски, серым — область вне полосы реза. Белые метки показывают центры зон и касания.");
+    } catch (e) { note("z-demo-note", e.message, "problem"); }
+    finally { $("z-demo").disabled = $("z-small").disabled = false; }
+  };
+  function render(s, p, busy) {
+    const m = s.machine || {};
+    blocked = busy || !!s.jogging || !!(m.surface && m.surface.guide);
+    if (program !== p) {
+      program = p;
+      saved = comparison = null;
+      note("prep-program", p ? p.name+" · "+p.lines+" строк" : "Откройте программу для сравнения маршрутов и примерки рисунка");
+      note("opt-note","Для однопроходной гравировки с отдельным подъёмом между штрихами.");
+      comparePlots();
+      drawStock();
+    }
+    $("opt-preview").disabled = comparing || blocked || !p || !p.ok || !p.cut_bounds;
+    $("opt-save").hidden = !comparison || !comparison.metrics.changed || !!saved;
+    $("opt-open").hidden = !saved;
+    $("prep-upload").disabled = $("prep-a4").disabled = $("opt-save").disabled = $("opt-open").disabled = blocked || comparing;
+    $("prep-a4").hidden = !s.offline;
+    $("prep-live").hidden = $("stock-setup").hidden = !!s.offline;
+    $("stock-capture").hidden = !!s.offline;
+    $("stock-capture").disabled = blocked || stockLoading || !s.status;
+    $("stock-demo").disabled = stockLoading || blocked;
+    if (s.stock && s.stock.rev && stockRev !== s.stock.rev) {
+      stockRev = s.stock.rev;
+      showStock(s.stock);
+    }
+    if (!observation && s.offline) note("stock-note","В автономном режиме можно распознать модель А4 и примерить открытый рисунок.");
+  }
+  return {render,quality};
+};

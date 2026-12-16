@@ -1,5 +1,12 @@
 # tests/ — автотесты без робота и камеры
 
+Для [подготовки фрезеровки](../docs/milling_prep.md) используйте `test_mill_prep`
+(HTTP, снимки, отказ при сдвиге, отмена, автономный режим и совпадение карты Z
+на обоих маршрутах герба А4), `test_milling_optimize`
+(порядок штрихов и герб А4), `test_milling_stock` (контур и проекция),
+`test_milling_scan` и `test_milling_rescan` (обход, пропуски и независимые касания).
+Все тесты фрезеровки запускаются через `python -m unittest discover -s tests -p 'test_mill*.py'`.
+
 Для [снятия материала в 3D](../rawshan/processes/milling/README.md#снятие-материала-в-3d)
 используйте `python -m unittest discover -s tests -p test_milling_material.py`.
 Проверяются точность передачи дуг, устаревшие файлы, доступ без контроллера и

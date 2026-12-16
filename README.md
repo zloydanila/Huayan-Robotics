@@ -20,6 +20,8 @@
 
 [Запуск на ПК и три цикла проверки](docs/pc_start.md)
 
+[Подготовка фрезеровки без оборудования](docs/milling_prep.md) · [Оптимизация G-code](docs/milling_optimize.md) · [Распознавание заготовки](docs/milling_stock.md) · [Досъёмка и контроль Z](docs/milling_rescan.md)
+
 <p align="center">
   <img src="docs/img/heightmap.png" width="48%" alt="Карта высот стены">
   <img src="docs/img/fill_plan.png" width="48%" alt="План штукатурки">

@@ -13,6 +13,7 @@
 | Панель станции, API | [Веб-панель](apps/web/README.md) | `apps/web/`, `rawshan/station/service.py` |
 | Покраска, карта слоя, движение | [Модель](rawshan/processes/paint/README.md) · [Интерфейс](docs/simulation.md#покраска-3d) | `apps/web/paint/`, `experiments/paint/`, `rawshan/processes/paint/` |
 | Скан детали, стол, качество сетки | [Скан объекта](docs/object_scan.md) | `rawshan/scan/object/` |
+| Подготовка фрезеровки, Ferret и проверка Z | [Панель без оборудования и карта кода](docs/milling_prep.md) · [G-code](docs/milling_optimize.md) · [Контур](docs/milling_stock.md) · [Досъёмка](docs/milling_rescan.md) | `apps/mill/static/prep.js`, `apps/mill/stock_capture.py`, `rawshan/processes/milling/{optimize,stock,scan_quality,scan_map}.py` |
 | Фрезеровка, UCS, G-code | [Подход](rawshan/processes/milling/README.md) · [Карта Z](docs/milling_surface.md) | `apps/mill/` (8100), `rawshan/processes/milling/` |
 | Снятие материала, робот и карта Z в 3D | [Модель заготовки](rawshan/processes/milling/README.md#снятие-материала-в-3d) | `apps/mill/static/material*`, `rawshan/processes/milling/{material,programs}.py`, `experiments/milling/material_preview.py`, `tests/test_milling_material.py` |
 | Штукатурка и стена | [Симулятор](docs/simulation.md#штукатурка) · [Смесь и вся стена](rawshan/processes/plaster/README.md#свежая-смесь) · [Скан](rawshan/scan/README.md) | `apps/web/plaster/`, `experiments/sim/plaster_{cycle,motion,preview,physics,whole}.py`, `tests/test_plaster_*.py`, `rawshan/processes/plaster/`, `rawshan/scan/` |
@@ -23,7 +24,7 @@
   Проверяй фактические ветку и адрес перед отправкой. В `master` без прямой просьбы не сливай.
 - По умолчанию работай в симуляторе. На Mac для покраски есть `./Paint-sim.command`.
   На экране покраски есть переход к симуляции слоя штукатурки. Для скана стены используй `python apps/web/server.py --sim wall` в окружении проекта.
-  Сервер без `--sim` работает с оборудованием. Для испытаний на роботе нужно явное поручение.
+  Для панели фрезеровщика без оборудования — `python apps/mill/server.py --offline --port 8110`. Штатная панель без `--offline` и общая станция без `--sim` работают с оборудованием. Для испытаний на роботе нужно явное поручение.
 - Python 3.12. Windows использует включённую в Git `.venv` с патчами Ferret, Mac использует
   локальную `.venv-mac`. Не перезаписывай калибровки и сканы. В связанном worktree
   поставь путь текущего репозитория первым в `PYTHONPATH`.

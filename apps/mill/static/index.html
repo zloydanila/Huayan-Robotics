@@ -6,12 +6,13 @@
 <title>Rawshan · Фрезеровщик</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/mill/static/mill.css?v=servo2">
+<link rel="stylesheet" href="/mill/static/prep.css?v=1">
 </head>
 <body class="rs-ui">
 
 <div class="rs-top">
   <span class="t">Rawshan · Фрезеровщик</span>
-  <span class="rs-tabs" id="tabs"><button data-tab="mill" class="on">Фрезеровка</button><button data-tab="ucs">Настройка UCS</button><button data-tab="surface">Поверхность Z</button></span>
+  <span class="rs-tabs" id="tabs"><button data-tab="mill" class="on">Фрезеровка</button><button data-tab="prep">Подготовка</button><button data-tab="ucs">Настройка UCS</button><button data-tab="surface">Поверхность Z</button></span>
   <span class="rs-tag hd" id="conn">—</span>
   <span class="rs-tag hd" id="runtag" style="display:none"></span>
   <span class="sp"></span>
@@ -23,6 +24,55 @@
 <div role="alert" id="cmd-error" class="rs-err" hidden></div>
 <div role="status" id="j6-notice" hidden></div>
 <div class="rs-body">
+  <main id="col-prep" aria-label="Подготовка фрезеровки">
+    <header class="prep-head">
+      <div><h1>Подготовка детали</h1><p id="prep-program">Выберите программу для сравнения маршрутов и примерки рисунка</p></div>
+      <div class="rs-row"><button class="rs-b" id="prep-upload">Открыть G-code…</button>
+        <button class="rs-b" id="prep-a4" hidden>Герб А4</button>
+        <button class="rs-b" data-tab="mill">К программе →</button></div>
+    </header>
+    <div class="prep-pair">
+      <section>
+        <h2><i>01</i> Переезды между штрихами</h2>
+        <p>Сравните порядок гравировки. Направление штрихов и глубины сохраняются.</p>
+        <div class="prep-charts">
+          <div><b id="opt-a">Исходный</b><canvas width="540" height="460" id="opt-before" aria-label="Исходный маршрут"></canvas></div>
+          <div><b id="opt-b">Предложенный</b><canvas width="540" height="460" id="opt-after" aria-label="Предложенный маршрут"></canvas></div>
+        </div>
+        <div id="opt-result" class="prep-metrics" hidden></div>
+        <div class="rs-row">
+          <button class="rs-b primary" id="opt-preview" disabled>Сравнить маршруты</button>
+          <button class="rs-b" id="opt-save" hidden>Сохранить копию</button>
+          <button class="rs-b" id="opt-open" hidden>Открыть копию →</button>
+        </div>
+        <p id="opt-note" role="status">Для однопроходной гравировки с отдельным подъёмом между штрихами.</p>
+      </section>
+      <section>
+        <h2><i>02</i> Заготовка <span id="stock-source" class="rs-tag info">Ferret</span></h2>
+        <p>Прямоугольная деталь целиком в кадре. По всем краям должен быть виден плоский фон.</p>
+        <div class="stock-view">
+          <canvas width="960" height="600" id="stock-view" aria-label="Контур детали и примерка G-code"></canvas>
+          <span id="stock-placeholder">Ожидание снимка</span>
+        </div>
+        <div id="stock-values" class="prep-metrics" hidden></div>
+        <div class="rs-row">
+          <button class="rs-b primary" id="stock-capture" disabled>Распознать заготовку</button>
+          <button class="rs-b" id="stock-demo">Пример А4</button>
+          <button class="rs-b" data-tab="ucs" id="stock-setup">К настройке UCS →</button>
+        </div>
+        <p role="status" id="stock-note">Один снимок без движения. Размеры и угол в кадре служат для примерки. UCS задаётся отдельно.</p>
+        <p id="stock-fit"></p>
+      </section>
+    </div>
+    <section>
+      <h2><i>03</i> Проверка карты Z <span class="rs-tag warn">Учебный пример</span></h2>
+      <p>Посмотрите, как восстанавливается пропуск у реза и как проверяется высота в трёх новых точках. Эти данные не передаются станку.</p>
+      <div class="rs-row"><button class="rs-b" id="z-demo">Досъёмка · Герб А4</button>
+        <button class="rs-b" id="z-small">Прямоугольник 120 × 80</button>
+        <button class="rs-b" id="prep-live" data-tab="surface">К измерениям Z →</button></div>
+      <p id="z-demo-note" role="status"></p><div id="z-demo-results" hidden></div>
+    </section>
+  </main>
 
   <!-- ===== слева: сообщения, инструмент, UCS ===== -->
   <div class="rs-col" id="col-left">
@@ -61,6 +111,7 @@
           Снятие материала · 3D</button>
       </div>
       <div id="prog-sum" class="rs-muted">Программа не открыта</div>
+      <button class="rs-b small" data-tab="prep">Оптимизация и заготовка →</button>
       <div id="view" class="view"></div>
       <div class="rs-row" id="view-ctl" style="display:none">
         <label class="rs-chk"><input type="checkbox" id="rapids" checked> холостые ходы</label>
@@ -100,6 +151,7 @@
   <div class="rs-col" id="col-wiz">
     <div class="rs-box">
       <div class="h">Настройка UCS детали
+        <button class="rs-b small ghost" data-tab="prep">Заготовка · Ferret</button>
         <span class="rs-seg"><button class="on" id="setup-manual">Ручной</button><button id="setup-auto">Автоматический</button></span>
       </div>
       <div id="setup-pane" hidden>
@@ -221,9 +273,23 @@
                 <div class="rs-muted">Расчёт без движения. Перед запуском сверьте позиции в таблице.</div>
               </div>
               <div id="sf-info"></div>
+              <div id="sf-quality" hidden>
+                <strong id="sf-coverage"></strong>
+                <p id="sf-quality-note"></p>
+                <button class="rs-b" id="sf-rescan" hidden>Рассчитать досъёмку</button>
+                <div id="sf-verify-row" class="rs-row" hidden>
+                  <select class="rs-inp" id="sf-verify-count" aria-label="Независимые касания">
+                    <option value="3">3 точки</option><option value="2">2 точки</option><option value="1">1 точка</option>
+                  </select>
+                  <button class="rs-b" id="sf-verify">Проверить высоту</button>
+                </div>
+                <div id="sf-verified"></div>
+                <button class="rs-b small" id="sf-report">Скачать проверку Z</button>
+              </div>
               <div id="walk-preview" hidden>
                 <p id="walk-summary"></p>
                 <button class="rs-b warn" id="walk-start">Запустить обход →</button>
+                <button class="rs-b" id="walk-discard">Снять план</button>
               </div>
               <div id="sf-detail" hidden>
                 <canvas width="255" height="155" id="sf-loupe" aria-label="Уточнение метки"></canvas>
@@ -344,6 +410,7 @@
 </div>
 
 <iframe title="Снятие материала в 3D" id="material-frame" hidden style="position:fixed;inset:auto 0 0;width:100%;border:0;z-index:8;height:calc(100% - 54px)"></iframe>
-<script src="/mill/static/mill.js?v=servo3"></script>
+<script src="/mill/static/prep.js?v=1"></script>
+<script src="/mill/static/mill.js?v=prep1"></script>
 </body>
 </html>

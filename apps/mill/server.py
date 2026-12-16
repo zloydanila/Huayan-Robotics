@@ -5,6 +5,7 @@
   http://localhost:8100/mill/  -> только страница фрезеровщика
 Пульту нужны порты контроллера 7001/9999/9977 -- общий сервер (apps/web/server.py) в это время не запускать."""
 import asyncio
+import base64
 import contextlib
 import hashlib
 import logging
@@ -14,6 +15,9 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+
+if __name__ == "__main__" and "--offline" in sys.argv[1:]:
+    os.environ["RAWSHAN_SIM"] = "mill"  # isolate files before importing rawshan.core.paths
  
 import uvicorn  # noqa: E402
 from fastapi import FastAPI, Request  # noqa: E402
@@ -85,7 +89,9 @@ def tile_tag():
     return f'<script src="/mill/static/mill-tile.js?v={v}" defer></script>'
 
 
-def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
+def create_app(service=None, controller=CONTROLLER_HOST, pendant=True, *, offline=False):
+    if offline:
+        pendant = False
     upstream = f"http://{controller}"
 
     @contextlib.asynccontextmanager
@@ -112,7 +118,7 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
  
     @app.get("/")
     async def root():
-        return RedirectResponse("/ui/")
+        return RedirectResponse("/mill/" if offline else "/ui/")
  
     @app.get("/mill/")
     async def page():
@@ -121,8 +127,41 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
     # --- состояние и команды -----------------------------------------------------
     @app.get("/mill/api/state")
     async def state(request: Request):
-        return JSONResponse(request.app.state.svc.snapshot(), headers=NO_STORE,
+        return JSONResponse(dict(request.app.state.svc.snapshot(), offline=offline), headers=NO_STORE,
                             media_type="application/json; charset=utf-8")
+
+    @app.get("/mill/api/stock/{rev}.jpg")
+    async def stock_image(rev: int):
+        image = app.state.svc.stock.image
+        if not image or image[0] != rev:
+            return Response(status_code=404)
+        return Response(image[1], media_type="image/jpeg", headers=NO_STORE)
+
+    @app.get("/mill/api/demo/stock")
+    async def stock_demo():
+        def demo():
+            from rawshan.processes.milling import stock
+            shot = stock.demo_shot()
+            return dict(example=True, result=stock.detect(shot),
+                        jpeg="data:image/jpeg;base64," + base64.b64encode(shot.jpeg).decode("ascii"))
+        try:
+            return JSONResponse(await asyncio.to_thread(demo), headers=NO_STORE)
+        except (ValueError, RuntimeError, ImportError) as e:
+            return _err(e)
+
+    @app.get("/mill/api/demo/surface")
+    async def surface_demo(a4: bool = False):
+        from apps.mill.prep_demo import surface_example
+        def demo():
+            if not a4:
+                return surface_example()
+            from rawshan.processes.milling.gcode import parse
+            with open(os.path.join(ROOT, "Gerb_A4", "Gerb_A4_V30.nc"), encoding="utf-8") as src:
+                return surface_example(parse(src.read()))
+        try:
+            return JSONResponse(await asyncio.to_thread(demo), headers=NO_STORE)
+        except (ValueError, RuntimeError, OSError) as e:
+            return _err(e)
  
     @app.get("/mill/api/surface/{rev}.jpg")
     async def surface_image(rev: int, request: Request):
@@ -144,6 +183,8 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
  
     @app.post("/mill/api/cmd/{name}")
     async def cmd(name: str, request: Request):
+        if offline and name not in ("program", "stop"):
+            return _err("Автономный просмотр. Оборудование отключено", 403)
         if name not in ALL_COMMANDS:
             return JSONResponse({"ok": False, "error": f"unknown command {name}"}, status_code=404)
         body = await _json(request)
@@ -156,10 +197,16 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
                     isinstance(v, str) and 0 < len(v) <= 120 for v in expected.values()):
                 return _err("Проверьте выбранную программу и режим")
         args = command_args(name, body)
-        if name in ("surface_setup", "surface_setup_start", "surface_plan", "surface_control", "surface_start", "surface_step",
+        if name == "stock_capture" and body:
+            return _err("Снимок Ferret выполняется без параметров")
+        if name in ("surface_rescan", "surface_verify", "surface_setup", "surface_setup_start", "surface_plan", "surface_control", "surface_start", "surface_step",
                     "surface_next", "surface_hold", "surface_release") and (
                 set(body) != ALL_COMMANDS[name] or set(args) != ALL_COMMANDS[name]):
             return _err("Неполная команда обхода поверхности")
+        if name in ("surface_rescan", "surface_verify") and (
+                type(args["rev"]) is not int or not 20 <= args["clearance"] <= 80 or
+                (name == "surface_verify" and (type(args["count"]) is not int or args["count"] not in (1, 2, 3)))):
+            return _err("Проверьте версию карты, высоту перехода и число касаний")
         if name.startswith("surface_") and ("rev" not in args or set(body) != set(args)):
             return _err("Неполная команда измерения поверхности")
         if name == "surface_anchor":
@@ -200,6 +247,19 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
         return {"ok": True}
  
     # --- программы G-code (без робота) -----------------------------------------
+    @app.post("/mill/api/optimize")
+    async def optimize(request: Request):
+        body = await _json(request)
+        required = {"name", "digest"}
+        save = set(body) == required | {"candidate", "confirmed"}
+        if not save and set(body) != required:
+            return _err("Для сравнения откройте программу, для сохранения подтвердите результат")
+        try:
+            out = await asyncio.to_thread(P.optimize_saved, **body, save_copy=save)
+        except (ValueError, OSError) as exc:
+            return _err(exc)
+        return JSONResponse(out, headers=NO_STORE)
+
     @app.get("/mill/api/material")
     async def api_material(name: str, digest: str, request: Request):
         def read():
@@ -243,6 +303,9 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
             return _err(e, 500)
         return JSONResponse(out, headers=NO_STORE)
  
+    if offline:
+        return app  # no controller proxy or pendant
+
     # --- родной пульт контроллера (как в apps/web/server.py) + плитка Milling -----------------
     async def proxy(request: Request, upstream_path: str) -> Response:
         client: httpx.AsyncClient = request.app.state.client
@@ -288,12 +351,22 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True):
  
 if __name__ == "__main__":
     import argparse
-    ap = argparse.ArgumentParser(description="Rawshan: фрезеровщик (пульт + плитка Milling)")
+    ap = argparse.ArgumentParser(description="Rawshan: фрезеровщик (пульт + плитка Milling)", allow_abbrev=False)
+    ap.add_argument("--offline", action="store_true", help="Только локальная подготовка, без робота и камеры")
     ap.add_argument("--controller", default=CONTROLLER_HOST)
     ap.add_argument("--port", type=int, default=PORT)
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
                         datefmt="%H:%M:%S")
-    print(f"Фрезеровщик: http://localhost:{args.port}/ui/  (пульт + Milling), "
-          f"http://localhost:{args.port}/mill/  (только фрезеровщик). Общий сервер Rawshan закройте.")
-    uvicorn.run(create_app(controller=args.controller), host="0.0.0.0", port=args.port, log_level="warning")
+    if args.offline:
+        # Local example in the isolated simulation directory, never overwrite a user's file.
+        sample = "Gerb_A4_V30.nc"
+        if not os.path.exists(os.path.join(P.folder(), sample)):
+            with open(os.path.join(ROOT, "Gerb_A4", sample), encoding="utf-8") as src:
+                P.save(sample, src.read())
+        print(f"Подготовка без оборудования http://127.0.0.1:{args.port}/mill/#prep")
+    else:
+        print(f"Фрезеровщик: http://localhost:{args.port}/ui/  (пульт + Milling), "
+              f"http://localhost:{args.port}/mill/  (только фрезеровщик). Общий сервер Rawshan закройте.")
+    uvicorn.run(create_app(controller=args.controller, offline=args.offline),
+                host="127.0.0.1" if args.offline else "0.0.0.0", port=args.port, log_level="warning")
