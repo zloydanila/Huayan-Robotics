@@ -22,7 +22,7 @@ import numpy as np
 from rawshan.processes.milling import gcode as G
 from rawshan.processes.milling import ucs as U
 from rawshan.processes.milling.check import (
-    RUN_RAPID_MM_S, approach, entry_rapid, flange_pose, require_frame, surface_points,
+    RUN_RAPID_MM_S, approach, entry_rapid, flange_pose, minimum_z, require_frame, surface_points,
 )
 from rawshan.processes.milling.twist import CHORD_ERROR_MM
 
@@ -84,7 +84,7 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
     events = [e for e in prog.events if e.line >= from_line] if from_line else list(prog.events)
     z0 = np.asarray(zero, float) + [0.0, 0.0, lift_mm]
     rpy = tuple(rpy)
-    if lift_mm and moves and min(p[2] for m in moves for p in m.pts) + z0[2] <= 0:
+    if lift_mm and moves and minimum_z(prog, zero, from_line) + lift_mm <= 0:
         raise RuntimeError("Прогон в воздухе задевает поверхность. Проверьте ноль и величину смещения")
 
     def corrected(p):
@@ -100,7 +100,7 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
     if curved:
         merge_tol = min(merge_tol, CHORD_ERROR_MM)
     cmds = []
-    entry = entry_rapid(prog, from_line)
+    entry = entry_rapid(prog, from_line, zero=z0)
     # Material top in program Z (без подъёма прогона в воздухе: в воздухе разгон и врезание -- как при резке).
     clear_z = FAST_APPROACH_MM - float(zero[2])
     for m in moves:

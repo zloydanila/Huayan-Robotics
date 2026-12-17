@@ -73,6 +73,9 @@
     if (single) pending[cmd] = true;
     args = args || {};
     var m = state.machine || {};
+    if (cmd === "part_frame" || cmd === "ucs_goto" || (cmd === "jog_step" && args.frame === 1)) {
+      args.axes_rev = m.axes_rev;
+    }
     if (cmd === "run" || cmd === "check" || cmd === "ucs_goto") {
       args.expected = {program:m.program, digest:preview && preview.digest};
       if (cmd === "run") {
@@ -191,7 +194,7 @@
     preview = d;
     if (!readOnly) send("program", { program: d.name });
     var st = d.stats || {}, b = d.cut_bounds || d.bounds;
-    tag($("prog-tag"), d.ok ? "ok" : "err", d.ok ? "программа годится" : "есть ошибки");
+    tag($("prog-tag"), d.ok ? "ok" : "err", d.ok ? "G-code прочитан" : "есть ошибки");
     setHtml($("prog-sum"), "<div><b style=\"color:#fff\">" + esc(d.name) + "</b> · строк " + d.lines + " · перемещений " + st.moves + "</div>" +
       "<div>резание <b>" + st.cut_mm + "</b> мм, холостые " + st.rapid_mm + " мм, время ≈ <b>" + fmtTime(st.time_s) + "</b></div>" +
       (b ? "<div>габарит резания: X " + fx(b[0][0]) + "…" + fx(b[1][0]) + ", Y " + fx(b[0][1]) + "…" + fx(b[1][1]) +
@@ -359,6 +362,10 @@
   document.addEventListener("click", function (e) {
     var b;
     if ((b = e.target.closest("[data-mode]"))) { send("mode", { mode: b.getAttribute("data-mode") }); return; }
+    if (jogTimer && e.target.closest("[data-frame],[data-jmode],[data-jspeed],[data-jstep]")) {
+      stopJog();
+      return;
+    }
     if ((b = e.target.closest("[data-frame]"))) { frame = +b.getAttribute("data-frame"); save("mill.frame", frame); }
     else if ((b = e.target.closest("[data-jmode]"))) { jmode = b.getAttribute("data-jmode"); save("mill.jmode", jmode); }
     else if ((b = e.target.closest("[data-jspeed]"))) { jspeed = +b.getAttribute("data-jspeed"); save("mill.jspeed", jspeed); }
@@ -370,12 +377,16 @@
   function startJog(btn) {
     stopJog();
     if (Date.now() - lastRendered > 1200) return;
-    var dir = btn.getAttribute("data-jog");
-    if (jmode === "step") { send("jog_step", { dir: dir, dist: jstep, speed: jspeed, frame: frame }); return; }
+    var args = {dir:btn.getAttribute("data-jog"), speed:jspeed, frame:frame};
+    if (frame === 1) args.axes_rev = state.machine.axes_rev;
+    if (jmode === "step") { args.dist = jstep; send("jog_step", args); return; }
     jogBtn = btn; btn.classList.add("held");
     var tick = function () {
-      if (Date.now() - lastRendered > 1200) { stopJog(); return; }
-      api("POST", "/cmd/jog", { dir: dir, speed: jspeed, frame: frame })["catch"](function () { stopJog(); });
+      if (Date.now() - lastRendered > 1200 || frame !== args.frame ||
+          (frame === 1 && args.axes_rev !== state.machine.axes_rev)) { stopJog(); return; }
+      api("POST", "/cmd/jog", args).then(function (r) {
+        if (!r || !r.ok) { stopJog(); cmdError(r && r.error || "Джойстик недоступен"); }
+      })["catch"](function () { stopJog(); });
     };
     tick();
     jogTimer = setInterval(tick, JOG_REPEAT_MS);
@@ -457,8 +468,29 @@
     $("tune-report").textContent = note;
   }
 
+  var seenAxes = null;
+  function followAxes(m) {
+    if (m.axes_rev == null || m.axes_rev === seenAxes) return;
+    seenAxes = m.axes_rev;
+    stopJog();
+    if (m.ucs || m.part_axes) {
+      frame = 1;
+      save("mill.frame", frame);
+      contactJog();
+    }
+  }
+  function axisText(rot, col) {
+    var v = rot.map(function (row) { return row[col]; });
+    for (var i = 0; i < 3; i++)
+      if (Math.abs(v[i]) >= .996) return (v[i] < 0 ? "−" : "+")+"XYZ"[i]+" базы";
+    return "("+xyz(v,2)+")";
+  }
+  function axesText(m) {
+    return m.jog_rot ? "X+ → "+axisText(m.jog_rot,0)+" · Y+ → "+axisText(m.jog_rot,1) : "";
+  }
   function render(s) {
     var m = s.machine || {}, ready = s.status === "ready", run = m.run, chk = m.checking;
+    if (ready) followAxes(m);
     var walking = !!(m.surface && m.surface.guide && m.surface.guide.active);
     document.body.classList.toggle("walking", walking);
     $("jog-box").hidden = $("speed-box").hidden = walking;
@@ -533,7 +565,10 @@
     $("zero-note").textContent = !m.ucs ? "" : dz ?
       "Ноль Z " + (dz < 0 ? "ниже" : "выше") + " расчётной поверхности на " + fx(Math.abs(dz),3) + " мм. Проверьте глубину." :
       "Если точка 1 уже совпадает с началом программы, ноль менять не нужно. Смена нуля сбросит карту Z.";
-    $("zero-reset").disabled = !m.ucs || busy;
+    var atPointOne = m.ucs && m.zero.every(function (n) { return n === 0; });
+    if (atPointOne) $("zero-note").textContent = "Начало программы совпадает с точкой 1. XYZ = 0.";
+    $("zero-reset").disabled = !m.ucs || busy || !!atPointOne;
+    $("zero-reset").title = atPointOne ? "Начало уже в точке 1" : "Сбросить смещения XYZ и карту Z";
     $("ucs-save").disabled = !m.ucs;
     var key = (m.saved || []).map(function (u) { return u.name; }).join("|");
     if (key !== ucsKey) {
@@ -558,7 +593,11 @@
 
     // джойстик
     var axesOk = !!(m.ucs || m.part_axes);
-    var jogOk = free && !chk && !(frame === 1 && !axesOk);
+    $("jog-axes").hidden = !axesOk;
+    if (axesOk) setHtml($("jog-axes"), frame === 1 ?
+      "<b>"+(m.ucs ? "Оси UCS" : "Предварительные оси")+"</b><br>"+esc(axesText(m)) :
+      '<span class="wz-warn">Джойстик в базе. Выберите «оси детали» для UCS.</span>');
+    var jogOk = free && !chk && !(frame === 1 && (!axesOk || !m.jog_rot)) && !manualPending(m);
     document.querySelectorAll("[data-jog]").forEach(function (b) { b.disabled = !jogOk; });
     $("jog-note").textContent = m.surface && m.surface.scanning ? "Идёт съёмка. Джог заблокирован." : !ready ? "Подключитесь, чтобы двигать руку." : busy ? "Идёт программа — джог нельзя." :
       frame === 1 && !axesOk ? "Оси детали: «Фреза перпендикулярно детали» (мастер UCS, шаг 1) или задайте UCS." :
@@ -692,7 +731,7 @@
   function wzMove(d) { setWz(wz + d); }
   function setTab(t) {
     closeMaterial();
-    if (t !== tab) { stopHold(); stopWalk(); }
+    if (t !== tab) { stopJog(); stopHold(); stopWalk(); }
     if (t === "ucs" && t !== tab) contactJog();
     tab = t; save("mill.tab", t);
     document.body.classList.toggle("tab-ucs", t === "ucs");
@@ -715,17 +754,33 @@
     jspeed = 2; save("mill.jspeed", jspeed);
     jogUi();
   }
+  // The select is a proposal until the server confirms the frame. Never
+  // move with a previous direction while the operator is editing it.
+  var manualRev = null, manualEditing = false;
+  function manualPending(m) {
+    return tab === "ucs" && !setupAuto && !m.ucs && manualEditing;
+  }
+  $("wz-turn").oninput = function () {
+    stopJog();
+    var pa = state.machine.part_axes;
+    manualEditing = this.value !== "" && (!pa || pa.turn !== +this.value || pa.kind !== this.dataset.kind);
+    render(state);
+  };
   $("wz-part-frame").addEventListener("click", function () {
-    send("part_frame");
-    frame = 1; save("mill.frame", frame);
-    contactJog();
+    var m = state.machine, select = $("wz-turn");
+    if (this.disabled || (!m.ucs && !select.value)) return;
+    send("part_frame", {kind:m.ucs ? "ucs" : select.dataset.kind, turn:m.ucs ? 0 : +select.value});
   });
   $("wz-goto").addEventListener("click", function () {
     var t = ((state.machine || {}).ucs_targets || {}), p = (t.pts || {})[wz];
     var axes = state.machine.part_axes;
     if (!state.machine.ucs_retract || !axes || !state.machine.tool_axis_verified) return;
-    var delta = axes.rot.map(function(row){return fx(10 * row[2], 2);}).join(" / ");
-    if (!p || !window.confirm("Подвезти фрезу к точке " + wz + " (угол программы X " + p[0] + ", Y " + p[1] + " мм от точки 1)?\n" +
+    var rotation = state.machine.jog_rot;
+    if (!p || !rotation || manualPending(state.machine)) return;
+    var delta = rotation.map(function(row){return fx(10 * row[2], 2);}).join(" / ");
+    var xy = rotation.map(function(row){return fx(p[0]*row[0]+p[1]*row[1], 2);}).join(" / ");
+    if (!window.confirm("Подвезти фрезу к точке " + wz + " (угол программы X " + p[0] + ", Y " + p[1] + " мм от точки 1)?\n" +
+        "Смещение угла от точки 1 по X / Y / Z базы, мм  "+xy+"\n"+
         "Отход по +Z детали минимум 10 мм. Первые 10 мм по X / Y / Z базы: " + delta + " мм.\nПосле проверки позиции — перенос и остановка в 5 мм от расчётной плоскости точки 1. Проверьте направление и свободный путь.")) return;
     send("ucs_goto", { n: wz });
     frame = 1; save("mill.frame", frame);                 // касание -- Z− в осях детали
@@ -782,20 +837,20 @@
 
   var WZ_TEXT = {
     1: ["Ноль — начало детали", "<p><b>Поставьте фрезу перпендикулярно детали</b> (к стене или вниз к столу) и больше её " +
-      "не поворачивайте. Если ось фрезы уже взята по прошлой UCS, нажмите «Фреза перпендикулярно детали»: джойстик перейдёт " +
-      "на оси детали (<b>Z−</b> к детали, <b>Z+</b> от неё, у стены <b>X</b> — вправо, <b>Y</b> — вверх; ноль тогда — " +
-      "левый нижний угол). Первый раз водите в осях базы.</p>" +
+      "не поворачивайте. Для новой установки выберите направления X и Y и подтвердите их кнопкой «Фреза перпендикулярно детали». " +
+      "На столе при 180° кнопка X+ ведёт по −X базы, Y+ по −Y. Проверьте обе оси и отход <b>Z+</b> от детали. " +
+      "Если ось фрезы ещё неизвестна, снимите первые три точки в осях базы.</p>" +
       "<p>Для Ferret заранее нанесите видимую метку на месте касания, чуть отступив от кромки.</p>" +
       "<p>Точка 1 задаёт начало координат и ориентацию фрезы: джойстик дальше держит её сам. Запись точки 1 сбросит " +
       "остальные касания. Ось фрезы панель возьмёт по касаниям — калибровка над столом не нужна.</p>"],
     2: ["Точка 2 — вдоль края, +X", "<p><b>Если G-code уже открыт</b> — «Подвезти к точке 2»: рука сама встанет над правым " +
       "нижним углом программы, останется подвести Z− удержанием до касания. Точки 3 и 4 — так же.</p><p>Вручную: отведите фрезу от детали (Z+), переведите " +
-      "<b>вдоль края детали</b> (X+) <b>не поворачивая</b> и подведите до касания. Направление 0 → 2 станет <b>+X</b>, " +
+      "<b>вдоль края детали</b> (X+) <b>не поворачивая</b> и подведите до касания. Направление 1 → 2 станет <b>+X</b>, " +
       "+Y — влево от него, если смотреть со стороны фрезы.</p><span class=\"rs-muted\">Касайтесь поверхности так же, как в нуле: " +
       "по высоте трёх касаний панель строит плоскость детали (Z = 0 — во всех трёх точках). Чем дальше точка, тем точнее.</span>"],
     3: ["Точка 3 — вдоль другого края, +Y", "<p>Так же, <b>не поворачивая</b>, переведите фрезу вдоль <b>другого края</b> (Y+) " +
-      "детали и коснитесь поверхности. Направление 0 → 3 станет <b>+Y</b>.</p><span class=\"rs-muted\">Если смотреть со " +
-      "стороны фрезы, точка 3 должна быть слева от направления 0 → 2 (против часовой стрелки). Справа — панель не примет: " +
+      "детали и коснитесь поверхности. Направление 1 → 3 задаст сторону <b>+Y</b>.</p><span class=\"rs-muted\">Если смотреть со " +
+      "стороны фрезы, точка 3 должна быть слева от направления 1 → 2 (против часовой стрелки). Справа — панель не примет: " +
       "деталь вырезалась бы зеркально; тогда поменяйте края местами или возьмите ноль в другом углу.</span>"],
     4: ["Точка 4 — дальний угол (можно пропустить)", "<p>Так же, <b>не поворачивая</b>, коснитесь поверхности в " +
       "<b>дальнем углу</b> детали — напротив нуля (конец X и конец Y). Панель увидит, на сколько угол отходит от плоскости " +
@@ -815,14 +870,14 @@
     wzTake = 0;
     render(state);
   };
-  function setupDirections(kind) {
-    var select = $("setup-turn");
+  function setupDirections(kind, select) {
+    select = select || $("setup-turn");
     if (select.dataset.kind === kind) return;
     select.dataset.kind = kind;
     select.length = 0;
     var table = kind === "table";
     var names = table ? ["+X", "+Y", "−X", "−Y"] : ["вправо", "вверх", "влево", "вниз"];
-    if (table) select.add(new Option("Выберите оси базы", ""));
+    if (table || select.id === "wz-turn") select.add(new Option(table ? "Выберите оси базы" : "Выберите направление", ""));
     names.forEach(function (name, i) {
       select.add(new Option(i*90+"° · X "+name+" · Y "+names[(i+1)%4]+(table ? " базы" : ""), i*90));
     });
@@ -989,21 +1044,41 @@
     $("wz-back").disabled = wz <= 1;
     $("wz-align").classList.toggle("on", wz >= 1 && wz <= 4);
     $("wz-pf-row").style.display = wz >= 1 && wz <= 4 ? "" : "none";
-    $("wz-part-frame").disabled = !free || !m.ucs_retract;
-    setHtml($("wz-pf-info"), !m.ucs_retract ? "Старая версия сервера. Нужен перезапуск после отключения робота." : m.part_axes ? (m.part_axes.kind === "wall" ? "оси по фрезе: стена — X вправо вдоль, Y вверх" :
-      "оси по фрезе: стол — X, Y как у базы") + (frame === 1 ? "" : " · переключите джойстик на «оси детали»") :
-      "нажмите, когда фреза перпендикулярна детали");
+    var select = $("wz-turn"), pa = m.part_axes, down = (m.live || {}).down_deg;
+    var kind = down == null || down >= 135 ? null : (down > 45 ? "wall" : "table");
+    if (manualRev !== m.axes_rev || select.dataset.kind !== kind) {
+      manualRev = m.axes_rev;
+      manualEditing = false;
+      if (kind) setupDirections(kind, select);
+      select.value = pa && pa.kind === kind && pa.turn != null ? String(pa.turn) : "";
+    }
+    $("wz-direction").hidden = !!m.ucs || !kind;
+    select.disabled = !free || !!s.jogging || !!m.checking;
+    $("wz-part-frame").disabled = select.disabled || !m.ucs_retract || !m.axes_rev || !kind || (!m.ucs && !select.value);
+    $("wz-part-frame").textContent = m.ucs ? "Проверить ось фрезы для подвоза" : "Фреза перпендикулярно детали";
+    $("wz-pf-info").textContent = !m.axes_rev ? "Обновите сервер и страницу." :
+      down >= 135 ? "Для стола фреза должна смотреть вниз. Проверьте ось инструмента и ориентацию." :
+      manualEditing ? "Подтвердите оси кнопкой выше. Рука останется на месте." :
+      m.ucs ? "Оси по касаниям. "+axesText(m)+". Для другой установки заново запишите точку 1." :
+      pa ? axesText(m)+(frame === 1 ? ". Z+ от детали." : ". Включите «оси детали».") :
+      "Выберите направление и подтвердите перпендикулярное положение фрезы. До этого джойстик работает в выбранной системе.";
+    $("wz-home").hidden = !m.ucs;
+    if (m.ucs) setHtml($("wz-home"), (m.zero.every(function(n){ return n===0; }) ?
+      "<b>Начало программы · точка 1 · XYZ = 0</b>" :
+      '<span class="wz-warn">Ноль сдвинут на '+xyz(m.zero,3)+' мм. Сверьте его на вкладке «Фрезеровка».</span>')+
+      "<br>"+esc(axesText(m))+"<br>"+(frame===1 ? "Джойстик в осях детали." : "Джойстик в осях базы."));
     var tg = m.ucs_targets || {}, tp = (tg.pts || {})[wz];
     $("wz-goto-row").style.display = wz >= 2 && wz <= 4 && (tg.ok || m.program) ? "" : "none";
     $("wz-goto").textContent = "Подвезти к точке " + wz;
-    $("wz-goto").disabled = !free || !tp || !preview || preview.digest !== tg.digest || preview.name !== m.program || !m.ucs_retract || !tg.ok || !pts[0] || !m.part_axes || !m.tool_axis_verified || !!(m.run);
+    $("wz-goto").disabled = !free || manualPending(m) || !tp || !preview || preview.digest !== tg.digest || preview.name !== m.program || !m.ucs_retract || !tg.ok || !pts[0] || !m.part_axes || !m.tool_axis_verified || !!(m.run);
     setHtml($("wz-goto-info"), !tp && tg.ok ? "" : !tg.ok ? esc(tg.reason || "") :
-      !pts[0] ? "сначала точка 1 (ноль программы)" : !m.part_axes ? "нажмите «Фреза перпендикулярно детали»" :
+      !pts[0] ? "сначала точка 1 (ноль программы)" : !m.part_axes ? (m.ucs ? "нажмите «Проверить ось фрезы для подвоза»" : "подтвердите направление осей") :
       !m.tool_axis_verified ? "ось фрезы не взята по касаниям: первый раз снимите точки вручную и «Посчитать UCS»" :
       "угол программы X " + tp[0] + ", Y " + tp[1] + " мм (программа " + tg.size[0] + " × " + tg.size[1] + " мм с запасом)");
     $("wz-take").style.display = wz >= 1 && wz <= 4 ? "" : "none";
     $("wz-take").textContent = "Запомнить точку " + wz;
-    $("wz-take").disabled = !free;
+    $("wz-take").disabled = !free || manualPending(m);
+    $("wz-next").disabled = manualPending(m);
     $("wz-next").textContent = wz === 5 ? "Готово — к фрезеровке" : wz === 4 && !pts[3] ? "Пропустить →" : "Далее →";
     $("wz-next").className = "rs-b" + (wz === 5 && m.ucs ? " success" : "");
 

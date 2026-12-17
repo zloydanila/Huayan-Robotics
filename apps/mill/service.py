@@ -214,6 +214,12 @@ class MillService:
             try:
                 if generation != self._generation and name != "disconnect":
                     continue
+                axes_rev = kw.pop("axes_rev", None)
+                if axes_rev is not None and axes_rev != self.machine.axes_rev:
+                    raise RuntimeError("Оси детали изменились. Сверьте направление и нажмите заново")
+                if name in ("part_frame", "ucs_load", "ucs_tool", "tool_axis_from_points", "ucs_point_clear",
+                            "tool_axis", "tool_axis_down") and (self._jog_until or self._orient_fix):
+                    raise RuntimeError("Отпустите джойстик и дождитесь полной остановки перед сменой осей")
                 if self.stock.busy and name not in ("stop", "disconnect", "jog_stop"):
                     raise RuntimeError("Дождитесь распознавания заготовки или нажмите СТОП")
                 if name == "stop":

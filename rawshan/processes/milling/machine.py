@@ -35,7 +35,7 @@ from rawshan.processes.milling import twist as T
 from rawshan.processes.milling.surface import Survey
 from rawshan.processes.milling.guided import Guide
 from rawshan.processes.milling import scan_map as SM
-from rawshan.processes.milling.setup_walk import SetupGuide
+from rawshan.processes.milling.setup_walk import SetupGuide, orient
 from rawshan.processes.milling import ucs as U, wrist
 from rawshan.hw.arm import elfin_kinematics as KIN
 
@@ -102,7 +102,7 @@ COMMANDS = {
     "tool_axis": {"ax", "ay"},      # ось фрезы к фланцу: поворот вокруг X, потом Y фланца, градусы (0, 0 = соосно)
     "tool_axis_down": set(),        # фреза сейчас смотрит строго вниз -- посчитать ось фрезы к фланцу
     "tool_axis_from_points": set(),  # фреза стояла перпендикулярно детали: ось фрезы -- по нормали трёх касаний, потом UCS
-    "part_frame": set(),
+    "part_frame": {"turn", "kind"},
     "ucs_goto": {"n"},              # подвезти фрезу к углу программы для точки n (2, 3, 4): отход, переезд, над деталью
     "align_down": set(),            # довернуть фрезу строго вертикально вниз
     "ucs_tool": set(),              # UCS «по фрезе»: начало -- точка 1, Z против оси фрезы, X -- к точке 2, +Y -- в сторону точки 3;
@@ -186,6 +186,7 @@ class Machine:
         self._scan_deadline = 0.
         self.surface_method = "fast"
         self.surface_rev = time.time_ns() // 1000
+        self.axes_rev = self.surface_rev  # guards manual commands from a stale browser
         self.surface_notice = ""
         self.pose = None                  # последняя поза фланца (база), обновляет tick()
         self.points = [None, None, None, None]  # кончик фрезы, база, мм: ноль, +X, +Y, дальний угол
@@ -258,6 +259,7 @@ class Machine:
         self._trace_end("disconnect")
         self.j6_live = None
         self._j6_next = 0.
+        self.axes_rev += 1
         self.part_axes = None
         self._drop_map()
         self.job = None
@@ -318,6 +320,7 @@ class Machine:
         self.resume_at = None
 
     def _invalidate_ucs(self):
+        self.axes_rev += 1
         self._drop_map()
         self.ucs = self.fixed_rpy = self.twist = None
         self.ucs_name = ""
@@ -539,30 +542,34 @@ class Machine:
         self.msg(f"Ось фрезы взята по касаниям ({'стена' if wall else 'стол'}): к фланцу X {ax:.1f}°, Y {ay:.1f}° "
                  f"(было {old[0]:g}°, {old[1]:g}°). Фреза считается перпендикулярной детали")
 
-    def part_frame(self):
-        """Фреза сейчас перпендикулярно детали: предварительные оси детали для джойстика, пока нет UCS.
-        Z -- от детали к фрезе. Стена (фреза ближе к горизонтали): X -- горизонтально вдоль стены, вправо, если
-        смотреть со стороны робота, Y -- вверх по стене. Стол: X, Y -- оси базы в плоскости детали.
-        UCS по касаниям считается как раньше; эти оси только чтобы водить фрезу вдоль детали."""
+    def part_frame(self, kind=None, turn=0):
+        """Confirm the normal. Before UCS choose XY together, after UCS use the measured axes."""
         self._need_arm()
-        self.part_axes = None
         self._confirm = None
         C.require_frame(self.arm)
         if not self.arm.is_motion_done():
             raise RuntimeError("Дождитесь остановки руки")
         pose = self._read_pose()
-        axes = self._part_axes(pose)
-        z = axes["rot"][:, 2]
-        if not np.isfinite(z).all():
+        axes = orient(self._part_axes(pose), turn)
+        if not np.isfinite(axes["rot"]).all():
             raise RuntimeError("Некорректная ось фрезы. Задайте три касания вручную и посчитайте UCS")
-        if self.ucs is not None and float(z @ U.rot(*self.ucs[3:6])[:, 2]) < math.cos(math.radians(2)):
-            raise RuntimeError("Ось расходится с текущей UCS. Проверьте угол и касания")
+        if axes["kind"] == "table" and axes["rot"][2, 2] <= 0:
+            raise RuntimeError("Для стола фреза должна смотреть вниз. Проверьте ось инструмента и ориентацию")
+        if self.ucs is not None:
+            if kind not in (None, "ucs") or turn:
+                raise RuntimeError("Направление уже задано касаниями. Для новой детали сначала запишите точку 1")
+            # A ready UCS always wins, even when it is opposite to the defaults
+            # or not a multiple of 90 degrees in base coordinates.
+            measured = U.rot(*self.ucs[3:6])
+            if float(axes["rot"][:, 2] @ measured[:, 2]) < math.cos(math.radians(2)):
+                raise RuntimeError("Ось расходится с текущей UCS. Проверьте угол и касания")
+            axes.update(rot=measured, turn=None)
+        elif kind not in (None, axes["kind"]):
+            raise RuntimeError("Положение фрезы изменилось. Сверьте тип поверхности и направление")
+        self.axes_rev += 1
         self.part_axes = axes
-        kind = axes["kind"]
-        self.msg("Оси детали взяты по фрезе: " +
-                 ("стена -- X вдоль стены вправо, Y вверх по стене, Z от стены" if kind == "wall" else
-                  "стол -- X и Y как у базы, Z вверх от детали") +
-                 ". Джойстик в «осях детали»: Z− -- к детали, Z+ -- от неё. Фрезу больше не поворачивайте")
+        source = "по касаниям UCS" if self.ucs is not None else f"по фрезе, поворот {turn}°"
+        self.msg(f"Оси детали {source}. Z− к детали, Z+ от неё. Фрезу больше не поворачивайте")
         if not self.tool_axis_verified:
             self.msg("Ось фрезы не взята по касаниям: «Подвезти к точке» недоступно. Снимите три точки вручную и "
                      "нажмите «Посчитать UCS» -- ось возьмётся по поверхности, дальше подвоз заработает", "warn")
@@ -667,9 +674,11 @@ class Machine:
         self.msg(f"UCS по трём касаниям: начало в точке 1, X к точке 2 ({float(v @ x):.1f} мм), +Y к точке 3 "
                  f"({wy:.1f} мм), плоскость XY -- через касания. Фреза к ней под {tool_deg:.2f}°, весь путь -- под тем "
                  "же углом, что в точке 1")
+        if self.part_axes is not None:
+            self.part_axes = dict(self.part_axes, rot=U.rot(*self.ucs[3:6]), turn=None)
         if edge > 3.0:
-            self.msg(f"Край 0→3 отходит от оси Y на {edge:.1f}°: края детали не под прямым углом (или точки сняты "
-                     "неточно). X -- точно по краю 0→2, Y -- перпендикулярно ему", "warn")
+            self.msg(f"Край 1→3 отходит от оси Y на {edge:.1f}°: края детали не под прямым углом (или точки сняты "
+                     "неточно). X -- точно по краю 1→2, Y -- перпендикулярно ему", "warn")
         if tool_deg > TOOL_TO_PART_WARN_DEG:
             self.msg(f"Фреза стоит к плоскости детали под {tool_deg:.1f}° -- сильно для торцевой фрезеровки: "
                      "проверьте касания или выровняйте деталь", "warn")
@@ -816,17 +825,18 @@ class Machine:
         rpy = [float(a) for a in self.point_poses[0][3:6]]
         C.require_orientation(pose, rpy)
         C.require_orientation(pose, self.part_axes["rpy"])
-        R = np.asarray(self.part_axes["rot"], float)
+        R = self.jog_axes(pose)
         z = R[:, 2]
         p1 = np.asarray(self.points[0], float)
         tip = np.asarray(self._tip(pose), float)
         h_now = float((tip - p1) @ z)
-        if not np.isfinite(h_now) or float(z @ -self._cutter_dir(rpy)) < math.cos(math.radians(.1)):
+        if (not np.isfinite(R).all() or not np.isfinite(h_now)
+                or float(z @ -self._cutter_dir(rpy)) < math.cos(math.radians(.1))):
             raise RuntimeError("Направление отхода изменилось. Пересчитайте оси детали")
+        if self.part_axes["kind"] == "table" and z[2] <= 0:
+            raise RuntimeError("Ось +Z стола направлена вниз. Проверьте ориентацию фрезы")
         if self.part_axes["kind"] == "wall" and float(z[:2] @ -p1[:2]) <= 0:
             raise RuntimeError("Ось +Z стены направлена от робота. Проверьте ориентацию фрезы")
-        if self.ucs is not None and float(z @ U.rot(*self.ucs[3:6])[:, 2]) < math.cos(math.radians(2)):
-            raise RuntimeError("Направление отхода не совпадает с нормалью UCS")
         # A previous contact may be above the plane of point 1. Retract from the actual pose.
         h = max(UCS_TRAVEL_MM, h_now + UCS_TRAVEL_MM)
         tx, ty = t["pts"][n]
@@ -1270,7 +1280,7 @@ class Machine:
                           self.limits, self.vmax, self.space, rapid, step, progress)
         self._check_job = dict(job=job, progress=progress, digest=digest, marks=marks, done=0, total=0,
                                t0=time.monotonic(), program=self.program,
-                               points=len(route), min_z=prog.bounds()[0][2] + self.zero[2])
+                               points=len(route), min_z=C.minimum_z(prog, self.zero))
         self.check = None
         self.msg(f"Проверяю «{self.program}»: {len(route)} точек, шаг {step:.0f} мм, через кинематику "
                  "контроллера (рука не двигается)")
@@ -1390,7 +1400,7 @@ class Machine:
             self._changed()
             raise RuntimeError("Файл программы изменён. Нажмите «Проверить» заново")
         self._check_cut_area(prog)
-        if lift > 0 and prog.bounds()[0][2] + self.zero[2] + lift <= 0:
+        if lift > 0 and C.minimum_z(prog, self.zero) + lift <= 0:
             raise RuntimeError("Прогон в воздухе достигает поверхности. Проверьте ноль Z, глубину и подъём")
         spindle_on = None
         if from_line:
@@ -2025,9 +2035,12 @@ class Machine:
             elapsed_s=round(time.monotonic() - r["t0"]),
             **(self._servo_remaining(r) if r.get("servo") else _remaining(r, self._speed_pct)))
         pa = self.part_axes
+        axes = self.jog_axes().round(6).tolist() if self.ucs is not None or pa is not None else None
         return dict(connected=self.arm is not None, run=run,
                     trace=self.trace.snapshot() if self.trace else dict(error=self.trace_error),
-                    ucs_retract=True, tool_axis_verified=self.tool_axis_verified, part_axes=None if pa is None else dict(kind=pa["kind"], rot=np.round(pa["rot"], 4).tolist()),
+                    ucs_retract=True, tool_axis_verified=self.tool_axis_verified,
+                    axes_rev=self.axes_rev, jog_rot=axes,
+                    part_axes=None if pa is None else dict(kind=pa["kind"], turn=pa.get("turn"), rot=axes),
                     last_servo_error=self.last_servo_error, j6_live=self.j6_live,
                     ucs_targets=self._targets_snapshot(), resume_at=self.resume_at, speed_pct=self._speed_pct,
                     mode=self._store.get("mode", "queue"), limits=self.limits_run,

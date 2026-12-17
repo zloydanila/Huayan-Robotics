@@ -265,6 +265,95 @@ class GuidedTest(unittest.TestCase):
     def hold(self, d, speed=10):
         self.m.command("surface_hold", rev=self.m.surface_rev, owner=self.owner, dir=d, speed=speed)
 
+    def test_stop_during_hold_ik_prevents_movel(self):
+        self.start()
+        self.pump()
+        stopped = False
+        self.m.stop_requested = lambda: stopped
+
+        def ik(*args):
+            nonlocal stopped
+            stopped = True
+            return [0.] * 6
+
+        with patch.object(self.arm, "inverse_kin", side_effect=ik), patch.object(self.arm, "move_to_pose") as move:
+            with self.assertRaisesRegex(RuntimeError, "СТОП"):
+                self.hold("z-")
+            move.assert_not_called()
+        self.assertIsNone(self.m.guide)
+
+    def test_expired_hold_during_ik_is_not_sent(self):
+        self.start()
+        self.pump()
+        with patch.object(guided.time, "monotonic", return_value=time.monotonic()) as clock:
+            def slow_ik(*args):
+                clock.return_value += guided.HOLD_WATCHDOG + .01
+                return [0.] * 6
+
+            self.arm.inverse_kin = slow_ik
+            with patch.object(self.arm, "move_to_pose") as move, self.assertRaisesRegex(RuntimeError, "удержание"):
+                self.hold("z-")
+            move.assert_not_called()
+        self.assertIsNone(self.m.guide)
+
+    def test_stop_during_hold_movel_stops_again_before_returning(self):
+        self.start()
+        self.pump()
+        events = []
+        self.m.stop_requested = lambda: "request" in events
+        self.arm.stop = lambda: events.append("stop")
+
+        def move(*args, **kwargs):
+            events.append("request")
+            self.arm.stop()  # Immediate STOP in the HTTP thread, before MoveL returns.
+            events.append("accepted")
+
+        self.arm.move_to_pose = move
+        with self.assertRaisesRegex(RuntimeError, "СТОП"):
+            self.hold("z+")
+        self.assertEqual(events, ["request", "stop", "accepted", "stop"])
+        self.assertIsNone(self.m.guide)
+
+    def test_hold_movel_past_watchdog_stops_without_another_tick(self):
+        self.start()
+        self.pump()
+        with patch.object(guided.time, "monotonic", return_value=time.monotonic()) as clock:
+            def slow_move(*args, **kwargs):
+                clock.return_value += guided.HOLD_WATCHDOG + .01
+
+            self.arm.move_to_pose = slow_move
+            with patch.object(self.arm, "stop") as stop, self.assertRaisesRegex(RuntimeError, "удержание"):
+                self.hold("z-")
+            stop.assert_called_once()
+        self.assertIsNone(self.m.guide)
+
+    def test_hold_retry_only_while_page_alive(self):
+        self.start()
+        self.pump()
+        with patch.object(self.arm, "move_to_pose", side_effect=RuntimeError("code=20018")):
+            self.hold("z-")
+        self.assertEqual(self.m.guide.phase, "wait")
+
+        def delayed_rejection(*args, **kwargs):
+            self.m.guide.last_seen -= guided.HEARTBEAT
+            raise RuntimeError("code=49606")
+
+        self.arm.move_to_pose = delayed_rejection
+        with self.assertRaisesRegex(RuntimeError, "связь"):
+            self.hold("z-")
+        self.assertIsNone(self.m.guide)
+
+    def test_hold_unconfirmed_movel_aborts_and_keeps_controller_error(self):
+        self.start()
+        self.pump()
+        error = RuntimeError("MoveL timeout")
+        with patch.object(self.arm, "move_to_pose", side_effect=error), patch.object(self.arm, "stop") as stop:
+            with self.assertRaises(RuntimeError) as raised:
+                self.hold("z-")
+            self.assertIs(raised.exception, error)
+            stop.assert_called_once()
+        self.assertIsNone(self.m.guide)
+
     def test_hold_moves_only_along_part_z_and_stops_on_release(self):
         self.start()
         self.pump()

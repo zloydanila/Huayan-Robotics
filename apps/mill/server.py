@@ -204,7 +204,18 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True, *, offlin
             if not isinstance(expected, dict) or set(expected) != fields or not all(
                     isinstance(v, str) and 0 < len(v) <= 120 for v in expected.values()):
                 return _err("Проверьте выбранную программу и режим")
+        # Do not accept a button pressed in different part axes, even if the
+        # program and point number are unchanged. Recheck on the service thread.
+        axes_rev = None
+        if name in ("part_frame", "ucs_goto") or (name in ("jog", "jog_step") and body.get("frame") == 1):
+            axes_rev = body.pop("axes_rev", None)
+            if type(axes_rev) is not int or not 0 < axes_rev < 2**53:
+                return _err("Нужны актуальные оси детали. Обновите страницу")
         args = command_args(name, body)
+        if name == "part_frame" and (set(body) != ALL_COMMANDS[name] or set(args) != ALL_COMMANDS[name]
+                or args["kind"] not in ("table", "wall", "ucs") or type(args["turn"]) is not int
+                or args["turn"] not in (0, 90, 180, 270) or (args["kind"] == "ucs" and args["turn"])):
+            return _err("Проверьте направление X и Y")
         if name == "stock_capture" and body:
             return _err("Снимок Ferret выполняется без параметров")
         if name in ("surface_rescan", "surface_verify", "surface_adaptive", "surface_discard",
@@ -255,6 +266,8 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True, *, offlin
                 return _err("Проверьте оси и скорость джога")
             if name == "jog_step" and not JOG_STEP[0] <= args["dist"] <= JOG_STEP[1]:
                 return _err("Проверьте шаг джога")
+        if axes_rev is not None:
+            args["axes_rev"] = axes_rev
         if expected is not None:
             args["expected"] = expected
         svc.heartbeat()

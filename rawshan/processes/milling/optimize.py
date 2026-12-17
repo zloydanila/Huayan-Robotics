@@ -37,6 +37,10 @@ def _commands(lines):
             raise ValueError(f"Строка {line}. Неподдерживаемая запись команды")
         codes, params = [], {}
         for letter, value in words:
+            if letter == "G" and float(value) in (2, 3, 40, 90.1, 91.1):
+                raise ValueError(f"Строка {line}. Сравнение штрихов G1 не поддерживает G{value}. "
+                                 "Для контуров с дугами и многопроходного реза сохраните исходный порядок. "
+                                 "Проверка пути доступна отдельно в «Фрезеровка → Проверить».")
             if letter in "GM" and value.isdigit() and len(value) <= 3:
                 codes.append(letter + str(int(value)))
             elif letter in "XYZFS" and letter not in params and math.isfinite(float(value)):

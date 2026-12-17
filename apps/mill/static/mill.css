@@ -139,6 +139,15 @@ body.tab-ucs #col-wiz { display: flex; }
 @media (max-width: 900px) { .wz-body { grid-template-columns: 1fr; } }
 .wz-pic svg { width: 100%; height: auto; display: block; }
 .wz-title { font-size: 18px; font-weight: 500; color: #fff; margin-bottom: 6px; }
+#wz-pf-row { gap:8px; }
+#wz-direction { display:flex; align-items:center; gap:8px; flex-wrap:wrap; max-width:100%; }
+#wz-direction select { flex:0 1 auto; max-width:100%; }
+#wz-pf-info { width:100%; font-size:13px; }
+#jog-axes, #wz-home { font-variant-numeric:tabular-nums; background:#243247; color:#d5e8ff; padding:7px 12px; }
+#jog-axes { font-size:13px; text-align:center; }
+#jog-axes b, #wz-home b { color:#82f0c2; }
+#jog-axes .wz-warn { color:#ffd286; }
+#wz-home { margin:8px 0; border-left:3px solid var(--green); }
 #wz-text p { margin: 0 0 8px; color: var(--text); }
 #wz-text b { color: #fff; }
 #wz-text .rs-muted { display: block; margin-bottom: 8px; }

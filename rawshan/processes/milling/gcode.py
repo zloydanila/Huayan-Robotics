@@ -49,6 +49,7 @@ class Move:
     feed: float               # mm/min (rapid: 0 -- the robot's own rapid speed)
     line: int                 # source line number (1-based)
     arc: bool = False
+    rapid_z: bool = False     # explicit Z in a rapid, even e.g. a leading G0 Z0
 
 
 @dataclass
@@ -331,7 +332,7 @@ def parse(text: str, start=(0.0, 0.0, 0.0), arc_tol_mm: float = 0.01) -> Program
                     prog.warnings.append((ln, "начальные G0 без Z подняты на высоту первого G0 с Z"))
                 implicit_z = False
             if motion == 0:
-                prog.moves.append(Move("rapid", [tuple(pos), tuple(end)], 0.0, ln))
+                prog.moves.append(Move("rapid", [tuple(pos), tuple(end)], 0.0, ln, rapid_z="Z" in vals))
             else:
                 if feed is None:
                     raise GcodeError("рабочий ход без подачи F")

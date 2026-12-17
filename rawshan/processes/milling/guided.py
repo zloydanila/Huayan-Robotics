@@ -280,16 +280,35 @@ class Guide:
         if solution is None or len(solution) != 6 or not np.isfinite(solution).all():
             raise RuntimeError("Подвод недоступен. Нет решения кинематики")
         v = min(speed, m.lin_vmax, m.limits_run["rapid"])
+        until = now + HOLD_WATCHDOG
+
+        def require_hold():
+            # ИК и MoveL могут блокировать цикл. СТОП из HTTP-потока мог пройти раньше MoveL.
+            if m.stop_requested():
+                reason = "Подвод отменён. Нажат СТОП"
+            elif not self.alive():
+                reason = "Подвод отменён. Потеряна связь со страницей"
+            elif time.monotonic() >= until:
+                reason = "Подвод отменён. Истекло удержание кнопки"
+            else:
+                return
+            m.stop(reason)
+            raise RuntimeError(reason)
+
+        require_hold()
         try:
             m.arm.move_to_pose(dest, speed_mm_s=v, acc_mm_s2=HOLD_ACC, radius_mm=0.)
         except RuntimeError as e:
             # 20018 -- ещё тормозит после прошлого отпускания, 49606 -- ещё едет: следующий повтор пройдёт
             if "code=20018" in str(e) or "code=49606" in str(e):
+                require_hold()
                 return
+            m.stop(f"Ошибка подвода. {e}")
             raise
+        require_hold()
         self.hold_rev = m.surface_rev
         self.hold_dir, self.hold_speed, self.hold_stopped = direction, speed, False
-        self.hold_until = now + HOLD_WATCHDOG
+        self.hold_until = until
         self.sent = now
         self.deadline = now + 120.
         self.phase, self.label = "hold", "Подвод джойстиком"

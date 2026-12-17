@@ -93,13 +93,24 @@ def require_cut_area(prog, zero, twist):
                                    f"(X {x:.2f}, Y {y:.2f} мм). Проверьте ноль программы и размеры детали")
 
 
-def entry_rapid(prog, from_line=0):
+def entry_rapid(prog, from_line=0, *, zero=None):
     """First real rapid after leading no-ops, or a vertical retract on resume."""
+    explicit_z = False
     for move in prog.moves:
         if move.kind != "rapid" or math.dist(move.pts[0], move.pts[-1]) >= 1e-6:
             if move.line >= from_line:
-                return move if move.kind == "rapid" and move.pts[-1][2] >= 0 else None
+                if move.kind != "rapid" or move.pts[-1][2] < 0:
+                    return None
+                if zero is not None and explicit_z and move.pts[-1][2] + zero[2] <= 0:
+                    surface_points(move, zero, None)
+                return move
             break
+        # A leading G0 Z0 changes no parser coordinates but explicitly sets
+        # the height of the next XY rapid. Do not mask it as implicit Z.
+        if move.rapid_z:
+            explicit_z = True
+            if zero is not None and move.line >= from_line:
+                surface_points(move, zero, None, initial=True)
     if from_line:
         move = next((m for m in prog.moves if m.line >= from_line), None)
         if move and move.kind == "rapid":
@@ -109,6 +120,20 @@ def entry_rapid(prog, from_line=0):
     return None
 
 
+def minimum_z(prog, zero, from_line=0):
+    """Lowest programmed Z relative to the stock, before applying any air lift.
+
+    The first G0 is reached from approach clearance. Its parser start (normally
+    0,0,0) is not visited. Keep the start of an initial feed move and every
+    intermediate arc sample. For a restart keep the previous depth in the
+    clearance check, even on a retract.
+    """
+    entry = entry_rapid(prog)
+    first_line = max(from_line, entry.line if entry else 0)
+    return float(zero[2]) + min(p[2] for m in prog.moves if m.line >= first_line
+                                for p in (m.pts[1:] if m is entry else m.pts))
+
+
 def surface_points(move, zero, zcorr, initial=False):
     """Same sampling for IK and execution. Keep the original program coordinates for preview marks."""
     if move.kind == "rapid":
@@ -116,13 +141,18 @@ def surface_points(move, zero, zcorr, initial=False):
         # Heights are relative to the local surface. A pure retract may start
         # below it, but a rapid traverse must not run through the material.
         if b[2] + zero[2] < 0 and (initial or b[2] < a[2]):
-            raise RuntimeError(f"Строка {move.line}: спуск G0 ниже поверхности. Проверьте ноль Z и подачу")
+            raise RuntimeError(f"Строка {move.line}: спуск G0 ниже поверхности. Z программы {b[2]:+.3f} мм, "
+                               f"смещение нуля {zero[2]:+.3f} мм → Z {b[2] + zero[2]:+.3f} мм. "
+                               "Проверьте ноль Z. Для погружения нужен отдельный G1 с подачей F")
         if initial:
             # approach() has already traversed above the end of this G0.
             return [a, b]
         if a[:2] != b[:2] and min(a[2], b[2]) + zero[2] <= 0:
-            raise RuntimeError(f"Строка {move.line}: переход G0 по XY касается поверхности. "
-                               "Задайте отдельный отход по Z перед переездом")
+            z = min(a[2], b[2]) + zero[2]
+            raise RuntimeError(f"Строка {move.line}: переход G0 по XY касается поверхности "
+                               f"(минимум Z {z:+.3f} мм, смещение нуля {zero[2]:+.3f} мм). "
+                               "Сначала отойдите по Z выше поверхности, затем перемещайтесь по XY. "
+                               "Для погружения нужен отдельный G1 с подачей F")
     if hasattr(zcorr, "refine"):
         return zcorr.refine(move.pts, zero)
     return move.pts
@@ -144,7 +174,7 @@ def program_route(prog, ucs, zero=(0.0, 0.0, 0.0), rpy=None, rapid_mm_s=RAPID_MM
     route, marks = [], []
     zero = np.asarray(zero, float)
     pts = []                                            # (point, speed, line) of every move, in order
-    entry = entry_rapid(prog)
+    entry = entry_rapid(prog, zero=zero)
     for m in prog.moves:
         if entry and m.line < entry.line:
             continue
