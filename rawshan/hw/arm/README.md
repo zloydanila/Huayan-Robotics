@@ -1,5 +1,10 @@
 # rawshan/hw/arm
 
+[Диагностика ServoEsJ](../../../docs/milling_servo10.md#что-смотреть-в-панели).
+`ElfinArm.ik_channel()` определяет маршрут PCS2ACS по `fast_port`, `clientPort`
+и `fast_cmd_list` в объекте SDK. Не открывает соединений и не выбирает другой порт.
+При нехватке данных возвращает `unknown`.
+
 Для [журнала движения](../../../docs/milling_lab.md#журналы) метод `read_pose_with_joints` возвращает пару из декартовой позы и J1…J6 одним вызовом `HRIF_ReadActPos`. Порядок полей результата SDK проверяет `tests/test_milling_lab.py` на подставном ответе.
 
 В модели E10-L `elfin_kinematics.ik_all` вычисляет поворот запястья в системе J4

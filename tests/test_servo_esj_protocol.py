@@ -15,6 +15,19 @@ class ServoProtocol(unittest.TestCase):
         self.wire.sendAndRecv.return_value = 0
         arm.servo_start(.01, .05)
 
+    def test_ik_channel_is_local_and_does_not_redirect_requests(self):
+        self.wire.reset_mock()
+        self.wire.fast_port, self.wire.clientPort = 10004, 10003
+        self.wire.fast_cmd_list = ["ReadCurFSM"]
+        self.assertEqual(self.arm.ik_channel(), "standard")
+        self.wire.fast_cmd_list.append("PCS2ACS")
+        self.assertEqual(self.arm.ik_channel(), "fast")
+        self.wire.fast_cmd_list = []
+        self.assertEqual(self.arm.ik_channel(), "unknown")
+        self.wire.clientPort = 10004
+        self.assertEqual(self.arm.ik_channel(), "fast")
+        self.assertEqual(self.wire.mock_calls, [])
+
     def test_wire_and_restart(self):
         self.arm.servo_push([[0]*6, [0]*5 + [1]])
         self.wire.sendAndRecv.assert_called_with(

@@ -511,6 +511,11 @@
     if (!t || !t.ik_calls || !(t.ik_s>0)) return "";
     var rate = t.ik_calls/t.ik_s, ms = +$("servo-period").value;
     var txt = "Подготовка "+fx(t.prepare_s,2)+" с · запросы кинематики "+fx(t.ik_s,1)+" с · "+fx(rate,1)+"/с без передачи потока.";
+    if (t.ik_p95_ms != null) {
+      var channel = {fast:"быстрый", standard:"основной", unknown:"не определён"}[t.ik_channel];
+      txt += " Запрос IK · медиана "+fx(t.ik_p50_ms,2)+" мс · 95% до "+fx(t.ik_p95_ms,2)+
+        " мс · максимум "+fx(t.ik_max_ms,2)+" мс."+(channel ? " Канал SDK · "+channel+"." : "");
+    }
     var warn = state.machine.mode === "servo" && rate <= 1000/ms;
     if (warn) txt += " Для "+ms+" мс нужно больше "+(1000/ms)+"/с. "+
       (ms<40 && rate>31.25 ? "Для проверки в воздухе доступно 40 мс с четвертью подачи." : "Проверьте связь с контроллером.");

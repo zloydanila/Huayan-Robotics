@@ -1,5 +1,10 @@
 # tests/ — автотесты без робота и камеры
 
+[Опыты с периодом 10 мс](../docs/milling_servo10.md) проверяют
+`test_milling_servo10_lab`, `test_milling_check_speed` и `test_servo_esj_protocol`.
+Сравниваются все переданные углы, опорная поправка, остаток буфера,
+статистика времени и определение канала SDK без сети.
+
 Для [герба и задержек](../docs/milling_integration.md#герб-на-столе-и-задержки-контроллера)
 проверьте `test_mill_manual_axes`, `test_milling_check_speed`, `test_milling_servo_latency`,
 `test_milling_cycle`, `test_servo_esj_protocol` и `test_milling_material`.

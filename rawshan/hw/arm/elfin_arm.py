@@ -323,6 +323,17 @@ class ElfinArm:
         v = [float(x) for x in result[0:24]]
         return dict(xyz_max=tuple(v[12:15]), xyz_min=tuple(v[18:21]), planes=[])
 
+    def ik_channel(self):
+        """Report how CPS routes PCS2ACS using connection metadata only. Never open or change a socket."""
+        try:
+            client = self.cps.g_clients[self.box_id]
+            fast = client.fast_port
+            if fast and (fast == client.clientPort or "PCS2ACS" in client.fast_cmd_list):
+                return "fast"
+            return "standard" if fast and client.fast_cmd_list else "unknown"
+        except (AttributeError, IndexError, KeyError, TypeError):
+            return "unknown"
+
     def inverse_kin(self, pose, seed_joints, tcp=None):
         """Joints [J1..J6] (deg) that put the TCP at `pose` [X,Y,Z,Rx,Ry,Rz] (base frame, like
         read_tcp_pose / move_to_pose), on the branch nearest `seed_joints`; None if the

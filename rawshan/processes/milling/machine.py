@@ -1287,15 +1287,23 @@ class Machine:
         joints = tuple(arm.read_joint_pose())
         progress = dict(phase="route")
         timing = dict(ik_calls=0, ik_s=0.0, ticks=0)
+        if hasattr(arm, "ik_channel"):
+            timing["ik_channel"] = arm.ik_channel()
+        # The monotonic clock in some Windows builds steps in ~15.6 ms increments.
+        # Only diagnostics use this timer. Keep watchdog and scheduling clocks unchanged.
+        measure = getattr(time, "perf_counter", time.monotonic)
+        ik_times = []
 
         def solve(p, seed):
             # A single generator advance can call IK twice (first pose or
             # a J6 fallback). Never queue another request after a STOP.
             if self.stop_requested():
                 raise RuntimeError("Запрошен СТОП")
-            t = time.monotonic()
+            t = measure()
             solution = arm.inverse_kin(p, seed, tcp)
-            timing["ik_s"] += time.monotonic() - t
+            seconds = measure() - t
+            ik_times.append(seconds * 1000)
+            timing["ik_s"] += seconds
             timing["ik_calls"] += 1
             return solution
 
@@ -1304,7 +1312,7 @@ class Machine:
         t0 = time.monotonic()
         timing["prepare_s"] = round(t0 - preparing, 3)
         self._check_job = dict(job=job, progress=progress, digest=digest, marks=marks, done=0, total=0,
-                               t0=t0, timing=timing, next_live=0., program=self.program,
+                               t0=t0, timing=timing, ik_times=ik_times, next_live=0., program=self.program,
                                points=len(route), min_z=C.minimum_z(prog, self.zero))
         self.check = None
         self.msg(f"Проверяю «{self.program}»: {len(route)} точек, шаг {step:.0f} мм, через кинематику "
@@ -1348,6 +1356,10 @@ class Machine:
                 marks.append([*p, st, line])
         unchecked = len(j["marks"]) - len(sts)
         timing = j["timing"]
+        if j["ik_times"]:
+            p50, p95, peak = np.percentile(j["ik_times"], (50, 95, 100))
+            timing.update(ik_p50_ms=round(float(p50), 3), ik_p95_ms=round(float(p95), 3),
+                          ik_max_ms=round(float(peak), 3))
         timing["ik_s"] = round(timing["ik_s"], 3)
         self.check = dict(program=j["program"], digest=j["digest"], j6=rep.get("j6"), min_z=j["min_z"], timing=timing,
                           worst=rep["worst"], counts=counts, issues=rep["issues"][:12],

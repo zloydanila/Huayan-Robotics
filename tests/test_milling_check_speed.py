@@ -94,6 +94,9 @@ class CheckSpeed(unittest.TestCase):
         timing = m.check["timing"]
         self.assertEqual(timing["ik_calls"], len(calls))
         self.assertAlmostEqual(timing["ik_s"], len(calls) * delay, delta=.001)
+        for key in ("ik_p50_ms", "ik_p95_ms", "ik_max_ms"):
+            self.assertEqual(timing[key], 12.5)
+        self.assertNotIn("ik_times", timing)
         self.assertEqual(timing["ticks"], len(watchdog))
         self.assertGreater(len(poses), 1)
         self.assertLess(len(poses), len(watchdog))
