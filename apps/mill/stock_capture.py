@@ -1,15 +1,18 @@
 """One stationary observation, independent of the UCS and of the surface scan."""
 import math
+import sys
 import threading
 import time
 from concurrent.futures import Future
 
-from rawshan.processes.milling import check, surface_camera
+from apps.mill import stock_worker
+from rawshan.processes.milling import check
 
 
 class StockCapture:
     """Only the mill service thread publishes results. A cancelled worker cannot publish."""
     def __init__(self):
+        self._observe = stock_worker.isolated if sys.platform == "win32" else stock_worker.observe
         self._rev = time.time_ns() // 1000
         self._pending = None
         self.image = None
@@ -51,23 +54,17 @@ class StockCapture:
 
         def worker():
             try:
-                from rawshan.processes.milling import stock
-                shot = surface_camera.capture(None, None, cancel, raw=True)
+                report = self._observe(cancel)
                 if cancel.is_set():
                     return
-                try:
-                    if shot.blocked:
-                        raise ValueError(shot.blocked)
-                    report = dict(result=stock.detect(shot))
-                    if pose is not None:
-                        try:
-                            from rawshan.calib.to_base import calibration
-                            report["base"] = stock.base_hint(report["result"], pose, calibration())
-                        except (ImportError, OSError, KeyError, TypeError, RuntimeError, ValueError):
-                            report["base_error"] = "Оси базы недоступны. Проверьте hand-eye и привязку глубины"
-                except (ValueError, RuntimeError) as exc:
-                    report = dict(error=str(exc))
-                future.set_result(dict(jpeg=shot.jpeg, info=shot.info, **report))
+                if pose is not None and "result" in report:
+                    try:
+                        from rawshan.calib.to_base import calibration
+                        from rawshan.processes.milling.stock import base_hint
+                        report["base"] = base_hint(report["result"], pose, calibration())
+                    except (ImportError, OSError, KeyError, TypeError, RuntimeError, ValueError):
+                        report["base_error"] = "Оси базы недоступны. Проверьте hand-eye и привязку глубины"
+                future.set_result(report)
             except Exception as exc:
                 future.set_exception(exc)
 

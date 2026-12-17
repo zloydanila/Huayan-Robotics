@@ -58,8 +58,8 @@ _UCS_NAME = re.compile(r"^[\w\- .Ѐ-ӿ]{1,40}$")
 
 # команды страницы и их аргументы (сервер пропускает только эти)
 COMMANDS = {
-    "surface_setup_start": {"rev", "owner", "kind", "size", "clearance"},
-    "surface_setup": {"rev", "kind", "size", "clearance"},
+    "surface_setup_start": {"rev", "owner", "kind", "size", "clearance", "turn"},
+    "surface_setup": {"rev", "kind", "size", "clearance", "turn"},
     "surface_plan": {"rev", "clearance"},
     "surface_adaptive": {"rev", "clearance", "count"},
     "surface_control": {"rev", "clearance"},       # контрольные касания после скана
@@ -866,7 +866,7 @@ class Machine:
         self.job = dict(acc=200.0, cmds=cmds, pauses={}, asked=set(), sent=0, cur=0, start_pose=tuple(pose), seed=seed,
                         t0=time.monotonic(), t_last=0.0, rej_since=None, paused=False, held=False, pause_k=None,
                         prompt="", program=f"подвоз к точке {n}", lift=0.0, what="goto",
-                        done=f"Фреза над точкой {n} (в {UCS_APPROACH_MM:g} мм от плоскости точки 1). Подведите Z− шагами "
+                        done=f"Фреза над точкой {n} (в {UCS_APPROACH_MM:g} мм от плоскости точки 1). Подведите Z− удержанием в режиме "
                              f"«оси детали» до касания и нажмите «Запомнить точку {n}»")
         self.msg(f"Подвожу фрезу к точке {n}: отход на {h-h_now:.1f} мм по +Z, переезд в угол "
                  f"X {tx:g} Y {ty:g} мм программы, остановка в {UCS_APPROACH_MM:g} мм над плоскостью точки 1")
@@ -884,8 +884,8 @@ class Machine:
     def guiding(self):
         return bool(self.guide and self.guide.active)
 
-    def surface_setup(self, kind="", size=None, clearance=None):
-        self.guide = SetupGuide(self, kind, size, clearance)
+    def surface_setup(self, kind="", size=None, clearance=None, turn=0):
+        self.guide = SetupGuide(self, kind, size, clearance, turn)
 
     def surface_plan(self, clearance=20):
         self.guide = SM.ScanGuide(self, clearance) if self.survey.mode == "scan" else Guide(self, clearance)
@@ -908,9 +908,10 @@ class Machine:
             raise RuntimeError("Для независимой проверки нужно 1–3 касания после скана")
         self.guide = SM.VerifyGuide(self, clearance, count)
 
-    def surface_setup_start(self, owner=None, kind="", size=None, clearance=None):
+    def surface_setup_start(self, owner=None, kind="", size=None, clearance=None, turn=0):
         g = self.guide
-        if not isinstance(g, SetupGuide) or (kind, size, clearance) != (g.axes["kind"], g.size, g.clearance):
+        if (not isinstance(g, SetupGuide) or type(turn) is not int or
+                (kind, size, clearance, turn) != (g.axes["kind"], g.size, g.clearance, g.axes["turn"])):
             raise RuntimeError("Настройки изменились. Пересчитайте маршрут UCS")
         g.start_motion(self, owner)
 

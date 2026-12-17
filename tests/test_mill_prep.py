@@ -28,6 +28,9 @@ class Panel(unittest.TestCase):
         self.enterContext(patch.object(paths, "MILLING_DIR", tmp.name))
         self.service = MillService(store_file=str(Path(tmp.name) / "settings.json"))
         self.addCleanup(self.service.shutdown)
+        # Keep the fake camera in this process even when tests run on Windows.
+        from apps.mill import stock_worker
+        self.service.stock._observe = stock_worker.observe
         self.app = create_app(self.service, pendant=False)
         self.client = self.enterContext(TestClient(self.app))
         self.wait(lambda s: s.get("status") == "disconnected")
@@ -119,6 +122,20 @@ class Panel(unittest.TestCase):
             self.assertEqual(self.client.post(cmd+"surface_verify",json=data).status_code,200)
             mock.assert_called_once_with("surface_verify",**data)
 
+    def test_ucs_requires_explicit_turn_and_forwards_it(self):
+        with patch.object(self.service, "command", return_value=True) as command:
+            for name in ("surface_setup", "surface_setup_start"):
+                url = "/mill/api/cmd/"+name
+                args = dict(kind="table", size=0, clearance=20, rev=3)
+                if name.endswith("_start"):
+                    args["owner"] = 4
+                self.assertEqual(self.client.post(url, json=args).status_code, 400)
+                for turn in (True, 180., 45, -90, "0"):
+                    self.assertEqual(self.client.post(url, json=dict(args, turn=turn)).status_code, 400)
+                args["turn"] = 180
+                self.assertEqual(self.client.post(url, json=args).status_code, 200)
+                command.assert_called_with(name, **args)
+
     def test_fit_and_independent_checks_have_distinct_commands(self):
         uri = "/mill/api/cmd/surface_"
         with patch.object(self.service, "command", return_value=True) as command:
@@ -141,6 +158,35 @@ class Panel(unittest.TestCase):
                 if action in ("adaptive", "verify"):
                     body["count"] = 2
                 self.assertEqual(self.client.post(uri + action, json=body).status_code, 400)
+
+    def test_unresponsive_sdk_does_not_block_panel_or_stop(self):
+        import subprocess
+        import sys
+        from apps.mill import stock_worker
+        spawn = subprocess.Popen
+        children = []
+
+        def stall(command, **kwargs):
+            proc = spawn([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+            children.append(proc)
+            return proc
+
+        self.service.stock._observe = stock_worker.isolated
+        with patch.object(stock_worker.subprocess, "Popen", side_effect=stall), \
+                patch.object(stock_worker, "CAPTURE_TIMEOUT", 1.5):
+            for stop in (True, False):
+                self.assertEqual(self.client.post("/mill/api/cmd/stock_capture", json={}).status_code, 200)
+                self.wait(lambda s: s["stock"].get("busy") and children)
+                self.assertTrue(self.client.get("/mill/api/state").json()["stock"]["busy"])
+                self.assertEqual(self.client.post("/mill/api/heartbeat", json={}).status_code, 200)
+                if stop:
+                    self.assertEqual(self.client.post("/mill/api/cmd/stop", json={}).status_code, 200)
+                result = self.wait(lambda s: not s["stock"]["busy"])["stock"]
+                self.assertIn("отменена" if stop else "SDK не ответил", result["error"])
+                self.assertFalse(result["image"])
+                self.service.machine._capture_thread.join(2)
+                self.assertIsNotNone(children.pop().poll())
+                self.assertIsNone(self.service.machine.arm)
 
     def test_stock_without_arm_and_rejected_image_replaces_result(self):
         shot = stock.demo_shot()

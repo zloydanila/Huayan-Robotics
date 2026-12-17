@@ -49,7 +49,7 @@ class SetupTest(unittest.TestCase):
 
     def start(self):
         g = self.m.guide
-        self.cmd("setup_start", owner=7, kind=g.axes["kind"], size=g.size, clearance=g.clearance)
+        self.cmd("setup_start", owner=7, kind=g.axes["kind"], size=g.size, clearance=g.clearance, turn=g.axes["turn"])
         self.m.tick()  # no movement before first heartbeat
         self.assertFalse(self.arm.moves)
         self.pump()
@@ -127,6 +127,67 @@ class SetupTest(unittest.TestCase):
             else:
                 self.assertIsNone(self.m.survey)
                 self.assertEqual(self.m.surface_method, "fast")
+
+    def test_table_turn_controls_route_and_preserves_outward_retract(self):
+        for turn, vx, vy in ((180, -1, 0), (90, 0, 1), (270, 0, -1), (0, 1, 0)):
+            with self.subTest(turn=turn):
+                self.arm.moves.clear()
+                self.arm.p[:] = (300, 10, 100, 180, 0, 0)
+                self.cmd("setup", kind="table", size=3, clearance=20, turn=turn)
+                a = self.m.guide.snapshot()["setup"]
+                self.assertEqual(a["turn"], turn)
+                x, y, z = [vx, vy, 0], [-vy, vx, 0], [0, 0, 1]
+                np.testing.assert_allclose(a["axes"], np.column_stack([x, y, z]), atol=1e-6)
+                with self.assertRaisesRegex(RuntimeError, "Пересчитайте"):
+                    self.cmd("setup_start", owner=7, kind="table", size=3, clearance=20, turn=(turn+90)%360)
+                self.assertFalse(self.arm.moves or self.m.guiding)
+                self.start()
+                np.testing.assert_allclose(np.array(self.arm.moves)[:, :3],
+                                           [[300, 10, 120], [300+53*vx, 10+53*vy, 120],
+                                            [300+53*vx, 10+53*vy, 112]], atol=.001)
+                for _ in range(8):
+                    self.touch()
+                np.testing.assert_allclose(ucs.rot(*self.m.ucs[3:]), a["axes"], atol=1e-6)
+                self.assertIsNotNone(self.m.survey.candidate)
+                self.assertIsNone(self.m.job)
+
+    def test_inconsistent_touch_waits_for_operator_and_can_be_rechecked(self):
+        self.plan()
+        self.start()
+        for _ in range(5):  # +2 mm over a 53 mm baseline is already >2 degrees
+            self.cmd("step", owner=7, step=-2)
+            self.pump()
+        before = len(self.arm.moves)
+        self.assertIn("ΔZ +2.00", self.m.guide.snapshot()["setup"]["contact_issue"])
+        with self.assertRaisesRegex(RuntimeError, "наклон"):
+            self.cmd("next", owner=7)
+        self.assertEqual(self.m.guide.phase, "wait")
+        self.assertIsNone(self.m.points[1])
+        self.assertEqual(len(self.arm.moves), before)
+        self.cmd("step", owner=7, step=.1)
+        self.pump()
+        self.cmd("step", owner=7, step=-.1)
+        self.pump()
+        self.touch(1)
+        self.touch()
+        for _ in range(4):
+            self.cmd("step", owner=7, step=-2)
+            self.pump()
+        with self.assertRaisesRegex(RuntimeError, "1–2–3"):
+            self.cmd("next", owner=7)
+        self.assertIsNone(self.m.points[2])
+        self.assertIsNone(self.m.ucs)
+        self.touch(2)
+        self.assertIsNotNone(self.m.ucs)
+
+    def test_invalid_turn_and_axis_diagnostic(self):
+        for turn in (True, 1, -90, 180., "0", None):
+            with self.assertRaisesRegex(RuntimeError, "направление"):
+                self.cmd("setup", kind="wall", size=0, clearance=20, turn=turn)
+        self.arm.p[4] = 82
+        with self.assertRaisesRegex(RuntimeError, "8.00°"):
+            self.plan()
+        self.assertFalse(self.arm.moves)
 
     def test_wrong_kind_axis_clearance_direction(self):
         for args in (("table",), ("wall", 4), ("wall", 3, 10), ("other",)):

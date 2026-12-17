@@ -212,6 +212,9 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True, *, offlin
                     "surface_next", "surface_hold", "surface_release") and (
                 set(body) != ALL_COMMANDS[name] or set(args) != ALL_COMMANDS[name]):
             return _err("Неполная команда обхода поверхности")
+        if name in ("surface_setup", "surface_setup_start") and (
+                type(args["turn"]) is not int or args["turn"] not in (0, 90, 180, 270)):
+            return _err("Проверьте направление X и Y")
         if name in ("surface_rescan", "surface_verify", "surface_adaptive", "surface_control"):
             counts = {"surface_verify": (1, 2, 3), "surface_adaptive": (2, 5, 7)}.get(name)
             if (not 20 <= args["clearance"] <= 80 or

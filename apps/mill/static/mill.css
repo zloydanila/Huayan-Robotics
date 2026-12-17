@@ -209,11 +209,42 @@ body.tab-surface #col-surface { display: flex; grid-column: span 2; }
 .walk-hold { display:flex; align-items:center; gap:10px; margin:10px 0 6px; }
 .walk-hold-btns { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:6px 0 10px; }
 .walk-hold-btns .rs-jb { height:64px; width:100%; }
-#walk-next { width:100%; margin-top:12px; }
-#walk-control .danger { width:100%; margin-bottom:12px; }
-#walk-control { border-color:var(--blue-h); }
-@media (min-width:801px) { body.walking #col-right { position:sticky; top:68px; } }
-@media (max-width:800px) { body.walking #col-right { order:-1; } }
+#walk-control { order:-1; border-color:var(--blue-h); }
+#walk-control .h { justify-content:space-between; background:#243b58; }
+#walk-control .danger { padding:0 12px; }
+#walk-control .rs-jb { font-size:15px; touch-action:none; }
+#walk-control .rs-jb .ar { font-size:15px; line-height:1; }
+#walk-stage { overflow-wrap:anywhere; }
+#walk-control .walk-fine { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+#walk-next { width:100%; margin:8px 0 6px; height:44px; font-weight:600; }
+#walk-check { font-size:13px; }
+#walk-control .rs-muted { color:var(--text2); }
+@media (min-width:801px) {
+  body.walking #col-right { align-self:stretch; }
+  body.walking #walk-control { position:sticky; top:64px; z-index:5; flex-shrink:0; }
+}
+@media (max-width:1040px) and (min-width:801px) {
+  body.walking #walk-control { top:103px; }
+}
+@media (max-height:740px), (max-width:800px) {
+  #walk-control .in { padding:8px 10px; }
+  #walk-control .h { padding:5px 10px; }
+  #walk-z { margin:2px 0; font-size:15px; }
+  .walk-hold { margin:4px 0; }
+  .walk-hold-btns { margin:4px 0 6px; }
+  .walk-hold-btns .rs-jb { height:47px; }
+  #walk-next { height:38px; margin:6px 0 3px; }
+}
+@media (max-width:800px) {
+  body.walking .rs-body { padding-bottom:430px; }
+  body.walking #walk-control { position:fixed; z-index:8; bottom:0; left:6px; right:6px; box-shadow:0 -6px 24px #151b2499; }
+}
+@media (max-height:510px) {
+  body.walking #walk-control .rs-muted { display:none; }
+  body.walking #walk-control .walk-hold-btns .rs-jb { height:37px; }
+  body.walking #walk-stage { min-height:0; font-size:12px; }
+  body.walking #walk-control .h { padding:2px 10px; }
+}
 .wrist-report { margin: 8px 0; padding: 8px 10px; border-left: 3px solid #5ca3fe; background: #243247; line-height: 1.45; font-variant-numeric: tabular-nums; }
 .wrist-alt { color: #afdaff; margin: 6px 0; }
 

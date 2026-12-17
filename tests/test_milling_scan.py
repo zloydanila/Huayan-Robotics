@@ -304,6 +304,28 @@ class ScanTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "примените"):
             self.m._zcorr()
 
+    def test_rejected_controls_keep_actual_measurements_without_applying(self):
+        self.go_start()
+        s = self.run_scan()
+        s.corners[1:] = [None] * 3
+        s.control = [[x, y, s.candidate(x, y)] for x, y in SM.control_targets(s)]
+        s.control[-1][2] += 4.
+        s.solve()
+        self.assertIsNone(s.candidate)
+        self.assertFalse(s.result)
+        self.assertIn("при исключении точки", s.error)
+        q = s.snapshot()["scan"]["quality"]
+        rows = q["failed_touches"]
+        self.assertEqual(len(rows), 6)
+        self.assertAlmostEqual(rows[-1]["z"], s.control[-1][2])
+        self.assertAlmostEqual(rows[-1]["map_z"] - rows[-1]["z"], rows[-1]["raw"])
+        self.assertAlmostEqual(rows[-1]["loo"], -4, delta=.05)
+        self.assertTrue(q["can_control"])
+        s.control[-1][2] -= 4.
+        s.solve()
+        self.assertIsNotNone(s.candidate, s.error)
+        self.assertNotIn("failed_touches", s.snapshot()["scan"]["quality"])
+
     def test_missing_ucs_support_can_be_recovered_with_controls(self):
         self.go_start()
         s = self.run_scan()

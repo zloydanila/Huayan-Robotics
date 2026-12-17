@@ -8,10 +8,24 @@ from rawshan.processes.milling.guided import Guide, TRANSFER, WAIT_Z, itinerary
 from rawshan.processes.milling.surface import MAX_Z, Survey
 
 
+MAX_AXIS_DEG = 5.
+MAX_TOUCH_DEG = 2.
+TURNS = (0, 90, 180, 270)
+
+
+def orient(axes, turn):
+    """Turn the two in-plane axes together. Never change which side is clear."""
+    if type(turn) is not int or turn not in TURNS:
+        raise RuntimeError("Выберите направление осей и пересчитайте маршрут")
+    x, y, z = axes["rot"].T
+    a, b = ((x, y), (y, -x), (-x, -y), (-y, x))[turn // 90]
+    return dict(axes, rot=np.column_stack([a, b, z]), turn=turn)
+
+
 class SetupGuide(Guide):
     ORDER = (2, 4, 3)  # around the perimeter, ending beside the first row of the grid
 
-    def __init__(self, m, kind, size, clearance):
+    def __init__(self, m, kind, size, clearance, turn=0):
         if kind not in ("wall", "table") or type(size) is not int or size not in (0, 3, 5):
             raise RuntimeError("Выберите стену или пол и способ измерения")
         if clearance is None or not TRANSFER <= clearance <= 80:
@@ -23,13 +37,17 @@ class SetupGuide(Guide):
         self.size = size
         pose = self._initial_pose(m)
         wrist.require_start(m.arm.read_joint_pose(), m.limits, guided=True)
-        self.axes = m._part_axes(pose)
+        self.axes = orient(m._part_axes(pose), turn)
         rot = self.axes["rot"]
         z = rot[:, 2]
-        if (not np.isfinite(rot).all() or self.axes["kind"] != kind or
-                (kind == "wall" and abs(z[2]) > math.sin(math.radians(5))) or
-                (kind == "table" and z[2] < math.cos(math.radians(5)))):
-            raise RuntimeError("Положение фрезы не соответствует выбору стены или пола. Проверьте угол и ось")
+        if not np.isfinite(rot).all():
+            raise RuntimeError("Проверьте ось фрезы и позу первой точки")
+        vertical = math.degrees(math.acos(float(np.clip(z[2], -1, 1))))
+        deviation = abs(vertical - 90) if kind == "wall" else vertical
+        if self.axes["kind"] != kind or deviation > MAX_AXIS_DEG + 1e-8:
+            ref = "горизонтали" if kind == "wall" else "вертикали вниз"
+            raise RuntimeError(f"Ось фрезы отклонена от {ref} на {deviation:.2f}° (допуск {MAX_AXIS_DEG:g}°). "
+                               "Сверьте выбор поверхности, ориентацию и ось по трём ручным касаниям")
         if kind == "wall" and z[:2] @ np.asarray(pose[:2]) >= 0:
             raise RuntimeError("Ось +Z стены направлена от робота. Проверьте ориентацию фрезы")
         t = m.ucs_targets()
@@ -52,6 +70,7 @@ class SetupGuide(Guide):
         self._init_route(stops, pose, [*pose[:3], *U.rpy(rot)], digest)
         self.in_grid = False
         self.current = self.start
+        self.contact_issue = ""
 
     @staticmethod
     def _initial_pose(m):
@@ -103,11 +122,40 @@ class SetupGuide(Guide):
             return super()._contact(m)
         return self.stops[self.index][1][:2], .2
 
+    def _contact_issue(self, m, pose):
+        # Same rounded contact coordinates as Machine._record_point. Check while
+        # still waiting, before committing the touch or releasing the next move.
+        n = self.ORDER[self.index]
+        if n == 4:
+            return ""
+        p1 = np.asarray(m.points[0])
+        last = np.round(m._tip(pose), 3) - p1
+        z = self.axes["rot"][:, 2]
+        if n == 2:
+            dz = float(last @ z)
+            angle = math.degrees(math.asin(min(1., abs(dz) / max(np.linalg.norm(last), 1e-9))))
+            detail = f"1 → 2, ΔZ {dz:+.2f} мм, наклон минимум {angle:.2f}°"
+        else:
+            edge = np.asarray(m.points[1]) - p1
+            normal = np.cross(edge, last)
+            normal /= max(np.linalg.norm(normal), 1e-9)
+            angle = math.degrees(math.acos(float(np.clip(normal @ z, -1, 1))))
+            z4 = float((np.asarray(m.points[3]) - p1) @ normal)
+            if abs(z4) > MAX_Z:
+                return f"Угол 4 на {z4:+.2f} мм от плоскости 1–2–3 (допуск ±{MAX_Z:g} мм). Проверьте касания"
+            detail = f"1–2–3, наклон {angle:.2f}°, ΔZ 2 {edge@z:+.2f}, 3 {last@z:+.2f} мм"
+        if angle > MAX_TOUCH_DEG:
+            return f"{detail} (допуск {MAX_TOUCH_DEG:g}°). При реальном касании остановите обход и проверьте установку"
+        return ""
+
     def _record(self, m, pose, p):
         if self.in_grid:
             return super()._record(m, pose, p)
         if abs(p[2]) > MAX_Z:
             raise RuntimeError("Проверьте касание. Отклонение от плоскости больше 6 мм")
+        issue = self._contact_issue(m, pose)
+        if issue:
+            raise RuntimeError(issue)
         n = self.ORDER[self.index]
         if n == 3:
             # Until the last retract is verified, no other page should see a complete set.
@@ -125,8 +173,9 @@ class SetupGuide(Guide):
                 raise RuntimeError("Программа изменилась. Повторите настройку")
             m._record_point(3, self.last_contact)
             m.ucs_tool()
-            if m.tool_to_part_deg > 2 or abs(m.twist.z4) > MAX_Z:
-                raise RuntimeError("Проверьте наклон детали и перепад высот. Повторите настройку вручную")
+            if m.tool_to_part_deg > MAX_TOUCH_DEG or abs(m.twist.z4) > MAX_Z:
+                raise RuntimeError(f"Наклон фрезы {m.tool_to_part_deg:.3f}° (до {MAX_TOUCH_DEG:g}°), "
+                                   f"перепад угла 4 {m.twist.z4:+.2f} мм (до ±{MAX_Z:g} мм). Проверьте касания")
             m._check_cut_area(prog)
         except RuntimeError:
             m.points[2] = m.point_poses[2] = None
@@ -153,9 +202,13 @@ class SetupGuide(Guide):
             raise RuntimeError("Файл программы изменён. Обход отменён")
         super().tick(m)
         self.current = U.to_ucs(self.frame, m.pose[:3])
+        self.contact_issue = ""
+        if self.phase == "wait" and not self.in_grid and abs(self.current[2]) <= MAX_Z:
+            self.contact_issue = self._contact_issue(m, m.pose)
 
     def snapshot(self):
         return dict(super().snapshot(), setup=dict(
-            kind=self.axes["kind"], extent=self.extent, size=self.size, order=self.ORDER,
+            kind=self.axes["kind"], turn=self.axes["turn"], contact_issue=self.contact_issue,
+            extent=self.extent, size=self.size, order=self.ORDER,
             xyz=self.current, axes=self.axes["rot"].round(5).tolist(), grid=self.in_grid,
             program=self.program, digest=self.digest))

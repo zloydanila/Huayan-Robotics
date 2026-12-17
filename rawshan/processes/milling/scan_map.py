@@ -536,6 +536,8 @@ class ScanSurvey:
         self.error, self.result, self.errors, self.bias = "", {}, [], 0.
         self.grid = self.candidate = self.viewer_grid = None
         self.support = None
+        self.quality.pop("failed_touches", None)
+        touches = []
         self.quality.update(can_control=False, eligible_verify=False, can_rescan=False)
         self.verification = None
         try:
@@ -563,12 +565,12 @@ class ScanSurvey:
                 raise RuntimeError(f"В полосе реза {q['weak']} узлов без опоры. " + advice)
             self.support = support_map(self, dz)
             self.quality.update(can_control=True)
-            touches = []
             points = [(n, c) for n, c in enumerate(self.corners, 1) if c is not None]
             points += [(f"К{k}", c) for k, c in enumerate(self.control, 1)]
             for n, c in points:
                 z, dist = map_at(Z, xs, ys, c[0], c[1])
-                touches.append(dict(n=n, xy=list(c[:2]), raw=None if z is None else z - c[2], dist=dist))
+                touches.append(dict(n=n, xy=list(c[:2]), z=float(c[2]), map_z=z,
+                                    raw=None if z is None else z - c[2], dist=dist))
             have = [t for t in touches if t["raw"] is not None]
             if self.control and (len(self.control) != self.control_count or any(
                     t["raw"] is None for t in touches if isinstance(t["n"], str))):
@@ -595,8 +597,11 @@ class ScanSurvey:
             if not self.control:
                 notes.append("Внутренние точки не проверены касанием. Для гравировки выполните контрольные касания (5)")
             if loo and max(loo) > MAX_LOO:
+                peak = max(have, key=lambda t: abs(t["loo"]))
+                x, y = peak["xy"]
                 raise RuntimeError(f"Карта расходится с касаниями до {max(loo):.2f} мм (допуск {MAX_LOO}). "
-                                   "Проверьте касания или переснимите")
+                                   f"Максимум при исключении точки {peak['n']} (X {x:.2f}, Y {y:.2f}). "
+                                   "Сверьте касания и скан")
             X, Y = np.meshgrid(xs, ys)
             Zfit = Z - fix(X, Y)
             cover = float(np.isfinite(self._crop(Zfit)).mean())
@@ -640,6 +645,9 @@ class ScanSurvey:
                                 eligible_verify=len(self.control) in (5, 7) and len(have) == len(self.control) + 4, note=note)
         except RuntimeError as e:
             self.error = str(e)
+            if touches:
+                # A rejected measurement must never look like an applicable result.
+                self.quality["failed_touches"] = touches
             self.quality.update(state="rescan" if self.quality["can_rescan"] else "blocked", note=self.error)
 
     def _begin_touches(self):
