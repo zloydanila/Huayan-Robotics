@@ -170,7 +170,7 @@ class Material(unittest.TestCase):
         state = dict(mode="servo", program="part.nc", fixed_rpy=[90, 0, 180],
                      ucs=[660, 200, 760, 90, 0, -90], zero=[0, 0, 0],
                      live={"flange": [640, 200, 760, 90, 0, 180]})
-        for dt in (10, 20):
+        for dt in (10, 20, 40):
             plan = P.material_program("part.nc", PROGRAM, digest(PROGRAM), state, period_ms=dt)["playback"]
             self.assertTrue(plan["liveStart"])
             self.assertEqual(plan["period"], dt)
@@ -183,6 +183,10 @@ class Material(unittest.TestCase):
                 fast = plan["data"]
             else:
                 self.assertEqual(fast, plan["data"])
+        exported = P.material_program("part.nc", PROGRAM, digest(PROGRAM), state,
+                                      period_ms=40, review=True)["playback"]
+        self.assertEqual(exported["data"], fast)
+        self.assertNotIn("review", exported)
         with self.assertRaises(P.ProgramError):
             P.material_program("part.nc", PROGRAM, digest(PROGRAM), state, period_ms=8, lift_mm=10)
         air = P.material_program("part.nc", PROGRAM, digest(PROGRAM), state, lift_mm=10)["playback"]

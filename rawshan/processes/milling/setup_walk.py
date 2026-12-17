@@ -22,6 +22,30 @@ def orient(axes, turn):
     return dict(axes, rot=np.column_stack([a, b, z]), turn=turn)
 
 
+def setup_axes(m, pose, kind, turn):
+    """Use one frame for the stationary jog preview and the planned setup route."""
+    axes = orient(m._part_axes(pose), turn)
+    rot = axes["rot"]
+    z = rot[:, 2]
+    if not np.isfinite(rot).all():
+        raise RuntimeError("Проверьте ось фрезы и позу первой точки")
+    vertical = math.degrees(math.acos(float(np.clip(z[2], -1, 1))))
+    deviation = abs(vertical - 90) if kind == "wall" else vertical
+    limit = MAX_TOUCH_DEG if kind == "level" else MAX_AXIS_DEG
+    if axes["kind"] != ("table" if kind == "level" else kind) or deviation > limit + 1e-8:
+        ref = "горизонтали" if kind == "wall" else "вертикали вниз"
+        raise RuntimeError(f"Ось фрезы отклонена от {ref} на {deviation:.2f}° (допуск {limit:g}°). "
+                           "Сверьте выбор поверхности, ориентацию и ось по трём ручным касаниям")
+    if kind == "wall" and z[:2] @ np.asarray(pose[:2]) >= 0:
+        raise RuntimeError("Ось +Z стены направлена от робота. Проверьте ориентацию фрезы")
+    # Only an explicitly selected fixture parallel to base XY uses the base normal.
+    # Keep the actual cutter axis for the independent touch checks.
+    normal = z.copy()
+    if kind == "level":
+        axes = orient(dict(axes, rot=np.eye(3), level=True), turn)
+    return axes, normal
+
+
 class SetupGuide(Guide):
     recheck_setup_pose = True
     ORDER = (2, 4, 3)  # around the perimeter, ending beside the first row of the grid
@@ -42,26 +66,8 @@ class SetupGuide(Guide):
         self.size = size
         pose = self._initial_pose(m)
         wrist.require_start(m.arm.read_joint_pose(), m.limits, guided=True)
-        self.axes = orient(m._part_axes(pose), turn)
+        self.axes, self.tool_normal = setup_axes(m, pose, kind, turn)
         rot = self.axes["rot"]
-        z = rot[:, 2]
-        if not np.isfinite(rot).all():
-            raise RuntimeError("Проверьте ось фрезы и позу первой точки")
-        vertical = math.degrees(math.acos(float(np.clip(z[2], -1, 1))))
-        deviation = abs(vertical - 90) if kind == "wall" else vertical
-        limit = MAX_TOUCH_DEG if kind == "level" else MAX_AXIS_DEG
-        if self.axes["kind"] != ("table" if kind == "level" else kind) or deviation > limit + 1e-8:
-            ref = "горизонтали" if kind == "wall" else "вертикали вниз"
-            raise RuntimeError(f"Ось фрезы отклонена от {ref} на {deviation:.2f}° (допуск {limit:g}°). "
-                               "Сверьте выбор поверхности, ориентацию и ось по трём ручным касаниям")
-        if kind == "wall" and z[:2] @ np.asarray(pose[:2]) >= 0:
-            raise RuntimeError("Ось +Z стены направлена от робота. Проверьте ориентацию фрезы")
-        # Only an explicitly selected fixture parallel to base XY uses the base normal.
-        # Keep the actual cutter axis for the independent touch checks.
-        self.tool_normal = z.copy()
-        if kind == "level":
-            self.axes = orient(dict(self.axes, rot=np.eye(3)), turn)
-            rot = self.axes["rot"]
         t = m.ucs_targets()
         if not t["ok"]:
             raise RuntimeError(t["reason"])

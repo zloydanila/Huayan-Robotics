@@ -204,6 +204,11 @@ function motionReview({program,view,stop,seekTime,compute,paintTime,fmt,stamp}){
       if(!panel.hidden){$("revContent").hidden=true;status.textContent="Пересчёт…";}
     },
     ready(){
+      if(original?.period===40){
+        toggle.disabled=true;
+        toggle.title="Частотное сравнение доступно для 10 и 20 мс";
+        return;
+      }
       if(toggle.disabled){toggle.disabled=false;if(!panel.hidden)open();}
     }};
 }

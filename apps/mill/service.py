@@ -19,7 +19,7 @@ from rawshan.processes.milling.machine import Machine, COMMANDS
 
 log = logging.getLogger("rawshan.mill")
 TICK_S = 0.05               # такт 20 раз в секунду
-CHECK_TICK_S = 0.005        # пауза, пока есть расчёты проверки или потока
+CHECK_TICK_S = 0.005        # пауза, пока есть расчёты потока ServoEsJ
 HEARTBEAT_TIMEOUT_S = 2.0   # страница молчит дольше -- СТОП (если рука движется)
 
 # джог: «держу кнопку» -- страница повторяет jog каждые 100 мс, SpeedL сам остановит руку через JOG_WATCHDOG_S
@@ -141,7 +141,10 @@ class MillService:
             if self.stock.busy:
                 self.stock.poll(self.machine)
             self._update_snapshot()
-            # IK already consumes a bounded time slice. Do not sleep another 50 ms with work pending.
+            # Проверка уже уступила управление после порции IK. Сразу обработать
+            # команды, сторож и позу перед следующей порцией, без паузы Windows.
+            if self.status == "ready" and self.machine._check_job is not None and not self._stopping.is_set():
+                continue
             time.sleep(CHECK_TICK_S if self.machine.calculation_pending else TICK_S)
         self._disconnect()
 

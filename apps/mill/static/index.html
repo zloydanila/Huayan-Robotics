@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rawshan · Фрезеровщик</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/mill/static/mill.css?v=guide-3">
-<link rel="stylesheet" href="/mill/static/prep.css?v=guide-3">
+<link rel="stylesheet" href="/mill/static/mill.css?v=incident-4">
+<link rel="stylesheet" href="/mill/static/prep.css?v=incident-4">
 </head>
 <body class="rs-ui">
 
@@ -184,6 +184,7 @@
             <div id="setup-direction"></div>
             <p class="wz-warn" id="setup-alert" role="status"></p>
             <div class="rs-row">
+              <button id="setup-axes" class="rs-b" hidden>Применить оси к джойстику</button>
               <button id="setup-plan" class="rs-b primary">Рассчитать от точки 1</button>
               <button id="setup-start" class="rs-b warn" hidden>Подтвердить точку 1 и начать →</button>
               <button id="setup-review" class="rs-b primary" hidden>Проверить карту Z →</button>
@@ -419,6 +420,7 @@
         <select id="servo-period" class="rs-inp" autocomplete="off">
           <option value="10">10 мс · 100 точек/с</option>
           <option value="20">20 мс · 50 точек/с · ½ скорости</option>
+          <option value="40">40 мс · 25 точек/с · ¼ скорости</option>
         </select>
       </label>
       <div class="rs-muted" id="mode-note"></div>
@@ -455,7 +457,7 @@
 </div>
 
 <iframe title="Снятие материала в 3D" id="material-frame" hidden style="position:fixed;inset:auto 0 0;width:100%;border:0;z-index:8;height:calc(100% - 54px)"></iframe>
-<script src="/mill/static/prep.js?v=guide-3"></script>
-<script src="/mill/static/mill.js?v=guide-3"></script>
+<script src="/mill/static/prep.js?v=incident-4"></script>
+<script src="/mill/static/mill.js?v=incident-4"></script>
 </body>
 </html>

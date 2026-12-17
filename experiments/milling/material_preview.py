@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path
 
-from rawshan.processes.milling import programs as P
+from rawshan.processes.milling import programs as P, servo
 
 ROOT = Path(__file__).resolve().parents[2]
 STATIC = ROOT / "apps/mill/static"
@@ -67,7 +67,7 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--state", type=Path, help="Снимок /mill/api/state или его поле machine")
-    parser.add_argument("--period-ms", type=int, choices=(10, 20), help="Период плана ServoEsJ")
+    parser.add_argument("--period-ms", type=int, choices=servo.PERIODS_MS, help="Период плана ServoEsJ")
     parser.add_argument("--ucs-zero", action="store_true", help="Сравнить с нулём в точке 1 для быстрого режима")
     args = parser.parse_args()
     if args.output.suffix.lower() != ".html" or args.source.resolve() == args.output.resolve():

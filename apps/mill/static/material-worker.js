@@ -30,7 +30,7 @@ function makeModel(program, cfg) {
   let packed;
   if(plan) {
     const bytes=atob(plan.data);
-    if(bytes.length!==plan.count*16 || ![10,20].includes(plan.period)) throw Error("Повреждён план ServoEsJ");
+    if(bytes.length!==plan.count*16 || ![10,20,40].includes(plan.period)) throw Error("Повреждён план ServoEsJ");
     const buffer=new Uint8Array(bytes.length);
     for(let i=0;i<bytes.length;i++) buffer[i]=bytes.charCodeAt(i);
     packed=new Int32Array(buffer.buffer);

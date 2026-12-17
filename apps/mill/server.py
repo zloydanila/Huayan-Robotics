@@ -27,7 +27,7 @@ from fastapi.staticfiles import StaticFiles  # noqa: E402
  
 from apps.web.server import _SKIP_HEADERS, CONTROLLER_HOST, _RevalidatedStatic, FORWARD_PORTS, start_forwarders  # noqa: E402
 from apps.mill.service import JOG_DIRS, JOG_SPEED, JOG_STEP, SERVICE_COMMANDS, MillService  # noqa: E402
-from rawshan.processes.milling import programs as P  # noqa: E402
+from rawshan.processes.milling import programs as P, servo  # noqa: E402
 from rawshan.processes.milling.machine import COMMANDS  # noqa: E402
  
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -213,7 +213,7 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True, *, offlin
                 return _err("Нужны актуальные оси детали. Обновите страницу")
         args = command_args(name, body)
         if name == "part_frame" and (set(body) != ALL_COMMANDS[name] or set(args) != ALL_COMMANDS[name]
-                or args["kind"] not in ("table", "wall", "ucs") or type(args["turn"]) is not int
+                or args["kind"] not in ("table", "level", "wall", "ucs") or type(args["turn"]) is not int
                 or args["turn"] not in (0, 90, 180, 270) or (args["kind"] == "ucs" and args["turn"])):
             return _err("Проверьте направление X и Y")
         if name == "stock_capture" and body:
@@ -256,8 +256,8 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True, *, offlin
             if not args or set(body) != set(args) or not required.issubset(args):
                 return _err(f"Неполные или некорректные параметры команды «{name}»")
         if name == "run":
-            if "period_ms" in args and args["period_ms"] not in (10, 20):
-                return _err("Период ServoEsJ должен быть 10 или 20 мс")
+            if "period_ms" in args and args["period_ms"] not in servo.PERIODS_MS:
+                return _err("Период ServoEsJ должен быть 10, 20 или 40 мс")
             line = args.get("from_line", 0)
             force = args.get("force", 0)
             if not 0 <= args["lift"] <= 100 or force not in (0, 1) or force and not args["lift"]:

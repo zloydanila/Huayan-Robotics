@@ -1,5 +1,11 @@
 # tests/ — автотесты без робота и камеры
 
+Для [герба и задержек](../docs/milling_integration.md#герб-на-столе-и-задержки-контроллера)
+проверьте `test_mill_manual_axes`, `test_milling_check_speed`, `test_milling_servo_latency`,
+`test_milling_cycle`, `test_servo_esj_protocol` и `test_milling_material`.
+`test_milling_scan_conflict` проверяет полный повтор спорных ракурсов, отмену,
+неполный набор и отказ при недостижимости. Личные архивы не требуются.
+
 Для [настройки стола](../docs/milling_surface.md#автоматический-обход-ucs-и-сетки-z)
 проверьте `test_milling_setup`, `test_milling_guided`, `test_mill_prep` и `test_mill_service`.
 Сравнение карт и контура — `test_milling_scan_speed`, `test_milling_stock`.

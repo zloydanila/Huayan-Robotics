@@ -103,6 +103,35 @@ def connected(H, pairs):
             return seen == active
 
 
+def stitch_report(heights, offsets, conflicts, xs, ys, limit):
+    """Contributors to *all* disputed nodes. The worst pair alone may not be at fault."""
+    report = dict(limit_mm=limit, offsets_mm=[round(float(d), 5) for d in offsets],
+                  participants=[], pairs=[], pair_count=0, peak_mm=None, worst=None)
+    if not conflicts.any():
+        return report
+    z = np.stack([h[conflicts] + d for h, d in zip(heights, offsets)])
+    report["participants"] = np.flatnonzero(np.isfinite(z).any(axis=1)).tolist()
+    # Assign each node once to the pair producing its full post-stitch spread.
+    low, high = np.nanargmin(z, axis=0), np.nanargmax(z, axis=0)
+    k = np.arange(len(low))
+    spread = z[high, k] - z[low, k]
+    worst = int(spread.argmax())
+    row, col = np.nonzero(conflicts)
+    a, b = int(low[worst]), int(high[worst])
+    report.update(peak_mm=float(spread[worst]),
+                  worst=dict(x=float(xs[col[worst]]), y=float(ys[row[worst]]), frames=[a, b],
+                             heights_mm=[float(z[a, worst]), float(z[b, worst])]))
+    pairs = {}
+    for i, j, d in zip(low.tolist(), high.tolist(), spread.tolist()):
+        key = (min(i, j), max(i, j))
+        pair = pairs.setdefault(key, dict(frames=list(key), nodes=0, peak_mm=0.))
+        pair["nodes"] += 1
+        pair["peak_mm"] = max(pair["peak_mm"], d)
+    report["pairs"] = sorted(pairs.values(), key=lambda p: (-p["nodes"], -p["peak_mm"]))[:12]
+    report["pair_count"] = len(pairs)
+    return report
+
+
 def zones(mask, xs, ys, limit=12):
     """Центры крупнейших 8-связных зон информационно. Для плана берётся вся маска."""
     todo = mask.copy()

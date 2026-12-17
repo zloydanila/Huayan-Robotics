@@ -235,9 +235,17 @@ window.MillPrep = function (actions) {
     const scan = p.scan, q = scan && scan.quality, v = scan && scan.verification;
     $("sf-quality").hidden = !q || !p.views || !!(p.guide && p.guide.active);
     if ($("sf-quality").hidden) return;
-    note("sf-coverage", "Полоса реза · "+fmt(q.coverage,2)+"% · "+q.measured+" из "+q.path_nodes,
+    const consistent = q.consistent == null ? "" : "\nБез расхождений "+fmt(q.consistent_coverage,2)+"% · "+q.consistent+" из "+q.path_nodes;
+    note("sf-coverage", "Полоса реза с данными · "+fmt(q.coverage,2)+"% · "+q.measured+" из "+q.path_nodes+consistent,
       q.weak || q.conflict ? "problem" : "");
     const warnings = ["По одному кадру "+q.single, "без опоры "+q.weak, "расхождений "+q.conflict];
+    const st = q.stitch, worst = st && st.worst;
+    if (q.conflict && worst) warnings.push("Максимум "+
+      (Number(st.peak_mm.toFixed(3)) <= st.limit_mm ? "чуть больше "+fmt(st.limit_mm,2) : fmt(st.peak_mm,3))+
+      " мм при допуске "+fmt(st.limit_mm,2)+
+      " мм. Кадры "+worst.frames.join(" и ")+", X "+fmt(worst.x)+" Y "+fmt(worst.y)+" мм");
+    if (q.scan_id) warnings.push("Скан "+q.scan_id);
+    $("sf-rescan").textContent = q.conflict ? "Рассчитать повтор ракурсов" : "Рассчитать досъёмку";
     if (q.edge_missing) warnings.push("вне опоры у кромки "+q.edge_missing);
     note("sf-quality-note", warnings.join(" · ")+(q.note && q.note !== p.error ? ". "+q.note : "")+
       (q.extra.length ? ". Дополнительных кадров "+q.extra.length : "")+

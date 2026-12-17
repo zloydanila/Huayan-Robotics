@@ -373,13 +373,16 @@ class ScanSurvey:
         self.observations = np.zeros_like(self.band, int)
         self.spread = np.zeros_like(self.band, float)
         self.shots, self.poses, self.H = [], [], []
+        self._retaken = {}
+        self._retake_info = None
+        self.folder = None
         self.return_pose = None
         self.extra_rounds = 0
         self.previous_weak = None
         self.verification = self._verify_block = None
-        self.quality = self._progress(self.band & ~self.edge, 0)
+        self.conflicts = np.zeros_like(self.band)
+        self.quality = self._progress(self.band & ~self.edge)
         self.start_pose = self.fp = None
-        self.folder = None
         self.grid = self.candidate = self.viewer_grid = None
         self.support = None
         self.control_count = 5
@@ -458,12 +461,17 @@ class ScanSurvey:
         except Exception:      # noqa: BLE001 -- журнал кадров только для разбора, карту не останавливает
             pass
 
+    def _active(self):
+        # Keep raw shots, matrices and their original shot_NN numbering for audit.
+        return [np.full_like(h, np.nan) if i in self._retaken else h for i, h in enumerate(self.H)]
+
     def _merge(self):
+        active = self._active()
         anchor = next((i for i, h in enumerate(self.H) if np.isfinite(h).any()), 0)
-        dz, self.pairs = stitch(self.H, anchor)
+        dz, self.pairs = stitch(active, self._retaken.get(anchor, anchor))
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)       # узлы, которых не видел ни один кадр
-            stack = np.stack([h + d for h, d in zip(self.H, dz)])
+            stack = np.stack([h + d for h, d in zip(active, dz)])
             Z = np.nanmedian(stack, axis=0)
             self.spread = self._crop(np.nanmax(stack, axis=0) - np.nanmin(stack, axis=0))
         self.merged = despeckle(Z)
@@ -472,7 +480,7 @@ class ScanSurvey:
         self.observations[~np.isfinite(crop)] = 0
         self.holes = self.band & ~self.edge & (self.observations == 0)
         self.conflicts = self.band & (self.spread > NODE_CONFLICT)
-        self.quality = self._progress(self.holes, int(self.conflicts.sum()))
+        self.quality = self._progress(self.holes)
         self.missing = int(np.isnan(crop).sum())
         self.preview = [[round(float(v), 3) if np.isfinite(v) else None for v in row] for row in crop]
         return dz
@@ -480,22 +488,73 @@ class ScanSurvey:
     def _crop(self, Z):
         return Z[EXT:EXT + len(self.y), EXT:EXT + len(self.x)]
 
-    def _progress(self, holes, conflict):
+    def _progress(self, holes):
         total, weak = int(self.band.sum()), int(holes.sum())
         edge = int((self.edge & (self.observations == 0)).sum())
         measured = total - weak - edge
+        # A disputed node can also have been rejected by despeckle. Count it only once.
+        consistent = measured - int((self.conflicts & (self.observations > 0)).sum())
         return dict(state="collecting", path_nodes=total, measured=measured, edge_missing=edge,
+                    scan_id=os.path.basename(self.folder) if self.folder else None,
                     coverage=round(100 * measured / total, 2),
+                    consistent=consistent, consistent_coverage=round(100 * consistent / total, 2),
                     single=int((self.band & (self.observations == 1)).sum()), weak=weak,
-                    conflict=conflict, zones=[], extra=[], can_rescan=False, note="",
+                    conflict=int(self.conflicts.sum()), zones=[], extra=[], can_rescan=False, note="",
                     eligible_verify=False, can_control=False, round=self.extra_rounds)
 
-    def abort_scan(self):
+    def abort_scan(self, reason=None):
         """Зафиксировать отмену независимо от того, успел ли фоновый поток вернуть последний кадр."""
         self.return_pose = self.candidate = self.grid = self.viewer_grid = self.verification = None
-        self._verify_block = self.error = "Обход прерван. Для новой карты начните скан заново"
+        self._verify_block = self.error = reason or "Обход прерван. Для новой карты начните скан заново"
         self.quality.update(state="blocked", note=self.error, can_rescan=False, can_control=False,
                             eligible_verify=False, extra=[])
+
+    def _repeat_views(self, frames):
+        """Only complete local groups, only once, from an unchanged returned scan."""
+        if (self.extra_rounds or self.control or self.return_pose is None or self.start_pose is None
+                or self.fp is None or len(self.poses) != self.views or len(self.H) != self.views
+                or not 2 <= len(frames) <= EXTRA_MAX
+                or len(frames) >= sum(np.isfinite(h).any() for h in self.H)):
+            return []
+        center = np.mean(self.fp, axis=0)
+        start = np.asarray(U.to_ucs(self.ucs, self.start_pose[:3]))
+        extra = []
+        for i in frames:
+            p = self.poses[i]
+            xyz = np.asarray(U.to_ucs(self.ucs, p[:3]))
+            if (not np.isfinite(p).all() or abs(xyz[2] - start[2]) > G.POSE_TOL
+                    or U.axis_angle_deg(p, self.start_pose) > .1):
+                return []
+            x, y = center + (xyz - start)[:2]
+            extra.append(dict(x=float(x), y=float(y), frame=i))
+        return extra
+
+    def _replace_views(self, first, frames, mask, peak):
+        """Commit a complete group after returning. No per-pixel selection of the best Z."""
+        replacements = dict(zip(frames, range(first, self.views)))
+        if self.views != first + len(frames) or len(replacements) != len(frames):
+            raise RuntimeError("Получены не все ракурсы спорной зоны")
+        for old, new in replacements.items():
+            a, b = self.poses[old], self.poses[new]
+            if (not np.isfinite(b).all() or math.dist(a[:3], b[:3]) > G.POSE_TOL
+                    or U.axis_angle_deg(a, b) > .1):
+                raise RuntimeError(f"Не воспроизведена поза кадра {old}")
+            required = mask & np.isfinite(self._crop(self.H[old]))
+            if not np.isfinite(self._crop(self.H[new])[required]).all():
+                raise RuntimeError(f"Кадр {new} не измерил все спорные узлы кадра {old}")
+        before = np.zeros_like(mask)
+        after = np.zeros_like(mask)
+        for i, h in enumerate(self.H):
+            valid = np.isfinite(self._crop(h))
+            if i < first:
+                before |= valid
+            if i not in replacements:
+                after |= valid
+        if (self.band & before & ~after).any():
+            raise RuntimeError("При повторе потеряны измеренные узлы в полосе реза")
+        self._retaken = replacements
+        self._retake_info = dict(original=list(frames), replacement=list(replacements.values()),
+                                 conflict=int(mask.sum()), peak_mm=peak)
 
     def _supplement(self):
         if self.fp is None or self.start_pose is None or self.extra_rounds >= EXTRA_ROUNDS:
@@ -565,20 +624,39 @@ class ScanSurvey:
             if len(self.H) < 2:
                 raise RuntimeError("Мало кадров для карты")
             dz = self._merge()
+            active = self._active()
+            q = self.quality
+            report = Q.stitch_report([self._crop(h) for h in active], dz, self.conflicts,
+                                     self.x, self.y, NODE_CONFLICT)
+            for i in self._retaken:
+                report["offsets_mm"][i] = None
+            q.update(stitch=report, retake=self._retake_info, hole_zones=Q.zones(self.holes, self.x, self.y))
+            q["zones"] = Q.zones(self.conflicts, self.x, self.y) if self.conflicts.any() else q["hole_zones"]
             Z = self.merged
             xs, ys = self.xe, self.ye
             notes = []
             if np.max(np.abs(dz)) > MAX_SEAM:
                 raise RuntimeError(f"Кадры расходятся по Z на {np.max(np.abs(dz)):.1f} мм. Проверьте калибровку "
                                    "камеры (hand-eye) и что рука стояла неподвижно")
-            seam_error = check_overlaps(self.H, dz, self.pairs)
+            seam_error = check_overlaps(active, dz, self.pairs)
+            report["p90_max_mm"] = seam_error
             if self.conflicts.any():
-                self.quality["zones"] = Q.zones(self.conflicts, self.x, self.y)
-                raise RuntimeError(f"В полосе реза {self.quality['conflict']} узлов с расхождением кадров "
-                                   f"больше {NODE_CONFLICT:g} мм после сшивки. Проверьте крепление и переснимите")
+                q["extra"] = self._repeat_views(report["participants"])
+                q["can_rescan"] = bool(q["extra"])
+                a, b = report["worst"]["frames"]
+                peak = f"{report['peak_mm']:.3f}"
+                if float(peak) <= NODE_CONFLICT:
+                    peak = f"чуть больше {NODE_CONFLICT:g}"
+                if q["extra"]:
+                    advice = "Не меняйте позу и деталь. Рассчитайте повтор спорных ракурсов"
+                else:
+                    n = len(report["participants"])
+                    reason = ("Повтор уже выполнен. " if self._retaken else
+                              f"Нужен повтор {n} ракурсов при лимите {EXTRA_MAX}. " if n > EXTRA_MAX else "")
+                    advice = reason + "Проверьте крепления. Начните новый скан или выберите «Точный»"
+                raise RuntimeError(f"После сшивки {q['conflict']} узлов с разбросом больше {NODE_CONFLICT:g} мм. "
+                                   f"Максимум {peak} мм между кадрами {a} и {b}. " + advice)
             if self.holes.any():
-                q = self.quality
-                q["zones"] = Q.zones(self.holes, self.x, self.y)
                 q["extra"] = self._supplement()
                 q["can_rescan"] = bool(q["extra"])
                 advice = ("Рассчитайте досъёмку, не меняя положения руки и детали" if q["extra"] else
@@ -654,7 +732,8 @@ class ScanSurvey:
             self.bias, self.errors = float(plane[0]), [t.get("loo", 0.0) for t in have[1:]]
             self.result = dict(touches=touches, tilt=round(tilt, 2), shift=round(float(plane[0]), 2),
                                control=len(self.control), seam_error=round(seam_error, 3),
-                               seams=[round(float(v), 2) for v in dz], cover=round(100 * cover, 1),
+                               seams=[None if i in self._retaken else round(float(v), 2) for i, v in enumerate(dz)],
+                               cover=round(100 * cover, 1),
                                loo=round(max(loo), 3) if loo else None, notes=notes, folder=self.folder)
             self.preview = [[round(float(v), 3) for v in row] for row in filled]
             self.missing = 0
@@ -835,7 +914,7 @@ def _control_positions(path):
 
 def support_map(s, dz):
     """Ordinal evidence only. Agreement of many views cannot rule out common bias."""
-    stack = np.stack([s._crop(h) + d for h, d in zip(s.H, dz)])
+    stack = np.stack([s._crop(h) + d for h, d in zip(s._active(), dz)])
     count = np.isfinite(stack).sum(axis=0)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -1061,6 +1140,7 @@ class ScanGuide(Guide):
         if s is None or s.mode != "scan":
             raise RuntimeError("Сначала выберите скан камерой")
         self.rescan = rescan
+        self.retake = None
         if s.can_control:
             raise RuntimeError("Скан завершён. Выберите контрольные касания или начните новый скан")
         self.clearance = float(clearance)
@@ -1072,6 +1152,9 @@ class ScanGuide(Guide):
         self.failed = ""
         if self.rescan:
             self._require_rescan(m, pose)
+            if s.quality["conflict"]:
+                self.retake = (s.views, [p["frame"] for p in s.quality["extra"]],
+                               s.conflicts.copy(), s.quality["stitch"]["peak_mm"])
             # При автонаклоне возврат предшествующего прохода — в исходную позу,
             # НЕ в наклонённую позу кадра 0. Повторяем только проверенный наклон.
             at = s.start_pose
@@ -1133,6 +1216,8 @@ class ScanGuide(Guide):
                 continue
             good.append((kind, xyz))
             seed = q
+        if self.retake and bad:
+            raise RuntimeError("Нельзя повторить все спорные ракурсы. Начните новый скан")
         if not good:
             raise RuntimeError("Ни одна позиция скана не достижима рукой. Сдвиньте старт")
         self.unreachable = bad
@@ -1246,10 +1331,12 @@ class ScanGuide(Guide):
         from rawshan.processes.milling import surface_camera
         if self.rescan:
             self._require_rescan(m, pose)
+            if self.retake and m.survey.views != self.retake[0]:
+                raise RuntimeError("Набор кадров изменился. Рассчитайте досъёмку заново")
         surface_camera.session_begin()            # камера открыта весь скан; закроет machine после обхода
         if self.rescan:
             s = m.survey
-            s.previous_weak = s.quality["weak"]
+            s.previous_weak = None if self.retake else s.quality["weak"]
             s.extra_rounds += 1
             s.error, s.return_pose = "", None
             s.quality.update(state="collecting", can_rescan=False, note="", round=s.extra_rounds)
@@ -1270,6 +1357,14 @@ class ScanGuide(Guide):
             return
         s = m.survey
         s.return_pose = list(m._scan_pose())
+        if self.retake:
+            try:
+                s._replace_views(*self.retake)
+            except RuntimeError as exc:
+                s.abort_scan(f"{exc}. Начните новый скан")
+                m.surface_notice = s.error
+                m.msg("Скан: " + s.error, "warn")
+                return
         s.solve()
         if s.error:
             m.surface_notice = s.error

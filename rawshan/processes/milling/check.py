@@ -173,6 +173,9 @@ def program_route(prog, ucs, zero=(0.0, 0.0, 0.0), rpy=None, rapid_mm_s=RAPID_MM
     min_gap = max(0.5, total / max(1, max_points)) if min_gap_mm is None else min_gap_mm
     route, marks = [], []
     zero = np.asarray(zero, float)
+    # The UCS is fixed for the entire check. Preserve from_ucs's order of
+    # operations (including the float conversions) at every retained point.
+    origin, rotation = np.asarray(ucs[:3], float), U.rot(*ucs[3:6])
     pts = []                                            # (point, speed, line) of every move, in order
     entry = entry_rapid(prog, zero=zero)
     for m in prog.moves:
@@ -196,7 +199,7 @@ def program_route(prog, ucs, zero=(0.0, 0.0, 0.0), rpy=None, rapid_mm_s=RAPID_MM
         q = zero + np.asarray(p, float)
         if zcorr is not None:                           # поправка поверхности (четвёртая точка UCS)
             q = q + [0.0, 0.0, zcorr(q[0], q[1])]
-        base = U.from_ucs(ucs, q)
+        base = (origin + rotation @ q[:3]).tolist()
         route.append(((*base, *rpy), speed, f"строка {line}"))
         marks.append((line, tuple(round(c, 3) for c in p)))
     return route, marks, max(5.0, min_gap)

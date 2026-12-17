@@ -58,6 +58,7 @@
 .z-plot { padding:14px; }
 #col-prep .z-plot canvas { height:auto; max-height:360px; margin:12px auto; }
 #sf-quality { margin:12px 0; padding:10px; border:1px solid #617387; border-radius:6px; background:#283545; }
+#sf-coverage { display:block; white-space:pre-line; }
 #sf-quality p { margin:4px 0; }
 #sf-quality .problem,#sf-verified.problem { color:#ffbd76; }
 #sf-verified { color:#76ebcd; white-space:pre-line; }

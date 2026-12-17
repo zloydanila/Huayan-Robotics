@@ -34,6 +34,39 @@ class ManualAxes(unittest.TestCase):
         self.assertEqual(self.m.ucs[:3], [300, 10, 100])
         np.testing.assert_allclose(self.m.snapshot()["jog_rot"], np.diag([-1, -1, 1]), atol=1e-6)
 
+    def test_auto_level_jog_and_first_leg_agree_without_tilt_drift(self):
+        from rawshan.processes.milling.setup_walk import SetupGuide
+        self.rig.arm.p[3:] = (180., 1., 0.)
+        self.m.tick()
+        self.m.command("part_frame", kind="table", turn=0)
+        self.assertGreater(abs(self.m.jog_axes()[2, 0]), .01)
+        for turn, direction in ((0, [1,0,0]), (90, [0,1,0]), (180, [-1,0,0]), (270, [0,-1,0])):
+            old = self.m.axes_rev
+            self.m.command("part_frame", kind="level", turn=turn)
+            self.assertNotEqual(self.m.axes_rev, old)
+            rot = self.m.jog_axes()
+            np.testing.assert_array_equal(rot[:, 0], direction)
+            np.testing.assert_array_equal(rot[:, 2], [0,0,1])
+            self.assertTrue(self.m.snapshot()["part_axes"]["level"])
+            plan = SetupGuide(self.m, "level", 0, 20, turn)
+            np.testing.assert_array_equal(plan.axes["rot"], rot)
+            self.assertFalse(self.rig.arm.moves or self.m.job or self.m.ucs)
+        self.assertIsNone(self.m.points[0])
+
+    def test_level_refuses_invalid_tool_or_measured_ucs(self):
+        self.rig.arm.p[3:] = (180., 2.1, 0.)
+        with self.assertRaisesRegex(RuntimeError, "отклонена"):
+            self.m.command("part_frame", kind="level", turn=90)
+        self.assertIsNone(self.m.part_axes)
+        self.rig.arm.p[3:] = (180., 0., 0.)
+        self.m._store.pop("tool_axis_src")
+        with self.assertRaisesRegex(RuntimeError, "трём"):
+            self.m.command("part_frame", kind="level", turn=90)
+        self.teach_rotated()
+        with self.assertRaisesRegex(RuntimeError, "касаниями"):
+            self.m.command("part_frame", kind="level", turn=90)
+        self.assertFalse(self.rig.arm.moves or self.m.job)
+
     def test_manual_table_preview_and_transfer_agree(self):
         for turn, direction in ((0, [1,0,0]), (90, [0,1,0]), (180, [-1,0,0]), (270, [0,-1,0])):
             with self.subTest(turn=turn):
@@ -123,6 +156,7 @@ class AxesApi(unittest.TestCase):
             self.addCleanup(service.shutdown)
             with TestClient(create_app(service, pendant=False)) as client, patch.object(service, "command", return_value=True) as command:
                 for name, args in (("part_frame", dict(kind="table", turn=180)),
+                                   ("part_frame", dict(kind="level", turn=90)),
                                    ("ucs_goto", dict(n=2)),
                                    ("jog", dict(dir="x+", speed=2, frame=1)),
                                    ("jog_step", dict(dir="y+", speed=2, frame=1, dist=.1))):

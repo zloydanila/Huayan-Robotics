@@ -85,7 +85,7 @@ def playback(prog, scene, correction, machine, period_ms, lift_mm=0., *, review=
     """
     from rawshan.processes.milling import servo, stream
 
-    if period_ms not in (10, 20):
+    if period_ms not in servo.PERIODS_MS:
         raise ValueError("Неверный период потока")
     if not math.isfinite(lift_mm) or lift_mm < 0:
         raise ValueError("Неверная высота прогона")
@@ -115,7 +115,9 @@ def playback(prog, scene, correction, machine, period_ms, lift_mm=0., *, review=
     def package(parts):
         return _pack(prog, parts, cmds, start, frame, zero, scene, period_ms, pct, live, lift_mm)
     plan = package(stages)
-    if review:
+    # At 25 samples/s the 14 and 22 Hz comparison modes are above Nyquist.
+    # Keep the actual plan for offline exports, which always request a review.
+    if review and period_ms != 40:
         from rawshan.processes.milling import trajectory_review as tr
         best, report = tr.choose(cmds, pauses, start, lim.get("acc", stream.ACC_MM_S2), pct, dt, stages)
         plan.update(tr.describe(stages, cmds, start, dt, report["rows"][0]))

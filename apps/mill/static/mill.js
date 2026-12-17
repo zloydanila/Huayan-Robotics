@@ -295,6 +295,7 @@
 
   function servoNotice() {
     if ((state.machine || {}).mode !== "servo") return "";
+    if ($("servo-period").value === "40") return "ServoEsJ 40 мс. Четверть заданной подачи. Проверьте режим резания отдельно.\n";
     return $("servo-period").value === "20" ?
       "ServoEsJ 20 мс. Все перемещения вдвое медленнее заданной скорости.\n" :
       "ServoEsJ 10 мс. Скорость по ползунку.\n";
@@ -376,7 +377,7 @@
   var jogTimer = null, jogBtn = null;
   function startJog(btn) {
     stopJog();
-    if (Date.now() - lastRendered > 1200) return;
+    if (Date.now() - lastRendered > 1200 || autoAxesPending(state.machine)) return;
     var args = {dir:btn.getAttribute("data-jog"), speed:jspeed, frame:frame};
     if (frame === 1) args.axes_rev = state.machine.axes_rev;
     if (jmode === "step") { args.dist = jstep; send("jog_step", args); return; }
@@ -451,6 +452,11 @@
       (trace.dropped ? " · пропущено записей " + trace.dropped : "");
     $("tune-panel").hidden = m.mode !== "servo";
     var t = s.tuning, mode = $("tune-mode").value;
+    if ($("servo-period").value === "40") {
+      $("tune").disabled = $("tune-use").hidden = true;
+      $("tune-report").textContent = "Для 40 мс доступен 3D-просмотр. Для частотного сравнения нужны 10 или 20 мс.";
+      return;
+    }
     var enabled = available && m.check && !m.check.unchecked && m.check.worst !== "bad" && !(m.surface && m.surface.guide);
     $("tune").disabled = !enabled || !!(t && t.busy);
     $("tune-use").hidden = true;
@@ -485,8 +491,30 @@
       if (Math.abs(v[i]) >= .996) return (v[i] < 0 ? "−" : "+")+"XYZ"[i]+" базы";
     return "("+xyz(v,2)+")";
   }
+  function autoAxesPending(m) {
+    if (frame !== 1 || tab !== "ucs" || !setupAuto || m.ucs) return false;
+    var pa = m.part_axes, choice = $("setup-turn").value;
+    return !pa || !choice || pa.turn !== +choice ||
+      (pa.level ? "level" : pa.kind) !== $("setup-kind").value;
+  }
+  function jogDelta(rot, col) {
+    return rot.map(function (row) {
+      var d = row[col]*100;
+      return Math.abs(d)<.005 ? "0" : (d>0?"+":"")+fx(d,2);
+    }).join(" / ");
+  }
   function axesText(m) {
     return m.jog_rot ? "X+ → "+axisText(m.jog_rot,0)+" · Y+ → "+axisText(m.jog_rot,1) : "";
+  }
+  function checkTiming(c) {
+    var t = c.timing;
+    if (!t || !t.ik_calls || !(t.ik_s>0)) return "";
+    var rate = t.ik_calls/t.ik_s, ms = +$("servo-period").value;
+    var txt = "Подготовка "+fx(t.prepare_s,2)+" с · запросы кинематики "+fx(t.ik_s,1)+" с · "+fx(rate,1)+"/с без передачи потока.";
+    var warn = state.machine.mode === "servo" && rate <= 1000/ms;
+    if (warn) txt += " Для "+ms+" мс нужно больше "+(1000/ms)+"/с. "+
+      (ms<40 && rate>31.25 ? "Для проверки в воздухе доступно 40 мс с четвертью подачи." : "Проверьте связь с контроллером.");
+    return '<div class="'+(warn ? "wz-warn" : "rs-muted")+'">'+esc(txt)+'</div>';
   }
   function render(s) {
     var m = s.machine || {}, ready = s.status === "ready", run = m.run, chk = m.checking;
@@ -593,15 +621,20 @@
 
     // джойстик
     var axesOk = !!(m.ucs || m.part_axes);
-    $("jog-axes").hidden = !axesOk;
+    var mismatch = autoAxesPending(m);
+    $("jog-axes").hidden = !axesOk && !mismatch;
     if (axesOk) setHtml($("jog-axes"), frame === 1 ?
       "<b>"+(m.ucs ? "Оси UCS" : "Предварительные оси")+"</b><br>"+esc(axesText(m)) :
       '<span class="wz-warn">Джойстик в базе. Выберите «оси детали» для UCS.</span>');
-    var jogOk = free && !chk && !(frame === 1 && (!axesOk || !m.jog_rot)) && !manualPending(m);
+    if (mismatch) setHtml($("jog-axes"), '<span class="wz-warn">Оси маршрута ещё не применены к джойстику</span>');
+    var jogOk = free && !chk && !mismatch && !(frame === 1 && (!axesOk || !m.jog_rot)) && !manualPending(m);
     document.querySelectorAll("[data-jog]").forEach(function (b) { b.disabled = !jogOk; });
     $("jog-note").textContent = m.surface && m.surface.scanning ? "Идёт съёмка. Джог заблокирован." : !ready ? "Подключитесь, чтобы двигать руку." : busy ? "Идёт программа — джог нельзя." :
+      mismatch ? "Выберите направление и нажмите «Применить оси к джойстику». Для работы в базе выберите «оси базы»." :
       frame === 1 && !axesOk ? "Оси детали: «Фреза перпендикулярно детали» (мастер UCS, шаг 1) или задайте UCS." :
-      frame === 1 && !m.ucs ? "Оси детали по фрезе: X, Y — вдоль детали, Z− — к детали, Z+ — от неё." :
+      frame === 1 && m.jog_rot && tab === "ucs" ?
+        "На 100 мм по X+ смещение X / Y / Z базы, мм  " + jogDelta(m.jog_rot,0) +
+        ". По Y+  " + jogDelta(m.jog_rot,1) + ". Z+ от детали." :
       jmode === "step" ? "Каждое нажатие — шаг " + jstep + " мм." : "Держите кнопку — рука едет; отпустили — стоит.";
 
     var same = preview && preview.ok && preview.name === m.program;
@@ -635,7 +668,7 @@
       h = '<div style="color:' + col + '">' + (c.worst === "ok" ? "Проверка: вся траектория в порядке ✓" :
         "Проверка: красных " + c.counts.bad + ", жёлтых " + c.counts.warn + (c.worst === "bad" ? " — «Старт» нельзя, прогон в воздухе — с подтверждением" : "")) +
         '</div><div class="rs-muted">' + c.calls + " расчётов кинематики за " + c.seconds + " с. На просмотре: красные точки — нельзя, " +
-        "жёлтые — близко к пределу.</div>" + wristReport(c.j6) + (c.issues || []).map(function (it) {
+        "жёлтые — близко к пределу.</div>" + checkTiming(c) + wristReport(c.j6) + (c.issues || []).map(function (it) {
           return '<div style="color:' + (it[0] === "bad" ? C.red : C.orange) + '">' + esc(it[1]) + "</div>";
         }).join("");
     }
@@ -697,9 +730,9 @@
     $("period-row").hidden = m.mode !== "servo";
     $("servo-period").disabled = busy || !!pending.run;
     if (run && run.servo) $("servo-period").value = String(run.servo.period_ms);
-    var slow = $("servo-period").value === "20";
+    var period = +$("servo-period").value;
     $("mode-note").textContent = m.mode === "servo" ?
-      (slow ? "Те же точки, половинная скорость (" + fx(m.speed_pct / 2, 1) + "%). " : "") +
+      (period > 10 ? "Те же точки, подача " + fx(m.speed_pct * 10 / period, 1) + "% от программы. " : "") +
       "Сначала проверьте в воздухе. Ползунок действует со следующего запуска. Пауза останавливает поток." : "";
     var lim = m.limits || {}, rng = m.limits_range;
     if (rng && JSON.stringify(rng) !== limRangeKey) {          // верх полей -- с учётом скорости контроллера
@@ -866,6 +899,7 @@
     setWz(1);
   };
   $("setup-auto").onclick = function () {
+    contactJog();
     setupAuto = true;
     wzTake = 0;
     render(state);
@@ -899,6 +933,7 @@
   }
   ["setup-kind", "setup-turn", "setup-size", "setup-height", "setup-view", "setup-grid-wait"].forEach(function (id) {
     $(id).oninput = function () {
+      stopJog();
       setupDone = null;
       if (id === "setup-kind") $("setup-view").value = "";
       if (id === "setup-view") $("setup-turn").value = this.value;
@@ -906,6 +941,12 @@
       render(state);
     };
   });
+  $("setup-axes").onclick = function () {
+    var m = state.machine, args = setupArgs();
+    if (this.disabled || this.hidden || m.ucs || !$("setup-turn").value || Date.now()-lastRendered > 1200) return;
+    stopJog();
+    send("part_frame", {kind:args.kind, turn:args.turn});
+  };
   $("setup-plan").onclick = function () {
     if (!$("setup-height").reportValidity() || !$("setup-turn").value) return;
     setupDone = null;
@@ -1004,6 +1045,14 @@
     setHtml($("setup-drawing"), t.ok ? setupDrawing({extent:t.size,size:size,turn:rotation},count) : "");
     $("setup-progress").style.width = 100*count/total+"%";
     $("setup-kind").disabled = $("setup-turn").disabled = $("setup-size").disabled = $("setup-height").disabled = active;
+    var apply = $("setup-axes");
+    apply.hidden = active || done || !!m.ucs || !choice || (!autoAxesPending(m) && frame === 1);
+    apply.disabled = !free || !m.axes_rev || !!jogTimer || (kind === "level" && !m.tool_axis_verified);
+    if (!active && !done) {
+      if (m.ucs) desc += "\nДжойстик остаётся в "+(frame === 1 ? "текущей UCS. "+axesText(m) : "осях базы")+". Выбор выше задаёт новый маршрут.";
+      else if (!apply.hidden) desc += "\nЧтобы вести по осям маршрута до точки 1, примените их к джойстику. Рука останется на месте.";
+      if (table && !fromSeat) desc += "\nНе знаете направления базы? В ручном режиме точка 2 задаёт X+ от точки 1, точка 3 — сторону Y+.";
+    }
     $("setup-plan").disabled = !free || !!issue;
     $("setup-plan").hidden = active;
     $("setup-plan").textContent = done ? "Новая настройка" : match ? "Пересчитать" : "Рассчитать от точки 1";
@@ -1561,9 +1610,12 @@
       hint = p.views ? "Сместите камеру к серой зоне. Оставьте в кадре минимум три уже измеренных узла." :
         "В кадре нужна контрастная метка на месте одного из касаний UCS, немного в стороне от кромки. Для «По 3 меткам» все три метки UCS должны быть видны одновременно.";
     } else if (scan && p.scan && p.scan.quality && p.scan.quality.can_rescan) {
-      title = "Нужна досъёмка"; hint = "Оранжевым отмечены центры пропусков. Оставьте руку и заготовку на месте. Рассчитайте только дополнительные кадры.";
+      title = "Нужна досъёмка"; hint = p.scan.quality.conflict ?
+        "Оранжевым отмечены спорные зоны. Оставьте руку и деталь на месте. Рассчитайте повтор всех ракурсов спорных участков." :
+        "Оранжевым отмечены центры пропусков. Оставьте руку и заготовку на месте. Рассчитайте только дополнительные кадры.";
     } else if (p.error) {
-      title = "Карта отклонена"; hint = scan ? "Причина — ниже. Нажмите «Начать заново», поправьте позу камеры и снимите снова." :
+      title = "Карта отклонена"; hint = scan && p.scan && p.scan.quality && p.scan.quality.conflict ?
+        "Кадры расходятся. Проверьте крепление и переснимите всю область или выберите «Точный» для измерения касаниями." : scan ? "Причина — ниже. Нажмите «Начать заново», поправьте позу камеры и снимите снова." :
         "Отмените последнее касание или начните заново.";
     } else if (t && raw) {
       var dx = t[0]-raw[0], dy = t[1]-raw[1];

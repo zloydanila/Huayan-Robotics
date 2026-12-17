@@ -35,13 +35,14 @@ from rawshan.processes.milling import twist as T
 from rawshan.processes.milling.surface import Survey
 from rawshan.processes.milling.guided import Guide
 from rawshan.processes.milling import scan_map as SM
-from rawshan.processes.milling.setup_walk import SetupGuide, orient
+from rawshan.processes.milling.setup_walk import SetupGuide, orient, setup_axes
 from rawshan.processes.milling import ucs as U, wrist
 from rawshan.hw.arm import elfin_kinematics as KIN
 
 CHECK_CALLS_PER_TICK = 400          # расчётов кинематики за такт -- не больше, и не дольше CHECK_TICK_BUDGET_S
 CHECK_TICK_BUDGET_S = 0.08           # (было 20 за такт + пауза 50 мс: ~210 в секунду, TEST_RELIEF2 -- 2,5 мин;
                                      #  джог в это время -- повтор раз в 100 мс, сторож 300 мс: успевает)
+CHECK_LIVE_S = 0.20                # показания позы в панели только во время неподвижного расчёта IK
 MAX_MARKS = 3000                     # отмеченные точки проверки для 3D-просмотра
 LONG_MOVE_MM = 150.0                 # дальше -- нужно второе нажатие
 CONFIRM_WINDOW_S = 10.0
@@ -564,11 +565,17 @@ class Machine:
             if float(axes["rot"][:, 2] @ measured[:, 2]) < math.cos(math.radians(2)):
                 raise RuntimeError("Ось расходится с текущей UCS. Проверьте угол и касания")
             axes.update(rot=measured, turn=None)
+        elif kind == "level":
+            if not self.tool_axis_verified:
+                raise RuntimeError("Сначала проверьте ось фрезы по трём ручным касаниям")
+            axes, _ = setup_axes(self, pose, kind, turn)
         elif kind not in (None, axes["kind"]):
             raise RuntimeError("Положение фрезы изменилось. Сверьте тип поверхности и направление")
         self.axes_rev += 1
         self.part_axes = axes
         source = "по касаниям UCS" if self.ucs is not None else f"по фрезе, поворот {turn}°"
+        if kind == "level":
+            source = f"по XY базы, поворот {turn}°"
         self.msg(f"Оси детали {source}. Z− к детали, Z+ от неё. Фрезу больше не поворачивайте")
         if not self.tool_axis_verified:
             self.msg("Ось фрезы не взята по касаниям: «Подвезти к точке» недоступно. Снимите три точки вручную и "
@@ -1266,6 +1273,7 @@ class Machine:
         self._need_arm()
         self.check_cancel(quiet=True)
         self.check = self._confirm = None
+        preparing = time.monotonic()
         prog, digest = self._parse()
         correction = self._zcorr(digest)
         self._check_cut_area(prog)
@@ -1278,10 +1286,25 @@ class Machine:
         start = (*self._tip(pose), *pose[3:6])
         joints = tuple(arm.read_joint_pose())
         progress = dict(phase="route")
-        job = wrist.check(route, lambda p, seed: arm.inverse_kin(p, seed, tcp), start, joints,
+        timing = dict(ik_calls=0, ik_s=0.0, ticks=0)
+
+        def solve(p, seed):
+            # A single generator advance can call IK twice (first pose or
+            # a J6 fallback). Never queue another request after a STOP.
+            if self.stop_requested():
+                raise RuntimeError("Запрошен СТОП")
+            t = time.monotonic()
+            solution = arm.inverse_kin(p, seed, tcp)
+            timing["ik_s"] += time.monotonic() - t
+            timing["ik_calls"] += 1
+            return solution
+
+        job = wrist.check(route, solve, start, joints,
                           self.limits, self.vmax, self.space, rapid, step, progress)
+        t0 = time.monotonic()
+        timing["prepare_s"] = round(t0 - preparing, 3)
         self._check_job = dict(job=job, progress=progress, digest=digest, marks=marks, done=0, total=0,
-                               t0=time.monotonic(), program=self.program,
+                               t0=t0, timing=timing, next_live=0., program=self.program,
                                points=len(route), min_z=C.minimum_z(prog, self.zero))
         self.check = None
         self.msg(f"Проверяю «{self.program}»: {len(route)} точек, шаг {step:.0f} мм, через кинематику "
@@ -1295,15 +1318,22 @@ class Machine:
 
     def _check_tick(self):
         j = self._check_job
-        t_end = time.monotonic() + CHECK_TICK_BUDGET_S
+        j["timing"]["ticks"] += 1
+        t_end = min(time.monotonic() + CHECK_TICK_BUDGET_S, j["next_live"])
         try:
-            for k in range(CHECK_CALLS_PER_TICK):
+            for _ in range(CHECK_CALLS_PER_TICK):
+                if self.stop_requested():
+                    self.check_cancel(quiet=True)
+                    return
                 j["done"], j["total"] = next(j["job"])
-                if k % 8 == 7 and time.monotonic() > t_end:      # время такта вышло -- остальное в следующем
+                if time.monotonic() >= t_end:
                     break
         except StopIteration as stop:
-            self._check_job = None
-            self._finish_check(j, stop.value)
+            if not self.stop_requested() and not self._discard_stale_program_state():
+                self._check_job = None
+                self._finish_check(j, stop.value)
+            else:
+                self.check_cancel(quiet=True)
         except Exception as e:   # noqa: BLE001 -- сбой расчёта не авария руки: она не движется
             self._check_job = None
             self.msg(f"Проверка прервана: {e}", "warn")
@@ -1317,7 +1347,9 @@ class Machine:
             if st != "ok" and len(marks) < MAX_MARKS:
                 marks.append([*p, st, line])
         unchecked = len(j["marks"]) - len(sts)
-        self.check = dict(program=j["program"], digest=j["digest"], j6=rep.get("j6"), min_z=j["min_z"],
+        timing = j["timing"]
+        timing["ik_s"] = round(timing["ik_s"], 3)
+        self.check = dict(program=j["program"], digest=j["digest"], j6=rep.get("j6"), min_z=j["min_z"], timing=timing,
                           worst=rep["worst"], counts=counts, issues=rep["issues"][:12],
                           n_issues=len(rep["issues"]), marks=marks, calls=rep.get("calls", 0),
                           seconds=round(time.monotonic() - j["t0"], 1), unchecked=max(0, unchecked))
@@ -1367,8 +1399,8 @@ class Machine:
 
     def run(self, lift=0.0, force=0, from_line=0, period_ms=None):
         servo = self._store.get("mode") == "servo"
-        if period_ms is not None and (not servo or period_ms not in (10, 20)):
-            raise RuntimeError("Период 10 или 20 мс доступен только для ServoEsJ")
+        if period_ms is not None and (not servo or period_ms not in SV.PERIODS_MS):
+            raise RuntimeError("Период 10, 20 или 40 мс доступен только для ServoEsJ")
         dt = SV.DT_S if period_ms is None else period_ms / 1000.
         lift = float(lift)
         line_number = float(from_line)
@@ -1754,17 +1786,22 @@ class Machine:
         if self.stop_requested():
             return False
         now = time.monotonic()
-        prefill = min(n, int(SV.PREFILL_S / dt))
+        prefill = min(n, SV.prefill_points(dt))
         if sv.get("prepared") is None:
             if sv["k_ik"] < prefill:
                 return False
             # A long chunk needs sustained IK while the controller consumes one point per dt.
             elapsed = now - sv["calc_start"]
             sv["ik_per_s"] = round(sv["k_ik"] / elapsed, 1) if elapsed > 0 else None
-            if sv["k_ik"] < n and elapsed >= sv["k_ik"] * dt:
-                hint = " Доступен отдельный режим 20 мс с половинной скоростью." if dt == SV.DT_S else ""
-                raise RuntimeError(f"Расчёт ServoEsJ слишком медленный ({sv['k_ik']/elapsed:.0f} точек/с, "
-                                   f"нужно больше {1/dt:g}). Участок не запущен." + hint)
+            # A fully buffered approach used to mask a controller too slow for
+            # the cut. Use that measurement before Init, never start to benchmark.
+            later_stream = (sv["k_ik"] >= SV.BATCH and any(
+                len(c["poses"]) > SV.prefill_points(dt) for c in sv["chunks"][sv["ci"]+1:]))
+            if (sv["k_ik"] < n or later_stream) and elapsed >= sv["k_ik"] * dt:
+                rate = sv["k_ik"] / elapsed
+                why = " Для следующих участков не хватит скорости." if sv["k_ik"] == n else ""
+                raise RuntimeError(f"Расчёт ServoEsJ слишком медленный ({rate:.1f} точек/с, "
+                                   f"нужно больше {1/dt:g}). Участок не запущен." + why + SV.rate_hint(rate, dt))
             sv["operation"] = "InitServoEsJ"
             arm.servo_prepare()
             sv["prepared"] = now = time.monotonic()
@@ -1784,7 +1821,7 @@ class Machine:
         # Coalesce while there is lead. Flush the tail and any low-buffer fragment.
         batch = sv.get("batch", SV.BATCH)
         m = min(batch, len(sv["joints"]))
-        batch_ready = m == batch or sv["k_ik"] == n or ahead <= batch * dt
+        batch_ready = m == batch or sv["k_ik"] == n or ahead <= (batch * dt if dt <= .02 else min(.25, batch * dt))
         if (m and batch_ready and (running or sv["k_push"] < prefill) and ahead < SV.AHEAD_S
                 and now - sv["t_read"] >= SV.READ_EVERY_S):
             sv["operation"] = "ReadServoEsJState"
@@ -1958,6 +1995,13 @@ class Machine:
                 self._record("pose", flange=self.pose, joints=joints, chunk=sv.get("ci"),
                              command=self.job["cur"], latency_s=time.monotonic()-before,
                              paused=self.job["paused"] or self.job["held"], pct=self._speed_pct)
+            elif self._check_job and not (self.job or self.guiding or self.scanning or jogging):
+                # Only the panel uses this pose. Check and run each read a fresh
+                # starting pose via _working_pose. No throttling during motion.
+                now = time.monotonic()
+                if now >= self._check_job["next_live"]:
+                    self._check_job["next_live"] = now + CHECK_LIVE_S
+                    self.pose = self._read_pose()
             else:
                 self.pose = self._read_pose()
         except Exception:
@@ -2042,7 +2086,8 @@ class Machine:
                     trace=self.trace.snapshot() if self.trace else dict(error=self.trace_error),
                     ucs_retract=True, tool_axis_verified=self.tool_axis_verified,
                     axes_rev=self.axes_rev, jog_rot=axes,
-                    part_axes=None if pa is None else dict(kind=pa["kind"], turn=pa.get("turn"), rot=axes),
+                    part_axes=None if pa is None else dict(kind=pa["kind"], level=bool(pa.get("level")),
+                                                          turn=pa.get("turn"), rot=axes),
                     last_servo_error=self.last_servo_error, j6_live=self.j6_live,
                     ucs_targets=self._targets_snapshot(), resume_at=self.resume_at, speed_pct=self._speed_pct,
                     mode=self._store.get("mode", "queue"), limits=self.limits_run,

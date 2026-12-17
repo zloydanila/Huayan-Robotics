@@ -21,6 +21,7 @@ import math
 
 import numpy as np
 
+PERIODS_MS = (10, 20, 40)  # stretch playback only, preserve each sampled pose
 DT_S = 0.01             # dServoTime: точка суставов каждые 10 мс
 LOOKAHEAD_S = 0.05      # dLookaheadTime
 SMOOTH_S = 0.05         # окно усреднения пути, с. Само по себе не ограничивает рывок в XYZ.
@@ -36,6 +37,21 @@ JUMP_FRAC = 0.9         # сустав между соседними точка�
 JUMP_DEFAULT_DEG_S = 90.0
 MAX_SAMPLES = 4_000_000  # 224 МБ поз и индексов, около 11 часов при 100 Гц
 SAMPLE_BLOCK = 65_536
+
+
+def prefill_points(dt):
+    # At 40 ms a single full packet lasts a whole second. Verify at least
+    # two packets (when available) and keep room to aggregate the next one.
+    return max(2 * BATCH, int(PREFILL_S / dt))
+
+
+def rate_hint(rate, dt):
+    # The measured initial rate excludes pushes and most status round trips.
+    # Suggest a slower period only with headroom. It is never applied here.
+    for ms in PERIODS_MS:
+        if ms > round(dt * 1000) and rate > 1.25 * 1000 / ms:
+            return f" Для отдельной проверки в воздухе выберите {ms} мс ({1000//ms} точек/с, {1000//ms}% подачи)."
+    return " Проверьте задержки связи с контроллером. Доступен режим очереди."
 
 
 def _arc(a, via, b, tol=ARC_TOL_MM):

@@ -182,6 +182,8 @@ class OptimizedReplay(M.Machine):
 def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_ms=10, scan=False, preview=None,
            scene="reference", adaptive=0, seed=16, stress="ideal", profile=None, trace_dir=None,
            survey_only=False, optimize=False, verify=0):
+    if period_ms == 40 and profile:
+        raise ValueError("Подбор параметров доступен при 10 и 20 мс")
     if verify:
         scan = True
     # The panel downloads /mill/api/state. Older captures only contain its machine field.
@@ -359,7 +361,7 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
             raise AssertionError(messages[-3:])
         tick()
         if scan:
-            result["vibration"] = tuning.evaluate(chunks, period_ms / 1000)
+            result["vibration"] = tuning.evaluate(chunks, period_ms / 1000) if period_ms != 40 else None
             result["metrics"] = stream_metrics(chunks, arm.recorded, period_ms)
             result["metrics"]["transitions"] = transition_peaks(chunks, job["cmds"], job["start_pose"], period_ms)
             result["plan_s"] = round(sum(c["seconds"] for c in chunks), 3)
@@ -374,7 +376,7 @@ if __name__ == "__main__":
     parser.add_argument("--state", required=True, type=Path, help="JSON machine snapshot with four contacts")
     parser.add_argument("--seed-j6", type=float, default=0.0, help="simulated IK seed only")
     parser.add_argument("--auto-j6", action="store_true", help="repeat setup on the selected simulated winding")
-    parser.add_argument("--period-ms", type=int, choices=(10, 20), default=10)
+    parser.add_argument("--period-ms", type=int, choices=M.SV.PERIODS_MS, default=10)
     parser.add_argument("--preview", type=Path, help="new offline 3D HTML with the applied survey")
     parser.add_argument("--scan", action="store_true", help="synthetic stationary Ferret views and 5 contacts")
     from experiments.milling.scan_cycle_sim import SCENES

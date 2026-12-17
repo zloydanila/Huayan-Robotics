@@ -207,7 +207,7 @@
     $("warnings").textContent="";
     message("Строим поверхность…");
     const inline=$("worker-source");
-    const path=inline?URL.createObjectURL(new Blob([inline.textContent],{type:"text/javascript"})):"material-worker.js?v=3";
+    const path=inline?URL.createObjectURL(new Blob([inline.textContent],{type:"text/javascript"})):"material-worker.js?v=4";
     const worker=new Worker(path);
     model=worker;
     if(inline) URL.revokeObjectURL(path);
