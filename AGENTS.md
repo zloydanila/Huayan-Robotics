@@ -1,12 +1,15 @@
 # Rawshan · инструкции Codex
 
-Начинай с этого файла и `git status -sb`. Выбери одну строку ниже, открой профильную
-документацию и только нужные участки кода и тестов. При ответе ссылайся на нужный
-раздел. Если код изменился, сверь конкретный факт и поправь инструкцию. Не перечитывай
-проект, журнал, SDK или исследования целиком для восстановления контекста.
+Начинай с этого файла и `git status -sb`. До чтения кода открой в Obsidian
+`~/Desktop/Rawshan/00 Главная.md`, `Проект/Карта кода.md` и одну заметку по задаче.
+Для архитектуры используй «Архитектура ПО». Сверь рабочую ветку и открой на GitHub
+[указатель документации](docs/README.md) и нужный раздел ближайшего README.md
+именно этой ветки. Если хранилище или GitHub недоступны, воспользуйся локальными
+Markdown-файлами рабочей копии. Затем читай только нужную функцию и её тесты.
 
-Если задача касается отдельного пакета, начни с ближайшего README.md. Если путь неизвестен,
-выбери его по [указателю](docs/README.md). Читай нужный раздел и соответствующий тест.
+В ответе ссылайся на нужный раздел. Если код изменился, сверь конкретный факт
+и поправь инструкцию. Историю ищи по теме в PROJECT_LOG.md. Не перечитывай проект,
+журнал, SDK или исследования целиком для восстановления контекста.
 При добавлении подсистемы обнови указатель и её README.
 
 | Задача | С чего начать | Где править |
@@ -19,7 +22,7 @@
 | Скан детали, стол, качество сетки | [Скан объекта](docs/object_scan.md) | `rawshan/scan/object/` |
 | Объединение подготовки и лаборатории, полный цикл А4 | [Прогоны, ограничения и команды](docs/milling_integration.md) | `experiments/milling/{scan_cycle_sim,servo_cycle_sim}.py`, `tests/test_milling_integration.py` |
 | Подготовка фрезеровки, Ferret и проверка Z | [Панель без оборудования и карта кода](docs/milling_prep.md) · [G-code](docs/milling_optimize.md) · [Контур](docs/milling_stock.md) · [Досъёмка](docs/milling_rescan.md) | `apps/mill/static/prep.js`, `apps/mill/stock_capture.py`, `rawshan/processes/milling/{optimize,stock,scan_quality,scan_map}.py` |
-| Фрезеровка, UCS, G-code | [Подход](rawshan/processes/milling/README.md) · [Карта Z](docs/milling_surface.md) | `apps/mill/` (8100), `rawshan/processes/milling/` |
+| Фрезеровка, UCS, G-code | [Оси и подвоз](docs/milling_surface.md#подвоз-к-углам-программы) · [Проверка Z](rawshan/processes/milling/README.md#рабочая-глубина-и-быстрые-ходы) · [Квадрат на модели](examples/milling/README.md) | `apps/mill/` (8100), `rawshan/processes/milling/` |
 | Журналы, подбор ServoEsJ, адаптивные касания, сравнение А4 | [Результаты и команды](docs/milling_lab.md) | `rawshan/processes/milling/{telemetry,tuning,scan_map}.py`, `rawshan/station/journal.py`, `experiments/milling/trace_report.py`, `tests/test_milling_lab.py` |
 | ServoEsJ, тряска, скан и пять касаний | [Цикл в модели](rawshan/processes/milling/README.md#герб-а4-со-сканом-и-пятью-касаниями) · [Скан камерой](docs/milling_surface.md#скан-камерой) | `rawshan/processes/milling/{servo,scan_map,guided,machine}.py`, `experiments/milling/{servo_cycle_sim,scan_cycle_sim}.py`, `tests/test_milling_{cycle,scan,servo}.py` |
 | Анализ 3D, пики, зазоры, оптимизация времени | [Методика А4](docs/milling_lab.md#анализ-траектории-и-зазоров) | `rawshan/processes/milling/trajectory_review.py`, `apps/mill/static/material-{review,clearance}.js`, `tests/test_milling_review.py`, `tests/milling_material.cjs` |

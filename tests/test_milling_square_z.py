@@ -1,5 +1,11 @@
 """Stationary square checks and plan generation only, with no controller or files from a shop."""
+from contextlib import contextmanager
+from pathlib import Path
+import time
 import unittest
+from unittest.mock import patch
+
+import numpy as np
 
 import test_milling_machine as fixture
 from rawshan.processes.milling import check, gcode, optimize, programs, servo, stream
@@ -113,3 +119,73 @@ class SquareZ(unittest.TestCase):
         self.assertTrue(gcode.parse(AIR).ok)
         with self.assertRaisesRegex(ValueError, "Строка 5.*Сравнение.*G40.*Фрезеровка → Проверить"):
             optimize.optimize(AIR)
+
+
+class SquareCycle(unittest.TestCase):
+    @contextmanager
+    def setup_fixture(self):
+        import test_milling_setup as setup
+
+        t = setup.SetupTest()
+        try:
+            t.setUp()
+            yield t
+        finally:
+            t.doCleanups()
+
+    def test_rotated_table_with_grid_and_elfin_kinematics(self):
+        from experiments.milling.servo_cycle_sim import Clock, M, sim
+        from rawshan.hw.arm import elfin_kinematics as kin
+
+        path = Path(__file__).resolve().parents[1] / "examples/milling/Square_20x20_D3_Z0_SIM.nc"
+        for mode in ("servo", "queue"):
+            with self.subTest(mode=mode), self.setup_fixture() as t:
+                m, arm = t.m, t.arm
+                m.open_program(programs.save(path.name, path.read_text(encoding="ascii")))
+                arm.p[:] = [700, 80, 330, 180, 0, 0]
+                arm.use_kinematics(kin)
+                messages = []
+                m.msg = lambda text, level="info": messages.append(text)
+
+                def move(pose, **kwargs):
+                    # The contact fixture moves instantly. Keep simulated joints in sync too.
+                    q = arm.inverse_kin(pose, arm.q)
+                    self.assertIsNotNone(q)
+                    t.move(pose, **kwargs)
+                    arm.q = list(q)
+
+                arm.move_to_pose = move
+                m.tick()
+                t.cmd("setup", kind="table", size=3, clearance=20, turn=180)
+                t.start()
+                for _ in range(8):  # P1 is already recorded, then P2, P4, P3 and five more
+                    t.touch()
+                t.cmd("apply")
+                self.assertIsNotNone(m.survey.grid)
+                self.assertEqual(m.zero, [0., 0., 0.])
+                np.testing.assert_allclose(m.points[1], [670.5, 80, 330], atol=.001)
+                m.tick()
+                m.command("mode", mode=mode)
+                m.command("check")
+                deadline = time.monotonic() + 5
+                while m.check is None and time.monotonic() < deadline:
+                    m.tick()
+                    time.sleep(.01)
+                self.assertIsNotNone(m.check, messages[-3:])
+                self.assertEqual(m.check["worst"], "ok")
+                self.assertAlmostEqual(m.check["min_z"], 0.)
+                clock = Clock()
+                clock.now = time.monotonic()
+                with patch.object(M, "time", clock), patch.object(sim, "time", clock):
+                    m.command("run", lift=0)
+                    for _ in range(6000):
+                        clock.sleep(.05)
+                        m.tick()
+                        if m.job is None:
+                            break
+                self.assertIsNone(m.job, messages[-3:])
+                self.assertIn("Программа выполнена", messages[-1])
+                self.assertFalse(any("фильтр углов выключен" in msg for msg in messages))
+                self.assertEqual(bool(arm.servo_log), mode == "servo")
+                self.assertEqual(bool(arm.queued), mode == "queue")
+                np.testing.assert_allclose(arm.p[:3], [674.5, 76.5, 345.], atol=.01)
