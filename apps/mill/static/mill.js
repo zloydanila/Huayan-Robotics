@@ -70,9 +70,13 @@
     }
     var single = ["run", "check", "ucs_goto", "resume", "pause", "ucs_point", "stock_capture", "surface_next", "surface_step", "surface_start", "surface_setup_start"].indexOf(cmd) >= 0;
     if (single && pending[cmd]) return;
-    if (single) pending[cmd] = true;
     args = args || {};
     var m = state.machine || {};
+    if (cmd === "run" && fastServo(m) && (args.force || (m.check && m.check.worst === "bad"))) {
+      cmdError(FAST_BLOCKED);
+      return;
+    }
+    if (single) pending[cmd] = true;
     if (cmd === "part_frame" || cmd === "ucs_goto" || (cmd === "jog_step" && args.frame === 1)) {
       args.axes_rev = m.axes_rev;
     }
@@ -80,7 +84,11 @@
       args.expected = {program:m.program, digest:preview && preview.digest};
       if (cmd === "run") {
         args.expected.mode = m.mode;
-        if (m.mode === "servo") args.period_ms = +$("servo-period").value;
+        if (m.mode === "servo") {
+          args.period_ms = +$("servo-period").value;
+          if (fastServo(m)) args.servo_fast = true;
+          $("servo-calc").disabled = $("servo-period").disabled = true;
+        }
       }
     }
     if (cmd !== "jog_stop") cmdError("");
@@ -293,12 +301,52 @@
       v.map(function (d, i) { return "XYZ"[i] + " " + fx(10 * d, 2); }).join(", ") + " мм.";
   }
 
+  // Only an explicit selection on this page can opt the next run into the experiment.
+  // A run started from another page is displayed without copying its selection.
+  var fastSelected = false;
+  var FAST_BLOCKED = "Для ускоренного расчёта устраните красные точки и повторите проверку, в том числе перед прогоном в воздухе.";
+  function fastServo(m) {
+    return fastSelected && m.mode === "servo" && $("servo-period").value === "10";
+  }
+  $("servo-period").onchange = function () {
+    fastSelected = false;
+    render(state);
+  };
+  $("servo-calc").onchange = function () {
+    fastSelected = this.value === "fast";
+    render(state);
+  };
+  function servoOptions(m, busy, ready) {
+    var sv = m.run && m.run.servo, period = $("servo-period"), calc = $("servo-calc");
+    $("period-row").hidden = m.mode !== "servo";
+    period.disabled = busy || !!pending.run;
+    if (sv) period.value = String(sv.period_ms);
+    var show = m.mode === "servo" && period.value === "10";
+    if (!show || !ready) fastSelected = false;
+    $("servo-calc-row").hidden = !show;
+    calc.disabled = !show || !ready || period.disabled;
+    var fast = sv ? sv.servo_fast === true : fastServo(m);
+    calc.value = fast ? "fast" : "standard";
+    $("mode-note").textContent = m.mode === "servo" ?
+      (+period.value > 10 ? "Те же точки, подача " + fx(m.speed_pct * 10 / +period.value, 1) + "% от программы. " : "") +
+      (fast ? "Без паузы 5 мс между порциями расчёта. Подача не меняется. " : "") +
+      "Сначала проверьте в воздухе. Ползунок действует со следующего запуска. Пауза останавливает поток." : "";
+  }
+  function servoDetails(sv) {
+    if (sv.period_ms !== 10) return "";
+    var text = sv.servo_fast === true ? " · ускоренный расчёт" : " · обычный расчёт";
+    if (Number.isFinite(sv.min_buffer_points)) {
+      text += " · мин. запас при опросе " + sv.min_buffer_points + " точ. (" + (sv.min_buffer_points * 10) + " мс)";
+    }
+    return text;
+  }
   function servoNotice() {
     if ((state.machine || {}).mode !== "servo") return "";
     if ($("servo-period").value === "40") return "ServoEsJ 40 мс. Четверть заданной подачи. Проверьте режим резания отдельно.\n";
     return $("servo-period").value === "20" ?
       "ServoEsJ 20 мс. Все перемещения вдвое медленнее заданной скорости.\n" :
-      "ServoEsJ 10 мс. Скорость по ползунку.\n";
+      "ServoEsJ 10 мс. " + (fastServo(state.machine) ? "Ускоренный расчёт углов (эксперимент)." :
+        "Обычный расчёт углов.") + " Скорость по ползунку.\n";
   }
 
   $("b-air").addEventListener("click", function () {
@@ -309,6 +357,7 @@
       return;
     }
     if (c && c.worst === "bad") {
+      if (fastServo(state.machine)) return cmdError(FAST_BLOCKED);
       if (window.confirm("Проверка нашла красные точки (" + c.counts.bad + ").\nПрогон в воздухе всё равно, на " + lift +
           " мм по +Z детали? Увеличение зазора не гарантирует досягаемость.")) send("run", { lift: lift, force: 1 });
       return;
@@ -325,6 +374,7 @@
     if (!$("from-line").reportValidity()) return;
     var m = state.machine || {}, r = m.resume_at, n = +$("from-line").value;
     var lift = r && r.program === m.program ? +r.lift || 0 : 0, c = m.check;
+    if (fastServo(m) && c && c.worst === "bad") return cmdError(FAST_BLOCKED);
     var txt = lift ? "Прогон в воздухе (+" + lift + " мм) со строки " + n : "Резка со строки " + n;
     var warning = lift && c && c.worst === "bad" ? "Проверка нашла красные точки (" + c.counts.bad + ").\n" : "";
     if (!window.confirm(servoNotice() + warning + txt + " программы «" + m.program + "».\nРука отойдёт по +Z детали и перейдёт к началу строки " + n +
@@ -567,7 +617,7 @@
     $("servo-error").hidden = !failure || !!run;
     if (failure && !run) {
       $("servo-reason").textContent = failure.time + " · " + failure.program + " · " + (failure.phase || "PushServoEsJ") +
-        (failure.period_ms ? " · " + failure.period_ms + " мс" : "") +
+        (failure.period_ms ? " · " + failure.period_ms + " мс" : "") + servoDetails(failure) +
         (failure.chunk ? " · участок " + failure.chunk : "") +
         (failure.accepted != null ? " · принято " + failure.accepted : "") +
         (failure.ik_per_s ? " · " + failure.ik_per_s + " точек/с" : "") +
@@ -648,7 +698,8 @@
     if (!$("material-frame").hidden && ($("material-open").disabled ||
         $("material-frame").dataset.setup !== materialSetup(m))) closeMaterial();
     $("file").disabled = $("prog-list").disabled = opening || busy || !!chk;
-    $("mode-seg").querySelectorAll("button").forEach(function (b) { b.disabled = busy; });
+    $("mode-seg").querySelectorAll("button").forEach(function (b) { b.disabled = busy || !!pending.run; });
+    servoOptions(m, busy, ready);
 
     // проверка
     var why = !ready ? "подключите робота" : !m.ucs ? "задайте UCS" : !m.program ? "откройте программу" : busy ? "идёт программа" : "";
@@ -671,7 +722,8 @@
     else if (c && c.program === m.program) {
       var col = c.worst === "ok" ? C.green : c.worst === "warn" ? C.orange : C.red;
       h = '<div style="color:' + col + '">' + (c.worst === "ok" ? "Проверка: вся траектория в порядке ✓" :
-        "Проверка: красных " + c.counts.bad + ", жёлтых " + c.counts.warn + (c.worst === "bad" ? " — «Старт» нельзя, прогон в воздухе — с подтверждением" : "")) +
+        "Проверка: красных " + c.counts.bad + ", жёлтых " + c.counts.warn + (c.worst === "bad" ?
+          (fastServo(m) ? ". " + FAST_BLOCKED : " — «Старт» нельзя, прогон в воздухе — с подтверждением") : "")) +
         '</div><div class="rs-muted">' + c.calls + " расчётов кинематики за " + c.seconds + " с. На просмотре: красные точки — нельзя, " +
         "жёлтые — близко к пределу.</div>" + checkTiming(c) + wristReport(c.j6) + (c.issues || []).map(function (it) {
           return '<div style="color:' + (it[0] === "bad" ? C.red : C.orange) + '">' + esc(it[1]) + "</div>";
@@ -686,7 +738,7 @@
     // запуск
     var okCheck = c && c.program === m.program && c.worst !== "bad";
     $("b-start").disabled = !!why || !okCheck || !!chk;
-    $("b-air").disabled = !!why || !(c && c.program === m.program) || !!chk;      // при красных -- с подтверждением
+    $("b-air").disabled = !!why || !(c && c.program === m.program) || !!chk || (fastServo(m) && c.worst === "bad");
     $("b-pause").disabled = !run || run.paused;
     $("b-resume").disabled = !run || !run.paused;
     $("b-stop").disabled = !ready;
@@ -694,7 +746,7 @@
     var rk = [m.program, c && c.digest, ra && ra.line, ra && ra.lift].join("/");
     if (rk !== fromKey) { fromKey = rk; $("from-line").value = ra ? ra.line : ""; }
     $("b-from").disabled = !!why || !!run || !!chk || !(c && c.program === m.program) ||
-      (!(ra && ra.lift) && c.worst === "bad");
+      ((fastServo(m) || !(ra && ra.lift)) && c.worst === "bad");
     $("from-note").textContent = ra ? "остановка на строке " + ra.line + (ra.lift ? " (прогон в воздухе +" + ra.lift + " мм)" : "") : "";
     var rh = "";
     if (run) {
@@ -707,7 +759,7 @@
         (run.prompt ? '<div style="color:' + C.orange + '">' + esc(run.prompt) + "</div>" : "");
       if (run.servo) {
         var sv = run.servo, phase = {ik:"расчёт углов", prefill:"заполнение буфера", running:"поток", pause:"пауза"};
-        rh += '<div class="rs-muted">ServoEsJ · ' + sv.period_ms + ' мс · участок ' + sv.chunk + "/" + sv.chunks + " · " +
+        rh += '<div class="rs-muted">ServoEsJ · ' + sv.period_ms + ' мс' + servoDetails(sv) + ' · участок ' + sv.chunk + "/" + sv.chunks + " · " +
           phase[sv.phase] + " · рассчитано " + sv.solved + ", принято " + sv.accepted + " из " + sv.points +
           " точек" + (sv.ik_per_s ? " · при подготовке " + sv.ik_per_s + " точек/с" : "") +
           (sv.filter_reason ? " · фильтр углов отключён (" + esc(sv.filter_reason) + ")" : "") +
@@ -732,13 +784,6 @@
     if (document.activeElement !== $("ovr") && m.speed_pct) { $("ovr").value = m.speed_pct; $("ovr-v").textContent = m.speed_pct + "%"; }
     segOn("mode-seg", "data-mode", m.mode || "queue");
     $("queue-note").hidden = m.mode === "servo";
-    $("period-row").hidden = m.mode !== "servo";
-    $("servo-period").disabled = busy || !!pending.run;
-    if (run && run.servo) $("servo-period").value = String(run.servo.period_ms);
-    var period = +$("servo-period").value;
-    $("mode-note").textContent = m.mode === "servo" ?
-      (period > 10 ? "Те же точки, подача " + fx(m.speed_pct * 10 / period, 1) + "% от программы. " : "") +
-      "Сначала проверьте в воздухе. Ползунок действует со следующего запуска. Пауза останавливает поток." : "";
     var lim = m.limits || {}, rng = m.limits_range;
     if (rng && JSON.stringify(rng) !== limRangeKey) {          // верх полей -- с учётом скорости контроллера
       limRangeKey = JSON.stringify(rng);

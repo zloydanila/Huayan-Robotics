@@ -106,6 +106,8 @@ class Trace:
                 z.writestr("summary.json", encode(dict(version=1, id=self.id, duration_s=self.duration,
                            reason=self.reason, dropped=self.dropped, notes=notes, lift=job["lift"],
                            from_line=job["from_line"], period_s=job.get("servo", {}).get("dt"),
+                           servo_fast=job.get("servo", {}).get("servo_fast", False),
+                           min_buffer_points=job.get("servo", {}).get("min_buffer_points"),
                            start_pose=job["start_pose"], depth_units_mm=.05)))
             part.replace(self.path)
             journal.unlink(missing_ok=True)

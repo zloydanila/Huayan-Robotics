@@ -141,9 +141,10 @@ class MillService:
             if self.stock.busy:
                 self.stock.poll(self.machine)
             self._update_snapshot()
-            # Проверка уже уступила управление после порции IK. Сразу обработать
-            # команды, сторож и позу перед следующей порцией, без паузы Windows.
-            if self.status == "ready" and self.machine._check_job is not None and not self._stopping.is_set():
+            # После порции IK возвращаемся к очереди команд и watchdog. Не пропускаем
+            # опрос позы, публикацию состояния или интервалы ReadServoEsJState.
+            if (self.status == "ready" and not self._stopping.is_set()
+                    and (self.machine._check_job is not None or self.machine.servo_fast_pending)):
                 continue
             time.sleep(CHECK_TICK_S if self.machine.calculation_pending else TICK_S)
         self._disconnect()

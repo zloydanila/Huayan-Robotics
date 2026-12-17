@@ -181,7 +181,9 @@ class OptimizedReplay(M.Machine):
 
 def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_ms=10, scan=False, preview=None,
            scene="reference", adaptive=0, seed=16, stress="ideal", profile=None, trace_dir=None,
-           survey_only=False, optimize=False, verify=0):
+           survey_only=False, optimize=False, verify=0, servo_fast=False):
+    if servo_fast and period_ms != 10:
+        raise ValueError("Ускоренный расчёт требует периода 10 мс")
     if period_ms == 40 and profile:
         raise ValueError("Подбор параметров доступен при 10 и 20 мс")
     if verify:
@@ -220,7 +222,8 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
                 while m.trace.events.qsize() > 2000 and not m.trace.error and time.monotonic() < until:
                     time.sleep(.005)
             if arm.stress and stress != "ideal":
-                clock.sleep(.005 if m.calculation_pending else .05)
+                if not m.servo_fast_pending:
+                    clock.sleep(.005 if m.calculation_pending else .05)
                 clock.sleep(arm.stress.rng.uniform(0., .004))
                 sv = m.job and m.job.get("servo")
                 if (stress == "stall" and sv and sv["started"] is not None
@@ -264,7 +267,7 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
                 raise RuntimeError("Неполная проверка")
             return dict(j6=m.check["j6"], digest=m.check["digest"], counts=m.check["counts"], worst=m.check["worst"],
                         seed_j6=seed_j6, lift=lift, zero=m.zero, period_ms=period_ms,
-                        calls=m.check["calls"], survey=survey)
+                        calls=m.check["calls"], survey=survey, servo_fast=servo_fast)
 
         result = teach_and_check()
         if survey_only:
@@ -284,7 +287,7 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
                 raise RuntimeError("При повторе касаний модель не вышла на выбранный оборот J6")
         if result["worst"] == "bad":
             try:
-                m.command("run", lift=lift, period_ms=period_ms)
+                m.command("run", lift=lift, period_ms=period_ms, servo_fast=servo_fast)
             except RuntimeError as exc:
                 if "красные" in str(exc) and not arm.count and not m.job:
                     return dict(result, blocked=True)
@@ -316,9 +319,9 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
             preview.parent.mkdir(parents=True, exist_ok=True)
             with preview.open("x", encoding="utf-8") as output:
                 output.write(html)
-        m.command("run", lift=lift, period_ms=period_ms)
+        m.command("run", lift=lift, period_ms=period_ms, servo_fast=servo_fast)
         if m._confirm:
-            m.command("run", lift=lift, period_ms=period_ms)
+            m.command("run", lift=lift, period_ms=period_ms, servo_fast=servo_fast)
         if optimize:
             result["optimization"] = m.comparison
             m._record("sim_optimization", **m.comparison)
@@ -351,6 +354,7 @@ def replay(file, state, seed_j6=0, lift=0, log=print, *, auto_j6=False, period_m
                 raise RuntimeError(m.trace.error or f"Неполная телеметрия, пропуски {m.trace.dropped}")
             result["trace"] = str(m.trace.path)
         result["transport"] = arm.stress.report
+        result["min_buffer_points"] = job["servo"]["min_buffer_points"]
         if stress in ("stall", "slow_ik") and m.last_servo_error:
             if m.resume_at or arm.servo is not None:
                 raise AssertionError("Поток не остановлен после сбоя")
@@ -377,6 +381,7 @@ if __name__ == "__main__":
     parser.add_argument("--seed-j6", type=float, default=0.0, help="simulated IK seed only")
     parser.add_argument("--auto-j6", action="store_true", help="repeat setup on the selected simulated winding")
     parser.add_argument("--period-ms", type=int, choices=M.SV.PERIODS_MS, default=10)
+    parser.add_argument("--servo-fast", action="store_true", help="Расчёт без паузы между порциями IK при 10 мс")
     parser.add_argument("--preview", type=Path, help="new offline 3D HTML with the applied survey")
     parser.add_argument("--scan", action="store_true", help="synthetic stationary Ferret views and 5 contacts")
     from experiments.milling.scan_cycle_sim import SCENES
@@ -397,4 +402,4 @@ if __name__ == "__main__":
                             period_ms=args.period_ms, scan=bool(args.scan or args.adaptive or args.survey_only or args.scene != "reference"),
                             preview=args.preview, scene=args.scene, adaptive=args.adaptive, seed=args.seed, verify=args.verify,
                             stress=args.stress, profile=args.profile, trace_dir=args.trace_dir,
-                            survey_only=args.survey_only, optimize=args.optimize), ensure_ascii=False))
+                            survey_only=args.survey_only, optimize=args.optimize, servo_fast=args.servo_fast), ensure_ascii=False))

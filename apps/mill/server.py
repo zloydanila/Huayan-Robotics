@@ -60,7 +60,7 @@ def command_args(name, body):
                     all(isinstance(q, list) and len(q) == 2 and
                         all(type(a) is int and 0 <= a < 16384 for a in q) for q in v)):
                 args[k] = v
-        elif k == "marks":
+        elif k in ("marks", "servo_fast"):
             if type(v) is bool:
                 args[k] = v
         elif k == "dir":
@@ -260,6 +260,8 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True, *, offlin
                 return _err("Период ServoEsJ должен быть 10, 20 или 40 мс")
             line = args.get("from_line", 0)
             force = args.get("force", 0)
+            if args.get("servo_fast") and (args.get("period_ms") != 10 or force):
+                return _err("Ускоренный расчёт доступен только для ServoEsJ 10 мс без force")
             if not 0 <= args["lift"] <= 100 or force not in (0, 1) or force and not args["lift"]:
                 return _err("Укажите подъём от 0 до 100 мм. Для резки нужен явный ноль без force")
             if not float(line).is_integer() or line < 0:

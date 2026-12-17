@@ -414,13 +414,19 @@
       <div class="rs-row" style="margin-top:0"><span class="rs-muted">Скорость</span>
         <input type="range" id="ovr" min="1" max="100" value="30" style="flex:1"><b id="ovr-v">30%</b></div>
       <div id="queue-note" class="rs-muted">Ползунок меняет скорость контроллера (override) сразу, в том числе во время программы.</div>
-      <div class="rs-row"><span class="rs-muted" title="очередь: команды MoveL / MoveC, на коротких отрезках CAM рука почти встаёт на каждом стыке; поток: путь рассчитан заранее, точки через каждые 10 или 20 мс (ServoEsJ)">Движение</span>
+      <div class="rs-row"><span class="rs-muted" title="Очередь MoveL / MoveC или поток ServoEsJ с периодом 10, 20 или 40 мс">Движение</span>
         <span class="rs-seg" id="mode-seg"><button data-mode="queue">Очередь MoveL</button><button data-mode="servo">Поток (проба)</button></span></div>
       <label id="period-row" class="rs-row" hidden>Период потока
         <select id="servo-period" class="rs-inp" autocomplete="off">
           <option value="10">10 мс · 100 точек/с</option>
           <option value="20">20 мс · 50 точек/с · ½ скорости</option>
           <option value="40">40 мс · 25 точек/с · ¼ скорости</option>
+        </select>
+      </label>
+      <label id="servo-calc-row" class="rs-row" hidden>Расчёт углов
+        <select id="servo-calc" class="rs-inp" autocomplete="off" aria-describedby="mode-note">
+          <option value="standard" selected>Обычный · пауза 5 мс</option>
+          <option value="fast">Ускоренный · эксперимент</option>
         </select>
       </label>
       <div class="rs-muted" id="mode-note"></div>
@@ -458,6 +464,6 @@
 
 <iframe title="Снятие материала в 3D" id="material-frame" hidden style="position:fixed;inset:auto 0 0;width:100%;border:0;z-index:8;height:calc(100% - 54px)"></iframe>
 <script src="/mill/static/prep.js?v=incident-4"></script>
-<script src="/mill/static/mill.js?v=incident-4"></script>
+<script src="/mill/static/mill.js?v=servo10-1"></script>
 </body>
 </html>

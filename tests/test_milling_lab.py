@@ -37,6 +37,7 @@ class Lab(unittest.TestCase):
         self.assertEqual(stats["sent"], result["samples"])
         self.assertEqual(stats["events"]["push"], result["packets"])
         self.assertGreater(stats["aligned"], 0)
+        self.assertIs(stats["summary"]["servo_fast"], False)
         self.assertEqual(stats["summary"]["dropped"], 0)
         self.assertEqual(stats["summary"]["reason"], "completed")
         self.assertAlmostEqual(result["chosen"]["seconds"], result["plan_s"])
@@ -45,6 +46,18 @@ class Lab(unittest.TestCase):
             self.assertEqual(z.read("program.nc"), self.file.read_bytes())
             self.assertEqual(len([s for s in z.namelist() if s.endswith(".npz")]), result["survey"]["frames"])
             self.assertEqual(json.loads(z.read("mill_state.json"))["surface"]["scan"]["control"], 5)
+
+    def test_fast_trace_tracks_active_buffer_and_schedule(self):
+        result = self.run_wall(stress="jitter", servo_fast=True, lift=10)
+        stats = report(result["trace"])
+        self.assertIs(stats["summary"]["servo_fast"], True)
+        self.assertEqual(stats["summary"]["period_s"], .01)
+        self.assertEqual(stats["summary"]["reason"], "completed")
+        self.assertEqual(stats["summary"]["min_buffer_points"], stats["min_buffer_samples"])
+        self.assertEqual(result["min_buffer_points"], stats["min_buffer_samples"])
+        self.assertGreater(result["min_buffer_points"], 0)
+        with self.assertRaisesRegex(ValueError, "10 мс"):
+            self.run_wall(servo_fast=True, period_ms=20)
 
     def test_archive_api_requires_completed_current_job(self):
         from fastapi.testclient import TestClient

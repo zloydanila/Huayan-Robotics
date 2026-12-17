@@ -89,7 +89,7 @@ COMMANDS = {
     "program": {"program"},
     "check": set(),
     "check_cancel": set(),
-    "run": {"lift", "force", "from_line", "period_ms"},  # lift > 0: прогон в воздухе, вся программа выше на столько мм;
+    "run": {"lift", "force", "from_line", "period_ms", "servo_fast"},  # lift > 0: прогон в воздухе, вся программа выше на столько мм;
                                     # force=1 -- прогон в воздухе несмотря на красные точки проверки;
                                     # from_line > 0 -- продолжить со строки (подъём, подход, дальше по программе)
     "pause": set(),
@@ -405,7 +405,7 @@ class Machine:
             except (RuntimeError, ValueError) as exc:
                 # A second click after an abort must not erase the failed controller operation.
                 if not self.last_servo_error or self.last_servo_error.get("phase") == "preflight":
-                    self._servo_failure(str(exc))
+                    self._servo_failure(str(exc), servo_fast=kw.get("servo_fast") is True)
                 raise
         return getattr(self, {"program": "open_program", "speed": "set_speed", "mode": "set_mode",
                               "check": "start_check", "limits": "set_limits",
@@ -1409,8 +1409,12 @@ class Machine:
     def _servo_stages(self, cmds, pauses, pose, acc, pct, dt):
         return SV.chunks(cmds, pauses, pose, acc, pct, playback_dt=dt)
 
-    def run(self, lift=0.0, force=0, from_line=0, period_ms=None):
+    def run(self, lift=0.0, force=0, from_line=0, period_ms=None, servo_fast=False):
         servo = self._store.get("mode") == "servo"
+        if type(servo_fast) is not bool:
+            raise RuntimeError("Некорректный выбор расчёта ServoEsJ")
+        if servo_fast and (not servo or period_ms != 10 or force):
+            raise RuntimeError("Ускоренный расчёт требует ServoEsJ 10 мс и проверки без красных точек")
         if period_ms is not None and (not servo or period_ms not in SV.PERIODS_MS):
             raise RuntimeError("Период 10, 20 или 40 мс доступен только для ServoEsJ")
         dt = SV.DT_S if period_ms is None else period_ms / 1000.
@@ -1466,7 +1470,7 @@ class Machine:
             raise RuntimeError("в программе нет перемещений")
         far = max((c["to"] for c in cmds[:3] if c.get("approach")),
                   key=lambda p: math.dist(p[:3], pose[:3]), default=cmds[0]["to"])
-        action = (digest, lift, force, from_line, self._store.get("mode"), dt)
+        action = (digest, lift, force, from_line, self._store.get("mode"), dt, servo_fast)
         if not self._long_move_ok(far, "к началу программы", action):
             return
         C.check_entry(arm, pose, cmds, self.limits, self.vmax, self.space, self.stop_requested)
@@ -1495,6 +1499,7 @@ class Machine:
                         plan=None if servo else _plan_times(cmds, lim["acc"]), t_move=0.0, t_tick=time.monotonic())
         if servo:
             self.job["servo"] = dict(chunks=chunks, dt=dt, ci=0, joints=[], k_ik=0, k_push=0, started=None, t_read=0.0,
+                                     servo_fast=servo_fast, min_buffer_points=None,
                                      seed=list(seed), jump=SV.jump_limits(self.vmax), pct=self._speed_pct)
         self._trace_begin()
         self.resume_at = None
@@ -1504,7 +1509,9 @@ class Machine:
             what += f" со строки {from_line}"
         if servo:
             tot = sum(c["seconds"] for c in self.job["servo"]["chunks"])
-            what += f" ПОТОКОМ (ServoEsJ, {dt*1000:g} мс, {len(self.job['servo']['chunks'])} кусков, по расчёту {tot / 60:.1f} мин)"
+            schedule = "ускоренный" if servo_fast else "обычный"
+            what += (f" ПОТОКОМ (ServoEsJ, {dt*1000:g} мс, {schedule} расчёт, "
+                     f"{len(self.job['servo']['chunks'])} кусков, по расчёту {tot / 60:.1f} мин)")
         effective_pct = self._speed_pct * SV.DT_S / dt
         self.msg(f"{what}: «{self.program}», {len(cmds)} команд ({len(cmds) - n_arc} прямых, {n_arc} дуг), "
                  f"скорость {effective_pct:g}%. Z: {self._z_source()}. СТОП -- красная кнопка. Сначала отход по +Z "
@@ -1683,16 +1690,17 @@ class Machine:
                 return False
         return s["sent"] >= n and idle and now - s["t_last"] > 0.5
 
-    def _servo_failure(self, reason, job=None):
+    def _servo_failure(self, reason, job=None, *, servo_fast=False):
         code = re.search(r"code=(\d+)", reason)
         info = dict(reason=reason, time=time.strftime("%Y-%m-%d %H:%M:%S"),
-                    program=self.program, phase="preflight", started=False,
+                    program=self.program, phase="preflight", started=False, servo_fast=servo_fast,
                     code=int(code[1]) if code else None)
         if job:
             sv = job["servo"]
             info.update(period_ms=round(sv["dt"] * 1000), chunk=sv["ci"]+1, solved=sv["k_ik"], accepted=sv["k_push"],
                         started=sv["started"] is not None, phase=sv.get("operation", "ik"),
-                        state_before=sv.get("feedback"), ik_per_s=sv.get("ik_per_s"))
+                        state_before=sv.get("feedback"), ik_per_s=sv.get("ik_per_s"),
+                        servo_fast=sv.get("servo_fast", False), min_buffer_points=sv.get("min_buffer_points"))
             info.update(sv.get("rejection", {}))
         self.last_servo_error = info
 
@@ -1709,6 +1717,17 @@ class Machine:
             return False
         n = len(sv["chunks"][sv["ci"]]["poses"])
         return sv["k_ik"] < self._servo_target(sv, n)
+
+    @property
+    def servo_fast_pending(self):
+        """Only skip the service sleep when the next tick can actually calculate more poses."""
+        job = self.job
+        sv = job and job.get("servo")
+        if (not sv or not sv.get("servo_fast") or sv["dt"] != SV.DT_S or job.get("held")
+                or self.stop_requested() or not self.calculation_pending):
+            return False
+        pause = sv["chunks"][sv["ci"]]["pause_k"]
+        return pause is None or pause in job["asked"]
 
     def _servo_solve(self, s, sv, ch, n):
         """Keep a bounded lookahead and validate the actual sampled motion, including lift and resume."""
@@ -1822,10 +1841,14 @@ class Machine:
         if not running and now - sv["prepared"] > 5.0:
             raise RuntimeError("ServoEsJ: за 5 с буфер не подготовлен")
         if running:
+            # The controller may already be consuming the buffer during the Start RPC.
+            # Only tighten the fast path deadline. Keep pacing and completion relative to its ACK.
+            origin = sv["start_request"] if sv.get("servo_fast") else sv["started"]
+            budget = sv["k_push"] * dt
             elapsed = now - sv["started"]
             if elapsed > ch["seconds"] + 10:
                 raise RuntimeError("ServoEsJ: нет подтверждения завершения участка")
-            if sv["k_push"] < n and elapsed >= sv["k_push"] * dt:
+            if sv["k_push"] < n and now - origin >= budget:
                 raise RuntimeError("ServoEsJ: закончился расчётный запас точек, дальнейшая отправка отменена")
         # Never launch an empty controller buffer. Limit the lead and discard acknowledged points.
         ahead = sv["k_push"] * dt - (elapsed if running else 0.0)
@@ -1843,10 +1866,18 @@ class Machine:
             state = sv["feedback"] = getattr(arm, "servo_state_before", None)
             self._record("buffer", chunk=sv["ci"], feedback=state, sent=sv["k_push"],
                          latency_s=sv["t_read"]-read_at, ready=ready)
-            if running and sv["t_read"] - sv["started"] >= sv["k_push"] * dt:
+            if running and sv["t_read"] - origin >= budget:
                 raise RuntimeError("ServoEsJ: за время опроса закончился запас точек")
             if state and len(state) == 3 and getattr(arm, "servo_count_verified", False):
                 index = int(state[1])
+                if running:
+                    # Use only acknowledged counters during consumption, excluding initial prefill.
+                    pending = int(state[2]) - index
+                    minimum = sv.get("min_buffer_points")
+                    if minimum is None or pending < minimum:
+                        sv["min_buffer_points"] = pending
+                    if sv.get("servo_fast") and pending <= 0:
+                        raise RuntimeError("ServoEsJ: нет подтверждённого запаса точек")
                 if not running and index:
                     raise RuntimeError("ServoEsJ: индекс изменился до старта")
                 if running and index >= sv["k_push"]:
@@ -1882,6 +1913,10 @@ class Machine:
                                  commands=ch["cmd"][k:k+m].copy())
                 sv["k_push"] += m
                 del sv["joints"][:m]
+                if running and sv.get("servo_fast") and sv["last_push_at"] - origin >= budget:
+                    # An ACK does not tell us when the controller actually accepted the points.
+                    # Never retry this packet or infer an accurate resume line after a late response.
+                    raise RuntimeError("Поздний ответ PushServoEsJ. Непрерывность потока не подтверждена")
         if not running:
             if sv["k_push"] < prefill or self.stop_requested():
                 return False
@@ -1915,9 +1950,15 @@ class Machine:
             if time.monotonic() - sv["prepared"] > 5.0:
                 raise RuntimeError("ServoEsJ: истекло время проверки буфера перед стартом")
             sv["operation"] = "StartServoEsJ"
+            if sv.get("servo_fast"):
+                sv["start_request"] = time.monotonic()
             arm.servo_begin(dt, SV.LOOKAHEAD_S)
             sv["started"] = time.monotonic()
-            self._record("start", chunk=sv["ci"], period_s=dt, ik_per_s=sv.get("ik_per_s"))
+            self._record("start", chunk=sv["ci"], period_s=dt, ik_per_s=sv.get("ik_per_s"),
+                         servo_fast=sv.get("servo_fast", False))
+            if (sv.get("servo_fast") and sv["k_push"] < n
+                    and sv["started"] - sv["start_request"] >= sv["k_push"] * dt):
+                raise RuntimeError("Поздний ответ StartServoEsJ. Непрерывность потока не подтверждена")
             sv["operation"] = "running"
             return False
         i = min(int((now - sv["started"]) / dt), sv["k_push"] - 1, n - 1)
@@ -1950,7 +1991,8 @@ class Machine:
                  else "prefill" if sv.get("prepared") is not None else "ik")
         stream = dict(period_ms=round(sv["dt"]*1000), chunk=sv["ci"] + 1, chunks=len(sv["chunks"]), phase=phase,
                       points=len(sv["chunks"][sv["ci"]]["poses"]), solved=sv["k_ik"], accepted=sv["k_push"],
-                      ik_per_s=sv.get("ik_per_s"), filter_reason=getattr(sv.get("filter"), "reason", ""))
+                      ik_per_s=sv.get("ik_per_s"), filter_reason=getattr(sv.get("filter"), "reason", ""),
+                      servo_fast=sv.get("servo_fast", False), min_buffer_points=sv.get("min_buffer_points"))
         return dict(remaining_s=round(left), plan_pct=round(100.0 * (1 - left / total), 1), slow=None,
                     servo=stream)
 
