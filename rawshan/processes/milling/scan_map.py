@@ -83,14 +83,18 @@ def sample_heights(shot, xs, ys, offset, maxz=MAX_ABS_Z):
     r = min(2.5, .45 * dx, .45 * dy)
     ok = (i >= 0) & (j >= 0) & (i < nx) & (j < ny) & ((x - xs[0] - i * dx) ** 2 + (y - ys[0] - j * dy) ** 2 < r * r)
     ids, heights = (j * nx + i)[ok], z[ok]
-    order = np.argsort(ids)
-    keys, pos, counts = np.unique(ids[order], return_index=True, return_counts=True)
-    for key, start, count in zip(keys, pos, counts):
-        if count < 10:
-            continue
-        lo, med, hi = np.percentile(heights[order[start:start + count]], [10, 50, 90])
-        if abs(med) <= maxz and hi - lo <= NODE_SPREAD:
-            out[key] = med
+    # ID уже лежат в пределах сетки. Считаем пиксели без повторной сортировки,
+    # а процентили узлов с одинаковым числом отсчётов вычисляем одним вызовом.
+    counts = np.bincount(ids, minlength=nx * ny)
+    keys = np.flatnonzero(counts >= 10)
+    starts = np.cumsum(counts) - counts
+    heights = heights[np.argsort(ids, kind="stable")]
+    for count in np.unique(counts[keys]):
+        group = keys[counts[keys] == count]
+        samples = heights[starts[group, None] + np.arange(count)]
+        lo, med, hi = np.percentile(samples, [10, 50, 90], axis=1)
+        good = (np.abs(med) <= maxz) & (hi - lo <= NODE_SPREAD)
+        out[group[good]] = med[good]
     return out.reshape(ny, nx)
 
 
@@ -180,23 +184,40 @@ def map_at(Z, xs, ys, x, y, reach=0):
 
 def cut_path(prog, zero):
     """Контроль покрытия вдоль каждого реза, без перемычек между раздельными ходами."""
-    blocks, count = [], 0
-    for m in prog.moves:
-        if m.kind != "cut":
+    limit = 1_000_000
+    overflow = "Слишком длинная траектория для скана. Разделите программу"
+    points, ends = [], []
+    for move in prog.moves:
+        if move.kind != "cut" or not len(move.pts):
             continue
-        xy = np.asarray(m.pts, float)[:, :2]
-        delta = np.diff(xy, axis=0)
-        n = np.maximum(1, np.ceil(np.linalg.norm(delta, axis=1) / (STEP / 2)).astype(int))
-        count += int(n.sum()) + 1
-        if count > 1_000_000:
-            raise RuntimeError("Слишком длинная траектория для скана. Разделите программу")
-        if np.max(n, initial=0) > 1:
-            xy = np.vstack([*(np.linspace(a, b, k, endpoint=False)
-                             for a, b, k in zip(xy, xy[1:], n)), xy[-1]])
-        blocks.append(xy)
-    if not blocks:
+        if len(points) + len(move.pts) > limit:
+            raise RuntimeError(overflow)
+        points.extend(move.pts)
+        ends.append(len(points) - 1)
+    if not points:
         raise RuntimeError("Нет ходов резки для карты Z")
-    return np.vstack(blocks) + np.asarray(zero[:2])
+
+    # Считаем длины за один проход. Последняя точка хода остаётся в выборке
+    # ровно один раз, независимо от расстояния до начала следующего хода.
+    xy = np.asarray(points, float)[:, :2]
+    delta = np.diff(xy, axis=0)
+    delta[ends[:-1]] = 0.
+    steps = np.ceil(np.linalg.norm(delta, axis=1) / (STEP / 2))
+    if not np.all(steps <= limit):
+        raise RuntimeError(overflow)
+    counts = np.ones(len(xy), dtype=np.int64)
+    counts[:-1] = np.maximum(1, steps)
+    if counts.sum() > limit:
+        raise RuntimeError(overflow)
+    long = np.flatnonzero(counts > 1)
+    if long.size:
+        starts = np.cumsum(counts) - counts
+        expanded = np.repeat(xy, counts, axis=0)
+        for k in long:
+            start, n = starts[k], counts[k]
+            expanded[start:start+n] = np.linspace(xy[k], xy[k+1], n, endpoint=False)
+        xy = expanded
+    return xy + np.asarray(zero[:2])
 
 
 def check_overlaps(H, dz, pairs):

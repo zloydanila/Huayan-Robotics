@@ -41,12 +41,18 @@ def path_mask(prog, zero, xs, ys, reach, *, support=None):
 
     # Память не зависит от произведения числа команд на число узлов карты.
     points = []
+    last_xy = None
     for move in prog.moves:
         if any_cut and move.kind != "cut":
             continue
         if not move.pts:
             continue
-        points.append((*move.pts[0][:2], 0., 0.))
+        # Общая вершина двух G1 уже входит в маску и опору предыдущего отрезка.
+        # После разрыва обязательно отмечаем начало нового штриха отдельно.
+        start_xy = tuple(move.pts[0][:2])
+        if start_xy != last_xy:
+            points.append((*start_xy, 0., 0.))
+        last_xy = tuple(move.pts[-1][:2])
         for a, b in zip(move.pts, move.pts[1:]):
             n = max(1, math.ceil(math.dist(a[:2], b[:2]) / pitch))
             total += n

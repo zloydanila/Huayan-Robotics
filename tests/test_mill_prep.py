@@ -136,6 +136,20 @@ class Panel(unittest.TestCase):
                 self.assertEqual(self.client.post(url, json=args).status_code, 200)
                 command.assert_called_with(name, **args)
 
+    def test_grid_wait_has_only_two_allowed_heights(self):
+        with patch.object(self.service, "command", return_value=True) as command:
+            for name in ("surface_setup", "surface_setup_start"):
+                url = "/mill/api/cmd/"+name
+                args = dict(kind="level", size=5, clearance=20, turn=180, rev=1)
+                if name.endswith("_start"):
+                    args["owner"] = 4
+                for wait in (8, 10, 9.0, True, "9"):
+                    self.assertEqual(self.client.post(url, json=dict(args, grid_wait=wait)).status_code, 400)
+                for wait in (9, 12):
+                    data = dict(args, grid_wait=wait)
+                    self.assertEqual(self.client.post(url, json=data).status_code, 200)
+                    command.assert_called_with(name, **data)
+
     def test_fit_and_independent_checks_have_distinct_commands(self):
         uri = "/mill/api/cmd/surface_"
         with patch.object(self.service, "command", return_value=True) as command:

@@ -218,10 +218,17 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True, *, offlin
             return _err("Проверьте направление X и Y")
         if name == "stock_capture" and body:
             return _err("Снимок Ferret выполняется без параметров")
+        fields = ALL_COMMANDS[name]
+        if name in ("surface_setup", "surface_setup_start"):
+            if "grid_wait" not in body:  # Older panels only support +12 mm.
+                fields = fields - {"grid_wait"}
+            elif (type(args.get("grid_wait")) is not int or args["grid_wait"] not in (9, 12)
+                  or (args["grid_wait"] == 9 and args.get("size") not in (3, 5))):
+                return _err("Проверьте высоту ожидания сетки")
         if name in ("surface_rescan", "surface_verify", "surface_adaptive", "surface_discard",
                     "surface_setup", "surface_setup_start", "surface_plan", "surface_control", "surface_start", "surface_step",
                     "surface_next", "surface_hold", "surface_release") and (
-                set(body) != ALL_COMMANDS[name] or set(args) != ALL_COMMANDS[name]):
+                set(body) != fields or set(args) != fields):
             return _err("Неполная команда обхода поверхности")
         if name in ("surface_setup", "surface_setup_start") and (
                 type(args["turn"]) is not int or args["turn"] not in (0, 90, 180, 270)):

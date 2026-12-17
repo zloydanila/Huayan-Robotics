@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rawshan · Фрезеровщик</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/mill/static/mill.css?v=part-axes-2">
-<link rel="stylesheet" href="/mill/static/prep.css?v=1">
+<link rel="stylesheet" href="/mill/static/mill.css?v=guide-3">
+<link rel="stylesheet" href="/mill/static/prep.css?v=guide-3">
 </head>
 <body class="rs-ui">
 
@@ -49,7 +49,7 @@
       </section>
       <section>
         <h2><i>02</i> Заготовка <span id="stock-source" class="rs-tag info">Ferret</span></h2>
-        <p>Прямоугольная деталь целиком в кадре. По всем краям должен быть виден плоский фон.</p>
+        <p>Необязательная примерка. Покажет размер детали и поместится ли рисунок. Для UCS и карты Z этот снимок не нужен.</p>
         <div class="stock-view">
           <canvas width="960" height="600" id="stock-view" aria-label="Контур детали и примерка G-code"></canvas>
           <span id="stock-placeholder">Ожидание снимка</span>
@@ -163,13 +163,20 @@
       </div>
       <div id="setup-pane" hidden>
         <div class="wz-mode">
-          <label>Деталь <select class="rs-inp" id="setup-kind"><option value="wall">Стена</option><option value="table">Пол или стол</option></select></label>
+          <label>Деталь <select class="rs-inp" id="setup-kind" autocomplete="off"><option value="wall">Стена</option><option value="table">Стол · по оси фрезы</option><option value="level">Стол ∥ XY базы</option></select></label>
+          <label id="setup-view-row" hidden>Куда смотрит +Y базы? <select class="rs-inp" id="setup-view" autocomplete="off">
+            <option value="">Выбрать по осям</option><option value="0">↑ От меня</option><option value="90">→ Вправо</option>
+            <option value="180">↓ Ко мне</option><option value="270">← Влево</option>
+          </select></label>
           <label>Направление от точки 1 <select class="rs-inp" id="setup-turn" autocomplete="off"></select></label>
           <label>Маршрут <select class="rs-inp" id="setup-size"><option value="0">Только UCS</option><option value="3">UCS + Z 3×3</option><option value="5">UCS + Z 5×5</option></select></label>
+          <label id="setup-grid-row" hidden>Ожидание на сетке <select class="rs-inp" id="setup-grid-wait" autocomplete="off">
+            <option value="12">+12 мм · обычное</option><option value="9">+9 мм · короче</option>
+          </select></label>
           <label>Переход Z, мм <input id="setup-height" type="number" class="rs-inp" min="20" max="80" step="1" value="20"></label>
         </div>
         <div class="wz-body">
-          <div class="wz-pic"><div id="setup-drawing"></div><div class="rs-muted" id="setup-file"></div></div>
+          <div class="wz-pic"><div id="setup-view-label"></div><div id="setup-drawing"></div><div class="rs-muted" id="setup-file"></div></div>
           <div class="wz-txt">
             <div class="wz-title" id="setup-title"></div>
             <div class="rs-bar"><i id="setup-progress"></i></div>
@@ -448,7 +455,7 @@
 </div>
 
 <iframe title="Снятие материала в 3D" id="material-frame" hidden style="position:fixed;inset:auto 0 0;width:100%;border:0;z-index:8;height:calc(100% - 54px)"></iframe>
-<script src="/mill/static/prep.js?v=integration-1"></script>
-<script src="/mill/static/mill.js?v=part-axes-2"></script>
+<script src="/mill/static/prep.js?v=guide-3"></script>
+<script src="/mill/static/mill.js?v=guide-3"></script>
 </body>
 </html>

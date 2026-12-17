@@ -114,10 +114,35 @@ window.MillPrep = function (actions) {
     setTab("mill");
   };
 
+  // Show the framing examples in place of the first image, then keep them
+  // available without covering the real photograph or the failure message.
+  const guide = document.createElement("span");
+  guide.className = "stock-guide";
+  guide.innerHTML = `
+    <strong>Как снять заготовку</strong>
+    <span class="stock-examples">
+      <span class="good">✓ Все 4 края</span>
+      <span class="problem">× Нет фона</span>
+      <span class="problem">× Один край</span>
+    </span>
+    <span>Один прямоугольник выступает над подложкой минимум на <b>5 мм</b>. Вокруг видна полоса плоской подложки со всех сторон.</span>`;
+  $("stock-placeholder").replaceChildren(guide);
+  $("stock-setup").textContent = "Пропустить → UCS";
+  const framing = document.createElement("details");
+  framing.className = "stock-help";
+  framing.innerHTML = "<summary>Как снять заготовку</summary>";
+  framing.hidden = true;
+  $("stock-view").parentElement.after(framing);
+
   function drawStock() {
     const canvas = $("stock-view"), ctx = canvas.getContext("2d");
     ctx.clearRect(0,0,canvas.width,canvas.height);
     $("stock-placeholder").hidden = !!photo;
+    if (observation) {
+      if (guide.parentElement !== framing) framing.append(guide);
+      framing.hidden = !!observation.busy;
+      $("stock-setup").textContent = photo && observation.result ? "К настройке UCS →" : "Пропустить → UCS";
+    }
     note("stock-fit", "");
     if (!photo) return;
     canvas.width = photo.naturalWidth;

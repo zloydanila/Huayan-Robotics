@@ -1,5 +1,10 @@
 # tests/ — автотесты без робота и камеры
 
+Для [настройки стола](../docs/milling_surface.md#автоматический-обход-ucs-и-сетки-z)
+проверьте `test_milling_setup`, `test_milling_guided`, `test_mill_prep` и `test_mill_service`.
+Сравнение карт и контура — `test_milling_scan_speed`, `test_milling_stock`.
+В `test_milling_probe` работает модель контакта, в `test_milling_probe_read` — подставной клиент SDK.
+
 [Объединённый цикл](../docs/milling_integration.md) проверяет `test_milling_integration.py`. Модель воспроизводит потерю глубины и досъёмку, 5 и 7 адаптивных касаний, сброс независимой проверки при добавлении двух точек, проверку 3 новых точек и запись пакетов в ZIP. В `test_mill_prep.py` отдельно проверяется различие между командами подгонки и независимого измерения.
 
 [Фрезеровка, журнал и профили](../docs/milling_lab.md). `test_milling_lab.py` проверяет запись ZIP, отказы потока и скана, семь касаний, подбор и сброс устаревших параметров. `test_server_api.py` проверяет выгрузку общего журнала станции.

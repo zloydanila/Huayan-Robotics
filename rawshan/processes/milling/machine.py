@@ -58,8 +58,8 @@ _UCS_NAME = re.compile(r"^[\w\- .Ѐ-ӿ]{1,40}$")
 
 # команды страницы и их аргументы (сервер пропускает только эти)
 COMMANDS = {
-    "surface_setup_start": {"rev", "owner", "kind", "size", "clearance", "turn"},
-    "surface_setup": {"rev", "kind", "size", "clearance", "turn"},
+    "surface_setup_start": {"rev", "owner", "kind", "size", "clearance", "turn", "grid_wait"},
+    "surface_setup": {"rev", "kind", "size", "clearance", "turn", "grid_wait"},
     "surface_plan": {"rev", "clearance"},
     "surface_adaptive": {"rev", "clearance", "count"},
     "surface_control": {"rev", "clearance"},       # контрольные касания после скана
@@ -894,8 +894,8 @@ class Machine:
     def guiding(self):
         return bool(self.guide and self.guide.active)
 
-    def surface_setup(self, kind="", size=None, clearance=None, turn=0):
-        self.guide = SetupGuide(self, kind, size, clearance, turn)
+    def surface_setup(self, kind="", size=None, clearance=None, turn=0, grid_wait=12):
+        self.guide = SetupGuide(self, kind, size, clearance, turn, grid_wait)
 
     def surface_plan(self, clearance=20):
         self.guide = SM.ScanGuide(self, clearance) if self.survey.mode == "scan" else Guide(self, clearance)
@@ -918,10 +918,12 @@ class Machine:
             raise RuntimeError("Для независимой проверки нужно 1–3 касания после скана")
         self.guide = SM.VerifyGuide(self, clearance, count)
 
-    def surface_setup_start(self, owner=None, kind="", size=None, clearance=None, turn=0):
+    def surface_setup_start(self, owner=None, kind="", size=None, clearance=None, turn=0, grid_wait=12):
         g = self.guide
         if (not isinstance(g, SetupGuide) or type(turn) is not int or
-                (kind, size, clearance, turn) != (g.axes["kind"], g.size, g.clearance, g.axes["turn"])):
+                type(grid_wait) is not int or type(size) is not int or
+                (kind, size, clearance, turn, grid_wait) !=
+                (g.surface_kind, g.size, g.clearance, g.axes["turn"], g.grid_wait)):
             raise RuntimeError("Настройки изменились. Пересчитайте маршрут UCS")
         g.start_motion(self, owner)
 

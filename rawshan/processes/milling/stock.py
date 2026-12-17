@@ -10,7 +10,10 @@ from rawshan.processes.milling.ucs import rot
 MIN_STEP_MM = 5.0
 BACK_TOL_MM = 1.5
 FACE_TOL_MM = 2.5
-MISSING_EDGE = "Не видны все четыре кромки. В кадре нужен фон вокруг всей заготовки"
+MISSING_EDGE = "Не видны все четыре кромки. Оставьте полосу плоского фона вокруг всей заготовки"
+MIN_FRAME = .45
+MIN_RIM = .55
+MIN_COVERAGE = .80
 
 
 def _rays(uv, k):
@@ -52,7 +55,9 @@ def _object(mask):
     _, labels, stats, _ = cv2.connectedComponentsWithStats(clean)
     areas = stats[1:, cv2.CC_STAT_AREA]
     if not len(areas) or areas.max() < mask.size * .015:
-        raise ValueError("Нет выраженного выступа. Нужна отдельная прямоугольная заготовка на плоском фоне")
+        raise ValueError(
+            "Нет выраженного выступа. Одна доска во весь кадр или её край не подходят. "
+            f"Нужна деталь целиком, минимум на {MIN_STEP_MM:g} мм выше фона. Можно перейти сразу к UCS")
     if np.count_nonzero(areas >= mask.size * .002) > 1:
         raise ValueError("В кадре несколько выступающих объектов. Оставьте одну заготовку")
     return labels == (1 + areas.argmax())
@@ -92,8 +97,11 @@ def _rectangle(face, k, normal, distance):
 def _edge_support(uv, face, background, valid, margin):
     """Require a measured foreground and backdrop along each edge, including corners."""
     h, w = face.shape
-    if np.any(uv < margin) or np.any(uv > (w-1-margin, h-1-margin)):
-        raise ValueError(MISSING_EDGE)
+    distances = (("слева", uv[:, 0].min()), ("справа", w-1-uv[:, 0].max()),
+                 ("сверху", uv[:, 1].min()), ("снизу", h-1-uv[:, 1].max()))
+    cropped = [name for name, distance in distances if distance < margin]
+    if cropped:
+        raise ValueError(f"Мало места в кадре {', '.join(cropped)}. {MISSING_EDGE}")
     for p, q in zip(uv, np.roll(uv, -1, axis=0)):
         length = np.linalg.norm(q-p)
         if length < 32:
@@ -102,12 +110,26 @@ def _edge_support(uv, face, background, valid, margin):
         edge = p + np.linspace(.02, .98, 96)[:, None] * (q-p)
         # A strip of missing depth can imitate a shorter rectangular blank.
         # A visible side wall is fine if a backdrop is found just beyond it.
-        for mask, sign, width in ((face, 1, 6), (valid, -1, 3), (background, -1, margin)):
+        for mask, sign, width, location in ((face, 1, 6, "на детали"), (valid, -1, 3, "у кромки"),
+                                             (background, -1, margin, "на фоне")):
             samples = edge[:, None] + inward * (sign * np.arange(1, width + 1)[:, None])
             u, v = np.rint(samples).astype(int).T
             seen = mask[v, u].any(axis=0).reshape(12, 8)
             if np.min(seen.mean(axis=1)) < .625:
-                raise ValueError(MISSING_EDGE)
+                raise ValueError(f"Не хватает данных глубины {location}. {MISSING_EDGE}")
+
+
+def _check_rim(mask, margin, *, depth_only):
+    """Report the weakest border in camera coordinates, never robot axes."""
+    sides = (("сверху", mask[:margin]), ("снизу", mask[-margin:]),
+             ("слева", mask[:, :margin]), ("справа", mask[:, -margin:]))
+    name, fraction = min(((name, side.mean()) for name, side in sides), key=lambda item: item[1])
+    if fraction < MIN_RIM:
+        what = "Устойчивая глубина" if depth_only else "Плоский фон"
+        hint = ("Проверьте блики и расстояние до детали" if depth_only else
+                "Покажите весь прямоугольник с плоской подложкой вокруг всех четырёх кромок")
+        raise ValueError(f"{what} {name} по краю кадра — {math.floor(fraction*100)}%, "
+                         f"нужно от {MIN_RIM:.0%}. {hint}")
 
 
 def detect(shot):
@@ -123,23 +145,27 @@ def detect(shot):
                  and k.width*.1 < k.fx < k.width*10 and k.height*.1 < k.fy < k.height*10)):
         raise ValueError("Проверьте размер и параметры калибровки камеры глубины")
     valid = np.isfinite(depth) & (depth > 100) & (depth < 700)
-    if valid.mean() < .45:
-        raise ValueError("Недостаточно стабильных измерений глубины в кадре")
+    fraction = valid.mean()
+    if fraction < MIN_FRAME:
+        raise ValueError(f"Устойчивая глубина на {math.floor(fraction*100)}% кадра, нужно от {MIN_FRAME:.0%}. "
+                         "Проверьте блики и расстояние до детали")
     depth = np.where(valid, depth, 0.)
     h, w = depth.shape
     margin = max(8, round(min(h, w)*.02))
+    _check_rim(valid, margin, depth_only=True)
     rim = valid.copy()
     rim[margin:-margin, margin:-margin] = False
     _, _, step = _plane(depth, k, rim)
     background = valid & (np.abs(step) <= BACK_TOL_MM)
-    for side in (background[:margin], background[-margin:], background[:, :margin], background[:, -margin:]):
-        if side.mean() < .55:
-            raise ValueError("Не виден плоский фон по краям кадра. Покажите всю заготовку с запасом")
+    _check_rim(background, margin, depth_only=False)
 
     raised = valid & (step > MIN_STEP_MM / 2)
     candidate = _object(raised) & raised
-    if np.median(step[candidate]) < MIN_STEP_MM:
-        raise ValueError("Слишком мал перепад между деталью и фоном")
+    height = np.median(step[candidate])
+    if height < MIN_STEP_MM:
+        measured_mm = f"≈ {height:.2f}".replace(".", ",") if round(height, 2) < MIN_STEP_MM else f"< {MIN_STEP_MM:g}"
+        raise ValueError(f"Выступ над фоном {measured_mm} мм, нужно от {MIN_STEP_MM:g} мм. "
+                         "Для тонкого листа перейдите к UCS без распознавания")
     normal, distance, residual = _plane(depth, k, candidate)
     measured = candidate & (np.abs(residual) < FACE_TOL_MM)
     if measured.sum() < .85 * candidate.sum():
@@ -156,8 +182,9 @@ def detect(shot):
         raise ValueError("Разрыв поверхности внутри заготовки. Проверьте отверстия и крепления")
     on_face = measured & (inside > 0)
     coverage = on_face.sum() / inside.sum()
-    if coverage < .80:
-        raise ValueError("Недостаточно глубины внутри контура заготовки")
+    if coverage < MIN_COVERAGE:
+        raise ValueError(f"Глубина внутри контура на {math.floor(coverage*100)}% площади, "
+                         f"нужно от {MIN_COVERAGE:.0%}. Проверьте блики и перекрытия")
     low, high = np.percentile(residual[on_face], [5, 95])
     dx, dy = uv[1] + uv[2] - uv[0] - uv[3]
     return dict(

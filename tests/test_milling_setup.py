@@ -180,6 +180,137 @@ class SetupTest(unittest.TestCase):
         self.touch(2)
         self.assertIsNotNone(self.m.ucs)
 
+    def test_level_table_no_artificial_slope_and_same_cutter_checks(self):
+        self.arm.p[:] = (300, 10, 100, 180, 1.2, 0)
+        self.cmd("setup", kind="table", size=0, clearance=20, turn=180)
+        self.assertGreater(abs(self.m.guide.axes["rot"][2, 0]*295), 6.)
+        self.cmd("setup", kind="level", size=0, clearance=20, turn=180)
+        with self.assertRaisesRegex(RuntimeError, "Пересчитайте"):
+            self.cmd("setup_start", owner=7, kind="table", size=0, clearance=20, turn=180)
+        self.assertFalse(self.arm.moves)
+        self.cmd("setup_start", owner=7, kind="level", size=0, clearance=20, turn=180)
+        self.pump()
+        np.testing.assert_allclose(np.asarray(self.arm.moves)[:, :3],
+                                   [[300, 10, 120], [247, 10, 120], [247, 10, 112]], atol=.001)
+        for _ in range(3):
+            self.touch()
+        self.assertAlmostEqual(self.m.tool_to_part_deg, 1.2, places=4)
+        np.testing.assert_allclose(self.m.ucs[:3], [300, 10, 100])
+        self.assertEqual(self.m.zero, [0., 0., 0.])
+        self.arm.p[4] = 2.01
+        with self.assertRaisesRegex(RuntimeError, "2.01"):
+            self.cmd("setup", kind="level", size=0, clearance=20, turn=180)
+
+    def test_shorter_grid_only_after_four_corners_and_explicit_start(self):
+        args = dict(kind="table", size=5, clearance=20, turn=180)
+        self.arm.p[:] = (300, 10, 100, 180, 0, 0)
+        for wait in (0, 8, 9.0, True):
+            with self.assertRaisesRegex(RuntimeError, "высоту ожидания"):
+                self.cmd("setup", grid_wait=wait, **args)
+        self.cmd("setup", grid_wait=9, **args)
+        with self.assertRaisesRegex(RuntimeError, "Пересчитайте"):
+            self.cmd("setup_start", owner=7, **args)
+        self.assertFalse(self.arm.moves)
+        self.cmd("setup_start", grid_wait=9, owner=7, **args)
+        self.pump()
+        for _ in range(3):
+            self.assertAlmostEqual(self.arm.p[2], 112.)
+            self.touch()
+        for _ in range(21):
+            self.assertAlmostEqual(self.arm.p[2], 109.)
+            for _ in range(2):
+                self.cmd("step", owner=7, step=-.5)
+                self.pump()
+            self.touch(4)
+        self.assertIsNone(self.m.guide)
+        self.assertIsNotNone(self.m.survey.candidate)
+        self.assertIsNone(self.m.survey.grid)
+        self.assertAlmostEqual(self.arm.p[2], 120.)
+
+    def test_transient_wait_outlier_never_confirms_or_recenters(self):
+        self.plan()
+        self.start()
+        g = self.m.guide
+        old, p, n = self.m.surface_rev, g.expected, len(self.arm.moves)
+        self.arm.p[0] += .205
+        self.m.tick()
+        self.assertEqual(g.phase, "verify")
+        with self.assertRaises(RuntimeError):
+            self.m.command("surface_next", owner=7, rev=old)
+        with self.assertRaises(RuntimeError):
+            self.cmd("hold", owner=7, dir="z-", speed=2)
+        self.arm.p[0] -= .205
+        self.m.tick()
+        self.assertEqual(g.phase, "verify")
+        self.m.tick()
+        self.assertEqual(g.phase, "wait")
+        self.assertEqual(p, g.expected)
+        self.assertEqual(n, len(self.arm.moves))
+        self.assertIsNone(self.m.points[1])
+        self.arm.p[0] += .205
+        for _ in range(5):
+            self.m.tick()
+        self.assertIsNone(self.m.guide)
+        self.assertIn("0.205", self.m.surface_notice)
+        self.assertEqual(n, len(self.arm.moves))
+
+    def test_borderline_transfer_waits_before_next_leg(self):
+        self.plan()
+        self.cmd("setup_start", kind="wall", size=3, clearance=20, owner=7)
+        g = self.m.guide
+        for _ in range(100):
+            g.heartbeat(7)
+            self.m.tick()
+            if len(self.arm.moves) == 2:
+                break
+        self.assertEqual(g.phase, "moving")
+        self.arm.p[0] += .206
+        self.m.tick()
+        self.assertEqual(g.phase, "verify")
+        self.arm.p[0] -= .206
+        self.m.tick()
+        self.m.tick()
+        self.assertEqual(len(self.arm.moves), 2)
+        self.pump()
+        self.assertEqual(len(self.arm.moves), 3)
+        self.arm.p[0] += .251
+        self.m.tick()
+        self.assertIsNone(self.m.guide)
+        self.assertIn("0.251", self.m.surface_notice)
+
+    def test_recheck_aborts_immediately_on_movement(self):
+        self.plan()
+        self.start()
+        self.arm.p[0] += .205
+        self.m.tick()
+        self.arm.is_motion_done = lambda: False
+        self.m.tick()
+        self.assertIsNone(self.m.guide)
+        self.assertEqual(len(self.arm.moves), 3)
+
+    def test_z_roundoff_is_not_a_larger_travel_allowance(self):
+        self.plan()
+        self.start()
+        for _ in range(9):
+            self.cmd("step", owner=7, step=-2)
+            self.pump()
+        self.cmd("step", owner=7, step=.1)
+        self.pump()
+        self.arm.p[0] += 1e-12
+        self.cmd("step", owner=7, step=-.1)
+        self.pump()
+        self.arm.p[0] += .01
+        self.m.tick()
+        self.assertAlmostEqual(self.m.guide.current[2], -6.01)
+        with self.assertRaisesRegex(RuntimeError, "вне диапазона"):
+            self.cmd("step", owner=7, step=-.1)
+        with self.assertRaisesRegex(RuntimeError, "больше 6"):
+            self.cmd("next", owner=7)
+        self.assertIsNone(self.m.points[1])
+        self.cmd("step", owner=7, step=.1)
+        self.pump()
+        self.assertAlmostEqual(self.m.guide.current[2], -5.91)
+
     def test_invalid_turn_and_axis_diagnostic(self):
         for turn in (True, 1, -90, 180., "0", None):
             with self.assertRaisesRegex(RuntimeError, "направление"):

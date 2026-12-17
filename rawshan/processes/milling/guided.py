@@ -106,6 +106,8 @@ def legs(start, destination, clearance):
 
 
 class Guide:
+    recheck_setup_pose = False
+
     def __init__(self, m, clearance):
         self.clearance = float(clearance)
         self._init_route(itinerary(m.survey, self.clearance), m._working_pose(), m.ucs, m.survey.digest)
@@ -237,9 +239,10 @@ class Guide:
         if not t or math.dist(p[:2], t) > tolerance:
             raise RuntimeError("Рука ушла с контрольной точки")
         if step is not None:
-            if abs(step) not in STEPS or not -MAX_Z <= p[2]+step <= self.clearance+.01:
+            target_z = round(p[2] + step, 10)  # round-trip through the rotated frame
+            if abs(step) not in STEPS or not -MAX_Z <= target_z <= self.clearance+.01:
                 raise RuntimeError("Шаг Z вне диапазона")
-            p[2] += step
+            p[2] = target_z
             self._prepare(m, pose, [("Ручной шаг Z", p, 2.)], "contact", manual_step=True)
         else:
             self._record(m, pose, p)
@@ -357,6 +360,31 @@ class Guide:
             m.surface_notice = self.reason
             m.msg(self.reason or "Обход завершён. Проверьте карту Z", "warn" if self.reason else "info")
 
+    def _begin_recheck(self, m, now, drift):
+        # Only a stationary automatic UCS walk may pause for a borderline
+        # measurement. Neither the accepted tolerance nor the reference moves.
+        if not (self.recheck_setup_pose and self.tol == POSE_TOL and POSE_TOL < drift <= .25):
+            return False
+        self.resume_at = self.phase, self.label
+        self.phase, self.label = "verify", "Перепроверяю остановку. Отпустите подвод"
+        self.recheck_until = now + .5
+        self.recheck_left, self.good_samples = 4, 0
+        m.surface_rev += 1
+        return True
+
+    def _recheck(self, m, now):
+        drift = math.dist(m.pose[:3], self.expected[:3])
+        if not m.arm.is_motion_done() or drift > .25 or now > self.recheck_until:
+            raise RuntimeError(f"Положение нестабильно. Смещение {drift:.3f} мм, допуск {POSE_TOL:g} мм. Обход отменён")
+        self.recheck_left -= 1
+        self.good_samples = self.good_samples + 1 if drift <= POSE_TOL else 0
+        if self.good_samples == 2:
+            self.phase, self.label = self.resume_at
+            m.surface_rev += 1
+        elif not self.recheck_left:
+            raise RuntimeError(f"Не подтверждена остановка на этапе «{self.resume_at[1]}». "
+                               f"Смещение {drift:.3f} мм, допуск {POSE_TOL:g} мм. Обход отменён")
+
     def tick(self, m):
         now = time.monotonic()
         if m.stop_requested() or not self.alive():
@@ -370,9 +398,15 @@ class Guide:
             if self.paired:
                 self._advance(m)
             return
+        if self.phase == "verify":
+            self._recheck(m, now)
+            return
         if self.phase == "wait":
             drift = math.dist(m.pose[:3], self.expected[:3])
-            if drift > POSE_TOL or not m.arm.is_motion_done():
+            stopped = m.arm.is_motion_done()
+            if stopped and self._begin_recheck(m, now, drift):
+                return
+            if drift > POSE_TOL or not stopped:
                 raise RuntimeError(f"Внешнее движение во время ожидания. Точка {self.index+1}, "
                                    f"смещение {drift:.3f} мм, допуск {POSE_TOL:g} мм. Обход отменён")
             return
@@ -402,6 +436,8 @@ class Guide:
             self.phase = "send"
         if self.phase == "moving":
             if now-self.sent < SETTLE or not m.arm.is_motion_done():
+                return
+            if self._begin_recheck(m, now, math.dist(m.pose[:3], self.expected[:3])):
                 return
             self._stationary(m)
             self.phase = "send"

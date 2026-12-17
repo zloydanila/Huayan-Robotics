@@ -23,15 +23,20 @@ def orient(axes, turn):
 
 
 class SetupGuide(Guide):
+    recheck_setup_pose = True
     ORDER = (2, 4, 3)  # around the perimeter, ending beside the first row of the grid
 
-    def __init__(self, m, kind, size, clearance, turn=0):
-        if kind not in ("wall", "table") or type(size) is not int or size not in (0, 3, 5):
+    def __init__(self, m, kind, size, clearance, turn=0, grid_wait=12):
+        if kind not in ("wall", "table", "level") or type(size) is not int or size not in (0, 3, 5):
             raise RuntimeError("Выберите стену или пол и способ измерения")
         if clearance is None or not TRANSFER <= clearance <= 80:
             raise RuntimeError("Высота перехода должна быть от 20 до 80 мм")
         if not m.tool_axis_verified:
             raise RuntimeError("Сначала снимите три точки вручную и нажмите «Посчитать UCS»")
+        if type(grid_wait) is not int or grid_wait not in (9, 12) or (not size and grid_wait != WAIT_Z):
+            raise RuntimeError("Выберите высоту ожидания для сетки Z")
+        self.grid_wait = grid_wait
+        self.surface_kind = kind
         self.axis = m.tool_axis
         self.clearance = float(clearance)
         self.size = size
@@ -44,12 +49,19 @@ class SetupGuide(Guide):
             raise RuntimeError("Проверьте ось фрезы и позу первой точки")
         vertical = math.degrees(math.acos(float(np.clip(z[2], -1, 1))))
         deviation = abs(vertical - 90) if kind == "wall" else vertical
-        if self.axes["kind"] != kind or deviation > MAX_AXIS_DEG + 1e-8:
+        limit = MAX_TOUCH_DEG if kind == "level" else MAX_AXIS_DEG
+        if self.axes["kind"] != ("table" if kind == "level" else kind) or deviation > limit + 1e-8:
             ref = "горизонтали" if kind == "wall" else "вертикали вниз"
-            raise RuntimeError(f"Ось фрезы отклонена от {ref} на {deviation:.2f}° (допуск {MAX_AXIS_DEG:g}°). "
+            raise RuntimeError(f"Ось фрезы отклонена от {ref} на {deviation:.2f}° (допуск {limit:g}°). "
                                "Сверьте выбор поверхности, ориентацию и ось по трём ручным касаниям")
         if kind == "wall" and z[:2] @ np.asarray(pose[:2]) >= 0:
             raise RuntimeError("Ось +Z стены направлена от робота. Проверьте ориентацию фрезы")
+        # Only an explicitly selected fixture parallel to base XY uses the base normal.
+        # Keep the actual cutter axis for the independent touch checks.
+        self.tool_normal = z.copy()
+        if kind == "level":
+            self.axes = orient(dict(self.axes, rot=np.eye(3)), turn)
+            rot = self.axes["rot"]
         t = m.ucs_targets()
         if not t["ok"]:
             raise RuntimeError(t["reason"])
@@ -66,7 +78,7 @@ class SetupGuide(Guide):
         stops = [("contact", [*t["pts"][n], WAIT_Z]) for n in self.ORDER]
         if size:
             corners = [[0., 0., 0.]] + [[*t["pts"][n], 0.] for n in (2, 3, 4)]
-            stops += itinerary(self._survey(prog, digest, corners), self.clearance)
+            stops += self._grid_route(self._survey(prog, digest, corners))
         self._init_route(stops, pose, [*pose[:3], *U.rpy(rot)], digest)
         self.in_grid = False
         self.current = self.start
@@ -94,6 +106,10 @@ class SetupGuide(Guide):
 
     def _survey(self, prog, digest, corners):
         return Survey("precise", self.size, prog, digest, [0., 0., 0.], corners, setup_extent=self.extent)
+
+    def _grid_route(self, survey):
+        return [(kind, [x, y, self.grid_wait])
+                for kind, (x, y, _) in itinerary(survey, self.clearance)]
 
     def _begin(self, m, pose):
         if self.program != m.program:
@@ -130,7 +146,7 @@ class SetupGuide(Guide):
             return ""
         p1 = np.asarray(m.points[0])
         last = np.round(m._tip(pose), 3) - p1
-        z = self.axes["rot"][:, 2]
+        z = self.tool_normal
         if n == 2:
             dz = float(last @ z)
             angle = math.degrees(math.asin(min(1., abs(dz) / max(np.linalg.norm(last), 1e-9))))
@@ -190,7 +206,7 @@ class SetupGuide(Guide):
             return
         corners = [U.to_ucs(m.ucs, p) for p in m.points]
         survey = self._survey(prog, digest, corners)
-        if itinerary(survey, self.clearance) != self.stops[self.index:]:
+        if self._grid_route(survey) != self.stops[self.index:]:
             raise RuntimeError("Углы не совпали с узлами. Рассчитайте сетку заново на вкладке «Поверхность Z»")
         m.survey = survey
         self.frame = m.ucs
@@ -208,7 +224,8 @@ class SetupGuide(Guide):
 
     def snapshot(self):
         return dict(super().snapshot(), setup=dict(
-            kind=self.axes["kind"], turn=self.axes["turn"], contact_issue=self.contact_issue,
+            kind=self.surface_kind, turn=self.axes["turn"], contact_issue=self.contact_issue,
+            grid_wait=self.grid_wait,
             extent=self.extent, size=self.size, order=self.ORDER,
             xyz=self.current, axes=self.axes["rot"].round(5).tolist(), grid=self.in_grid,
             program=self.program, digest=self.digest))

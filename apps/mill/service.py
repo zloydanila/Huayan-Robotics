@@ -262,6 +262,16 @@ class MillService:
                                 "surface_setup", "surface_setup_start", "surface_plan", "surface_control", "surface_start",
                                 "surface_adaptive", "surface_rescan", "surface_verify"):
                         self._jog_halt()
+                    if (name in ("surface_next", "surface_step", "surface_hold")
+                            and kw.get("rev") != self.machine.surface_rev):
+                        # Late repetitions after release/limit, or a button pressed
+                        # just before an abort, must not hide the original STOP.
+                        guide = self.machine.guide
+                        if not guide and self.machine.surface_notice:
+                            continue
+                        if guide and guide.active and kw.get("owner") == guide.owner and (
+                                guide.phase == "verify" or (name == "surface_hold" and guide.phase == "wait")):
+                            continue
                     self.machine.command(name, **kw)
                 else:
                     raise RuntimeError(f"неизвестная команда {name}")

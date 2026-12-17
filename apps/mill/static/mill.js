@@ -875,7 +875,7 @@
     if (select.dataset.kind === kind) return;
     select.dataset.kind = kind;
     select.length = 0;
-    var table = kind === "table";
+    var table = kind === "table" || kind === "level";
     var names = table ? ["+X", "+Y", "−X", "−Y"] : ["вправо", "вверх", "влево", "вниз"];
     if (table || select.id === "wz-turn") select.add(new Option(table ? "Выберите оси базы" : "Выберите направление", ""));
     names.forEach(function (name, i) {
@@ -888,24 +888,40 @@
       return a.axes.map(function (r) { return fx(length*r[col],2); }).join(" / ");
     }
     return "Смещения по X / Y / Z базы, мм\nОтход  "+vector(2,g.clearance)+
-      "\n1 → 2 по X  "+vector(0,a.extent[0])+"\n2 → 4 по Y  "+vector(1,a.extent[1]);
+      "\n1 → 2 по X  "+vector(0,a.extent[0])+"\n2 → 4 по Y  "+vector(1,a.extent[1])+"\n4 → 3 по −X  "+vector(0,-a.extent[0]);
   }
-  ["setup-kind", "setup-turn", "setup-size", "setup-height"].forEach(function (id) {
-    $(id).oninput = function () { setupDone = null; render(state); };
+  function gridWait() {
+    return +$("setup-size").value ? +$("setup-grid-wait").value : 12;
+  }
+  function setupArgs() {
+    return {turn:+$("setup-turn").value, kind:$("setup-kind").value, size:+$("setup-size").value,
+      clearance:+$("setup-height").value, grid_wait:gridWait()};
+  }
+  ["setup-kind", "setup-turn", "setup-size", "setup-height", "setup-view", "setup-grid-wait"].forEach(function (id) {
+    $(id).oninput = function () {
+      setupDone = null;
+      if (id === "setup-kind") $("setup-view").value = "";
+      if (id === "setup-view") $("setup-turn").value = this.value;
+      if (id === "setup-kind" || id === "setup-size") $("setup-grid-wait").value = "12";
+      render(state);
+    };
   });
   $("setup-plan").onclick = function () {
     if (!$("setup-height").reportValidity() || !$("setup-turn").value) return;
     setupDone = null;
-    sfSend("setup", {turn:+$("setup-turn").value, kind:$("setup-kind").value, size:+$("setup-size").value, clearance:+$("setup-height").value});
+    sfSend("setup", setupArgs());
   };
   $("setup-start").onclick = function () {
     var g = state.machine.surface.guide;
     if (!g || !g.setup || g.active || !walkVisible() || this.disabled) return;
-    if (window.confirm(setupVectors(g)+"\n\nФреза касается точки 1, шпиндель выключен? Проверены направление отхода, вся область, крепёж, кабели и свободный путь руки? В зоне нет людей?\n" +
+    var args = setupArgs();
+    var extra = args.kind === "level" ? "Стол параллелен XY базы, отход по +Z базы проверен?\n" : "";
+    if (args.grid_wait === 9) extra += "После углов подход до +9 мм. Подтверждаете свободный путь и перепад не более ±6 мм от UCS?\n";
+    if (window.confirm($("setup-direction").textContent+"\n\n"+extra+
+        "Фреза касается точки 1, шпиндель выключен? Проверены направление отхода, вся область, крепёж, кабели и свободный путь руки? В зоне нет людей?\n" +
         "Старт заменит текущую UCS и карту, запишет точку 1 и сразу запустит отход. После каждого подтверждения рука продолжит движение. Резка не запустится.")) {
       walkMine = true;
-      sfSend("setup_start", {owner:owner, turn:+$("setup-turn").value, kind:$("setup-kind").value, size:+$("setup-size").value,
-        clearance:+$("setup-height").value});
+      sfSend("setup_start", Object.assign(args, {owner:owner}));
     }
   };
   $("setup-review").onclick = function () { setTab(setupDone.size ? "surface" : "mill"); };
@@ -949,6 +965,7 @@
       setupDirections(a.kind);
       $("setup-turn").value = a.turn;
       $("setup-size").value = a.size;
+      $("setup-grid-wait").value = a.grid_wait || 12;
       $("setup-height").value = g.clearance;
     } else if (setupRun) {
       setupDone = !p.notice && m.ucs && (!setupRun.size || p.applicable) ? setupRun : null;
@@ -963,17 +980,28 @@
     if (!setupAuto) return false;
     var kind = $("setup-kind").value, size = +$("setup-size").value, t = m.ucs_targets || {};
     setupDirections(kind);
-    var choice = $("setup-turn").value;
+    var choice = $("setup-turn").value, table = kind !== "wall", view = $("setup-view").value;
+    $("setup-view-row").hidden = !table;
+    $("setup-grid-row").hidden = !size;
+    $("setup-view").disabled = $("setup-grid-wait").disabled = active;
+    var fromSeat = table && view !== "";
+    var rotation = table ? (fromSeat ? (+choice - Number(view) + 360)%360 : 0) : +choice;
+    $("setup-view-label").textContent = fromSeat ? "Вид с вашего места" : table ? "В осях программы" : "Вид от робота";
     var match = a && choice && a.turn === +choice && a.kind === kind && a.size === size && g.clearance === +$("setup-height").value &&
-      a.program === m.program && a.digest === t.digest;
+      (a.grid_wait || 12) === gridWait() && a.program === m.program && a.digest === t.digest;
     var issue = !choice ? "Укажите направление X и Y от точки 1 в осях базы." :
       !m.tool_axis_verified ? "Сначала вручную снимите три точки и нажмите «Посчитать UCS». После смены крепления проверьте ось заново." :
       !t.ok ? (t.reason || "Откройте G-code.") : !preview || preview.digest !== t.digest ? "Откройте актуальный G-code." : "";
     var total = size ? size*size : 4, done = !!setupDone;
     var count = active ? g.index+1 : done ? total : 0;
-    var desc = kind === "wall" ? "Стена · вид от робота, отход к роботу." : "Стол · на схеме +X базы вправо, +Y базы вверх. Сверьте со своей установкой.";
+    var dirs = ["вправо", table ? "от вас" : "вверх", "влево", table ? "к вам" : "вниз"];
+    var desc = !choice ? "Укажите, куда направлена +Y базы, или выберите оси вручную." :
+      table && !fromSeat ? "Схема в осях детали. Сверьте направление в базе." :
+      "1 → 2 "+dirs[rotation/90]+" · 2 → 4 "+dirs[(rotation/90+1)%4]+" · 4 → 3 "+dirs[(rotation/90+2)%4]+".";
+    if (kind === "level") desc += "\nТолько для стола, параллельного XY базы. Отход по +Z базы.";
+    if (gridWait() === 9) desc += "\nСетка после углов до +9 мм. Только при известном рельефе в пределах ±6 мм от UCS.";
     $("setup-file").textContent = (m.program || "G-code не выбран") + " · " + total + (size ? " касаний" : " касания");
-    setHtml($("setup-drawing"), t.ok && choice ? setupDrawing({extent:t.size,size:size,turn:+choice},count) : "");
+    setHtml($("setup-drawing"), t.ok ? setupDrawing({extent:t.size,size:size,turn:rotation},count) : "");
     $("setup-progress").style.width = 100*count/total+"%";
     $("setup-kind").disabled = $("setup-turn").disabled = $("setup-size").disabled = $("setup-height").disabled = active;
     $("setup-plan").disabled = !free || !!issue;
@@ -986,21 +1014,30 @@
     $("setup-alert").textContent = p.notice || (!active && !done && issue) || "";
     $("setup-title").textContent = active ? (count === total ? "Завершаю обход" :
       (count < 4 ? "Угол UCS "+a.order[g.index] : "Сетка Z") + " · касание "+(count+1)+" из "+total) :
-      done ? "UCS готова" : match ? "Сверьте маршрут до старта" : "Точка 1 · нижний левый угол программы";
+      done ? "UCS готова" : match ? "Сверьте маршрут до старта" : "Точка 1 · ноль рисунка на детали";
     $("setup-hint").textContent = active ? (g.phase === "wait" ?
       "Подведите выключенную фрезу кнопками Z. Подтвердите только реальное касание. Сразу начнётся отход." :
       g.label + ". Оставайтесь на вкладке. Для отмены нажмите СТОП.") :
       done ? (size ? "Сверьте высоты и отдельно примените карту Z." : "Ноль программы в точке 1. Проверьте путь перед запуском.") :
-      "Выключите шпиндель. Поставьте фрезу перпендикулярно поверхности в касание с точкой 1. Убедитесь, что весь прямоугольник с запасом 3 мм по X и Y помещается на детали. Если перепад от плоскости точки 1 неизвестен или превышает ±6 мм, используйте ручной режим.";
+      "Выключите шпиндель. Коснитесь нижнего левого угла области рисунка, оставив место для всего прямоугольника. Фреза перпендикулярна детали. Если рельеф неизвестен или выходит за ±6 мм, выберите ручной режим.";
     var direction = desc + "\nУглы 1 → 2 → 4 → 3" + (size ? ", затем ещё "+(total-4)+" точек сетки." : ".");
-    if (kind === "table" && !active && !done && m.ucs && Math.abs(m.ucs[3]) <= 5 && Math.abs(m.ucs[4]) <= 5) {
+    if (table && !fromSeat && !active && !done && m.ucs && Math.abs(m.ucs[3]) <= 5 && Math.abs(m.ucs[4]) <= 5) {
       var yaw = m.ucs[5], nearest = Math.round(yaw/90)*90;
       if (Math.abs(yaw-nearest) <= 5)
         direction += "\nПо текущей UCS ближайший вариант "+((nearest+360)%360)+"°. Сверьте обе оси заново.";
     }
     if (match) {
       direction += "\n" + setupVectors(g) +
-        "\nОжидание на +"+g.wait_z+" мм от расчётной плоскости. Контакт определяете вы.";
+        "\nОжидание над углами +"+g.wait_z+" мм"+(size ? ", сетка +"+gridWait()+" мм" : "")+". Контакт определяете вы.";
+      if (kind === "table") {
+        var dx = a.extent[0]*a.axes[2][0], dy = a.extent[1]*a.axes[2][1];
+        var rise = [dx,dy,dx+dy].sort(function (x,y) {return Math.abs(y)-Math.abs(x);})[0];
+        if (Math.abs(rise) >= 6) {
+          direction += "\nПо оси фрезы перепад расчётной плоскости по Z базы до "+fx(rise,2)+" мм.";
+          if (!active && !p.notice) $("setup-alert").textContent =
+            "Для ровного стола предел подвода может наступить до касания. Сверьте параллельность XY базы и выберите подходящий режим.";
+        }
+      }
     }
     if (active) {
       var target = g.stops[g.index];
@@ -1272,12 +1309,15 @@
       b.disabled = b !== holdBtn && (!wait || !isFinite(z) || (d < 0 ? z <= -5.99 : z >= g.clearance-.01));
     });
     var issue = g.setup && g.setup.contact_issue;
-    $("walk-check").textContent = issue || "";
+    var atLimit = wait && raw && raw[2] <= -5.99;
+    if (atLimit && holdBtn && +holdBtn.dataset.hold < 0) stopHold();
+    $("walk-check").textContent = atLimit ?
+      "Предел Z−6 мм от расчётной плоскости. Без контакта не подтверждайте. Остановите обход и проверьте плоскость и ось фрезы." : issue || "";
     document.querySelectorAll("[data-fine]").forEach(function (b) {
-      var next = raw ? raw[2]+Number(b.dataset.fine) : NaN;
+      var next = raw ? +(raw[2]+Number(b.dataset.fine)).toFixed(10) : NaN;
       b.disabled = !wait || !walkMine || !!holdTimer || !isFinite(next) || next < -6 || next > g.clearance+.01;
     });
-    $("walk-next").disabled = !wait || !walkMine || !targetOk || !!holdTimer || !!issue;
+    $("walk-next").disabled = !wait || !walkMine || !targetOk || !!holdTimer || !!issue || (raw && Math.abs(raw[2]) > 6);
     $("walk-next").textContent = g.index === g.stops.length-1 ? "Касание → отойти" : "Касание → дальше";
   }
 

@@ -146,6 +146,17 @@ class MillServiceTest(unittest.TestCase):
         time.sleep(0.2)
         self.assertFalse(self.said(self.svc.snapshot(), "Ошибка робота"))
 
+    def test_late_surface_commands_cannot_hide_stop(self):
+        self.connect()
+        m = self.svc.machine
+        m.surface_notice = "Смещение 0.205 мм, обход отменён"
+        for name in ("surface_next", "surface_hold", "surface_step"):
+            self.svc.command(name, owner=7, rev=m.surface_rev - 1)
+        self.svc.command("ucs_point", n=1)
+        self.assertTrue(self.wait(lambda s: self.said(s, "точка 1")))
+        self.assertFalse(self.said(self.svc.snapshot(), "Карта уже изменилась"))
+        self.assertFalse(self.arm.moves)
+
     def test_limits_are_stored(self):
         self.svc.command("limits", feed=12, rapid=40, acc=800)
         self.assertTrue(self.wait(lambda s: s["machine"]["limits"]["feed"] == 12))

@@ -76,6 +76,27 @@ class TestStock(unittest.TestCase):
             with self.subTest(step=step), self.assertRaises(ValueError):
                 detect(frame(step=step))
 
+    def test_operator_guidance_for_board_and_thin_sheet(self):
+        with self.assertRaisesRegex(ValueError, "во весь кадр.*5 мм.*UCS"):
+            detect(frame(step=0))
+        with self.assertRaisesRegex(ValueError, "4,00 мм.*от 5 мм.*UCS"):
+            detect(frame(step=4))
+        self.assertAlmostEqual(detect(frame(step=5.1))["step_mm"], 5.1, delta=.01)
+
+    def test_operator_guidance_identifies_bad_border_in_camera_frame(self):
+        for rows, cols, value, message in [
+            (slice(None), slice(8), 0, "глубина слева.*0%.*55%"),
+            (slice(8), slice(380), 245, "фон сверху.*40%.*55%"),
+            (slice(116, 285), slice(255), 245, "в кадре слева.*четыре кромки"),
+            (slice(None), slice(500), 0, "21% кадра.*45%"),
+            (slice(147, 266), slice(230, 380), 0, "внутри контура.*80%"),
+        ]:
+            with self.subTest(message=message):
+                shot = frame()
+                shot.depth[rows, cols] = value
+                with self.assertRaisesRegex(ValueError, message):
+                    detect(shot)
+
     def test_cropped_or_occluded(self):
         for fill, rows, cols in [
             (245, slice(116, 285), slice(None, 255)),  # blank continues outside frame
