@@ -108,6 +108,17 @@ class SetupTest(unittest.TestCase):
         self.assertIsNotNone(self.m.survey.grid)
         self.assertIsNone(self.m.job)
 
+    def test_autosave_names_are_unique_and_failure_keeps_ucs(self):
+        self.m.ucs = [0., 0., 0., 0., 0., 0.]
+        with patch("time.strftime", return_value="18.12 18-30"):
+            a, b = self.m.ucs_autosave(), self.m.ucs_autosave()
+        self.assertEqual((a, b), ("авто 18.12 18-30", "авто 18.12 18-30 2"))
+        msgs = []
+        self.m.msg = lambda text, *k: msgs.append(text)
+        with patch.object(self.m, "ucs_save", side_effect=OSError("диск")):
+            self.assertIsNone(self.m.ucs_autosave())
+        self.assertIn("не сохранена", msgs[-1])
+
     def test_floor_no_grid_or_dense(self):
         for size in (0, 5):
             self.arm.moves.clear()
@@ -121,6 +132,10 @@ class SetupTest(unittest.TestCase):
             self.assertIsNotNone(self.m.ucs)
             self.assertEqual(self.m.touch_seq % 4, 0)
             self.assertAlmostEqual(self.arm.p[2], 120)
+            saved = [n for n in self.m._store["ucs"] if n.startswith("авто ")]
+            self.assertTrue(saved)                                     # UCS сохранена сама (2026-12-18)
+            self.assertEqual(self.m.ucs_name, saved[-1])
+            self.assertEqual(self.m._store["ucs"][saved[-1]]["pose"], self.m.ucs)
             if size:
                 self.assertEqual(len(self.m.survey.controls), 21)
                 self.assertIsNotNone(self.m.survey.candidate)

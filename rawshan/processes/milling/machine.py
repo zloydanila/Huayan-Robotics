@@ -1164,6 +1164,20 @@ class Machine:
         self.ucs_name = name
         self.msg(f"UCS «{name}» сохранён")
 
+    def ucs_autosave(self, prefix="авто"):
+        """После автоматической настройки: сохранить UCS под именем «авто ДД.ММ ЧЧ-ММ» (двоеточие в имени
+        нельзя). Сбой сохранения не отменяет готовую UCS -- только предупреждение."""
+        base = f"{prefix} {time.strftime('%d.%m %H-%M')}"
+        name, k = base, 2
+        while name in self._store["ucs"]:
+            name, k = f"{base} {k}", k + 1
+        try:
+            self.ucs_save(name)
+        except (RuntimeError, OSError) as e:
+            self.msg(f"UCS готова, но не сохранена: {e}. Сохраните её вручную", "warn")
+            return None
+        return name
+
     def ucs_load(self, ucs=""):
         name = str(ucs)
         d = self._store["ucs"].get(name)

@@ -206,6 +206,7 @@ class SetupGuide(Guide):
         finally:
             # ucs_tool invalidates the previous map and clears the guide.
             m.guide = self
+        m.ucs_autosave()
         if not self.size:
             m.guide = None
             m.msg("UCS готова. Проверьте траекторию до запуска")
