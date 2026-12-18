@@ -53,7 +53,8 @@ class ServoLatency(unittest.TestCase):
         sv = m.job["servo"]
         counts = [len(c["poses"]) for c in sv["chunks"]]
         self.assertEqual(len(counts), 3)
-        self.assertTrue(all(25 <= n < 100 for n in counts[:2]))
+        # подход -- с ускорением APPROACH_ACC (2026-12-18), не 2500: участки длиннее, но всё ещё короткие
+        self.assertTrue(all(25 <= n < 200 for n in counts[:2]), counts[:3])
         self.assertGreater(counts[2], 1000)
         self.assertEqual(sv["dt"], period_ms / 1000)
         if period_ms == 40:

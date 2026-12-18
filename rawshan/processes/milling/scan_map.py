@@ -31,6 +31,10 @@ from rawshan.processes.milling.guided import Guide, legs
 from rawshan.processes.milling.surface import Grid
 
 TIP_FILE = calib_file("milling_camera_tip.json")
+FLAT_FILE = calib_file("ferret_depth_flat.json")   # поправка глубины Ferret по кадру (experiments/milling/ferret_flat.py)
+CONFLICT_SHARE = 0.02      # спорных узлов у реза больше этой доли -- карта не принимается ...
+CONFLICT_CLUSTER = 6       # ... или столько спорных узлов подряд (пятно); одиночные -- медиана кадров
+ROBUST_SPREAD = True       # разброс узла без одного самого далёкого кадра (при 3 и больше кадрах)
 OUT = os.path.join(DATA_DIR, "milling", "surface_scan")
 STEP = 5.0                 # шаг карты, мм
 EXT = 3                    # узлов запаса вокруг программы для касаний UCS
@@ -70,14 +74,51 @@ def tip_flange():
     return t if t.shape == (3,) and np.isfinite(t).all() else None
 
 
+_FLAT = {}
+
+
+def depth_flat(shape):
+    """Поправка глубины Ferret по кадру, мм (прибавить к глубине), для кадра этой формы; None -- нет файла
+    или другая форма кадра. 2026-12-18: на двух сканах одна и та же картина -- низ кадра «выше» верха,
+    левый край до +0,3 мм; соседние кадры расходились в перекрытиях, карта блокировалась."""
+    try:
+        stamp = os.path.getmtime(FLAT_FILE)
+    except OSError:
+        return None
+    key = (tuple(shape), stamp)
+    if key not in _FLAT:
+        _FLAT.clear()
+        with open(FLAT_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        B = np.asarray(d["bins"], float)
+        if tuple(d.get("shape", ())) != tuple(shape) or B.ndim != 2 or not np.isfinite(B).all():
+            _FLAT[key] = None
+        else:
+            H, W = shape
+            cy = (np.arange(B.shape[0]) + .5) * H / B.shape[0]
+            cx = (np.arange(B.shape[1]) + .5) * W / B.shape[1]
+            rows = np.array([np.interp(np.arange(W) + .5, cx, r) for r in B])        # (r, W)
+            _FLAT[key] = np.array([np.interp(np.arange(H) + .5, cy, c) for c in rows.T]).T.astype(np.float32)
+    return _FLAT[key]
+
+
+def corrected_depth(shot):
+    F = depth_flat(shot.depth.shape)
+    if F is None:
+        return shot.depth
+    return np.where(shot.depth > 0, shot.depth + F, 0).astype(shot.depth.dtype)
+
+
 def sample_heights(shot, xs, ys, offset, maxz=MAX_ABS_Z):
-    """Высоты кадра в узлах (оси UCS, мм) минус offset (вектор фланец->кончик). NaN -- нет данных."""
-    v, u = np.nonzero((shot.depth > 0) & (shot.depth <= MAX_DEPTH_MM))
+    """Высоты кадра в узлах (оси UCS, мм) минус offset (вектор фланец->кончик). NaN -- нет данных.
+    Глубина -- с поправкой камеры по кадру (FLAT_FILE), если она есть."""
+    depth = corrected_depth(shot)
+    v, u = np.nonzero((depth > 0) & (depth <= MAX_DEPTH_MM))
     nx, ny = len(xs), len(ys)
     out = np.full(nx * ny, np.nan)
     if not len(u):
         return out.reshape(ny, nx)
-    x, y, z = (shot._project(u, v, shot.depth[v, u]) - offset).T
+    x, y, z = (shot._project(u, v, depth[v, u]) - offset).T
     dx, dy = xs[1] - xs[0], ys[1] - ys[0]
     i, j = np.rint((x - xs[0]) / dx).astype(int), np.rint((y - ys[0]) / dy).astype(int)
     r = min(2.5, .45 * dx, .45 * dy)
@@ -154,6 +195,41 @@ def stitch(H, anchor=0):
     rhs.append(0.0)
     dz = np.linalg.lstsq(np.array(rows), np.array(rhs), rcond=None)[0] if pairs else np.zeros(K)
     return dz, pairs
+
+
+def robust_spread(stack, med):
+    """Разброс узла между кадрами: при 3 и больше кадрах -- без одного самого далёкого (2x второе по
+    величине отклонение от медианы), иначе размах. Размах всех кадров растёт с их числом сам по себе
+    (2026-12-18: 8 % узлов «спорные» при одинаковом качестве кадров)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        n = np.isfinite(stack).sum(axis=0)
+        dev = np.where(np.isfinite(stack), np.abs(stack - med), -1.0)
+        srt = np.sort(dev, axis=0)
+        top = srt[-1]
+        second = srt[-2] if len(stack) >= 2 else top
+        out = np.where(n >= 3, 2 * second, np.nanmax(stack, axis=0) - np.nanmin(stack, axis=0))
+    return np.where(n >= 2, out, 0.0)
+
+
+def conflict_cluster(mask):
+    """Самое большое связное (4-соседство) пятно узлов маски."""
+    seen = np.zeros_like(mask, bool)
+    best = 0
+    for start in zip(*np.nonzero(mask)):
+        if seen[start]:
+            continue
+        stack, size = [start], 0
+        seen[start] = True
+        while stack:
+            j, i = stack.pop()
+            size += 1
+            for b, a in ((j + 1, i), (j - 1, i), (j, i + 1), (j, i - 1)):
+                if 0 <= b < mask.shape[0] and 0 <= a < mask.shape[1] and mask[b, a] and not seen[b, a]:
+                    seen[b, a] = True
+                    stack.append((b, a))
+        best = max(best, size)
+    return best
 
 
 def despeckle(Z, jump=JUMP):
@@ -473,7 +549,8 @@ class ScanSurvey:
             warnings.simplefilter("ignore", RuntimeWarning)       # узлы, которых не видел ни один кадр
             stack = np.stack([h + d for h, d in zip(active, dz)])
             Z = np.nanmedian(stack, axis=0)
-            self.spread = self._crop(np.nanmax(stack, axis=0) - np.nanmin(stack, axis=0))
+            self.spread = self._crop(robust_spread(stack, Z) if ROBUST_SPREAD else
+                                     np.nanmax(stack, axis=0) - np.nanmin(stack, axis=0))
         self.merged = despeckle(Z)
         crop = self._crop(self.merged)
         self.observations = self._crop(np.isfinite(stack).sum(axis=0))
@@ -640,7 +717,12 @@ class ScanSurvey:
                                    "камеры (hand-eye) и что рука стояла неподвижно")
             seam_error = check_overlaps(active, dz, self.pairs)
             report["p90_max_mm"] = seam_error
-            if self.conflicts.any():
+            share = float(self.conflicts.sum()) / max(1, int(self.band.sum()))
+            cluster = conflict_cluster(self.conflicts) if self.conflicts.any() else 0
+            if self.conflicts.any() and share <= CONFLICT_SHARE and cluster < CONFLICT_CLUSTER:
+                notes.append(f"{int(self.conflicts.sum())} отдельных узлов у реза с разбросом кадров больше "
+                             f"{NODE_CONFLICT:g} мм ({100 * share:.1f} %, пятна до {cluster}) -- взята медиана кадров")
+            elif self.conflicts.any():
                 q["extra"] = self._repeat_views(report["participants"])
                 q["can_rescan"] = bool(q["extra"])
                 a, b = report["worst"]["frames"]

@@ -1765,6 +1765,11 @@ class Machine:
             delta = np.abs(np.subtract(q, sv["seed"]))
             if not k and max(delta) > 0.5:
                 raise RuntimeError("Начальные углы ServoEsJ не совпадают с текущими")
+            if not k:
+                # Первая точка -- ровно фактические углы: IK от позы с округлением 0,001 давал 0,01-0,02° --
+                # толчок на старте участка (2026-12-18).
+                q = tuple(float(v) for v in sv["initial_joints"])
+                delta = np.zeros(6)
             # Apply the same conservative adjacent-point jump check in both modes.
             rate = delta / SV.DT_S
             if k > 0 and (rate > sv["jump"]).any():
@@ -1966,7 +1971,18 @@ class Machine:
         # кусок пройден
         if sv["k_push"] >= n and now - sv["started"] > ch["seconds"] + 0.3 and arm.is_motion_done():
             end = s["cmds"][int(ch["cmd"][-1])]
-            S.verify_target(arm, dict(to=ch["poses"][-1], approach=end.get("approach") or "конец участка ServoEsJ"))
+            stage = end.get("approach") or "конец участка ServoEsJ"
+            target = tuple(float(v) for v in ch["poses"][-1])
+            err, turn = S.target_error(arm, target)
+            if not (err <= S.TARGET_TOL_MM and turn <= 0.1):
+                # Длинная рука после остановки ещё качается (2026-12-18: ±0,3 мм) -- дать успокоиться.
+                t0 = sv.setdefault("settle_t0", now)
+                if now - t0 < SV.SETTLE_MAX_S:
+                    return False
+                if end.get("approach") and err <= SV.SETTLE_FIX_MM and turn <= 0.1:
+                    self._servo_fix(arm, target, stage, err)
+                S.verify_target(arm, dict(to=target, approach=stage))
+            sv.pop("settle_t0", None)
             arm.stop()                                    # выйти из ServoEsJ (как servo_try.py) ...
             arm.wait_until_ready()                        # ... и дождаться StandBy: следующий кусок / MoveL
             if ch["pause_k"] is not None:
@@ -1978,6 +1994,22 @@ class Machine:
                 self._set_override(self._speed_pct)
                 return True
         return False
+
+    def _servo_fix(self, arm, target, stage, err):
+        """Этап подхода в воздухе не дошёл на доли мм: выйти из ServoEsJ и довести MoveL до точки этапа."""
+        arm.stop()
+        arm.wait_until_ready()
+        if self.stop_requested():
+            raise RuntimeError("Остановлено при доводке этапа подхода")
+        arm.move_to_pose(target, speed_mm_s=10.0, acc_mm_s2=200.0, radius_mm=0.0)
+        deadline = time.monotonic() + 3.0
+        time.sleep(0.05)
+        while not arm.is_motion_done():
+            if self.stop_requested() or time.monotonic() > deadline:
+                raise RuntimeError(f"Доводка этапа «{stage}» не завершилась")
+            time.sleep(0.02)
+        time.sleep(0.2)
+        self.msg(f"Этап «{stage}»: рука не дошла {err:.2f} мм после ServoEsJ -- доведена MoveL", "warn")
 
     def _servo_remaining(self, s: dict) -> dict:
         sv = s["servo"]

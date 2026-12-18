@@ -448,7 +448,7 @@ class MillService:
             self.machine.on_connect(self.arm)
             self.status = "ready"
             self.heartbeat()
-            self.msg("Робот подключён")
+            self.msg(f"Робот подключён (связь: {getattr(self.arm, 'net_tuning', '?')})")
         except Exception as e:
             self.status = "error"
             self.msg(f"Не удалось подключиться: {e}", "error")

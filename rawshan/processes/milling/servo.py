@@ -24,6 +24,9 @@ import numpy as np
 PERIODS_MS = (10, 20, 40)  # stretch playback only, preserve each sampled pose
 DT_S = 0.01             # dServoTime: точка суставов каждые 10 мс
 LOOKAHEAD_S = 0.05      # dLookaheadTime
+APPROACH_ACC = 500.0    # ускорение этапов подхода (отход / переход / подвод), мм/с², не больше ускорения резки
+SETTLE_MAX_S = 1.5      # конец участка: ждать, пока рука успокоится, не дольше
+SETTLE_FIX_MM = 2.0     # этап подхода не дошёл меньше чем на столько после успокоения -- доводка MoveL
 SMOOTH_S = 0.05         # окно усреднения пути, с. Само по себе не ограничивает рывок в XYZ.
 JUNCTION_MM = 0.01      # параметр расчёта скорости на изломе, без гарантии точности руки
 ARC_TOL_MM = 0.005      # стрела хорды дуги
@@ -198,14 +201,17 @@ def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S, *, playback_dt=Non
         if start == end:
             return
         p, f, r = P[start:end + 1], F[start:end], R[start:end + 1]
+        # Этапы подхода (отход, переход, подвод) -- в воздухе одной командой на 10-40 см: при ускорении резки
+        # 2500 рука раскачивалась на ±0,3 мм и проверка этапа не проходила (2026-12-18). Свой предел.
+        am = min(acc, APPROACH_ACC) if all(cmds[int(k)].get("approach") for k in K[start + 1:end + 1]) else acc
         n = max(1, int(round(SMOOTH_S / dt)))
         lengths = np.linalg.norm(np.diff(p, axis=0), axis=1)
         cum = np.r_[0., np.cumsum(lengths)]
         # Keep the original geometric vertices and feed limits for final interpolation.
         # Only the timing model starts a slower, straight feed before the material.
-        tp, tf, protected = feed_guard(p, lengths, f, n, dt, acc)
-        v = speeds(tp, tf, acc, dt=dt)
-        pos, seg, frac, _ = sample(tp, v, tf, acc, dt, available=remaining)
+        tp, tf, protected = feed_guard(p, lengths, f, n, dt, am)
+        v = speeds(tp, tf, am, dt=dt)
+        pos, seg, frac, _ = sample(tp, v, tf, am, dt, available=remaining)
         if n > 1:
             if tp is p:
                 s = cum[seg] + frac * lengths[seg]
@@ -214,7 +220,7 @@ def chunks(cmds, pauses, start_pose, acc, pct=100.0, dt=DT_S, *, playback_dt=Non
                 s = np.r_[0., np.cumsum(timing_lengths)][seg] + frac * timing_lengths[seg]
             s[-1] = cum[-1]
             del pos, seg, frac
-            s = timed_path(s, cum, p, f, acc, dt, n, remaining, protected, preview_bends=preview_bends)
+            s = timed_path(s, cum, p, f, am, dt, n, remaining, protected, preview_bends=preview_bends)
             seg = np.clip(np.searchsorted(cum, s, side="right") - 1, 0, len(lengths) - 1)
             frac = np.clip((s - cum[seg]) / lengths[seg], 0., 1.)
         total = (len(seg) - 1) * playback_dt

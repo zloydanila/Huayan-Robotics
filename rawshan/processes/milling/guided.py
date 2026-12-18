@@ -15,6 +15,8 @@ MAX_VIEWS = 24
 HEARTBEAT = 2.
 SETTLE = .5
 POSE_TOL = .2
+WAIT_TOL = .5     # ожидание касания: длинная E10-L со шпинделем после переезда и при касании качается на
+                  # 0,2-0,3 мм (2026-12-18: СТОП на 0,213 и 0,237 мм). Точку касания проверяет подтверждение.
 HOLD_SPEEDS = (2., 10., 30.)   # мм/с, «держать» в панели обхода
 HOLD_WATCHDOG = .35            # нет повтора от страницы столько -- стоп
 HOLD_ACC = 300.                # торможение: на 30 мм/с ~1,5 мм, на 2 мм/с -- сотые
@@ -338,7 +340,7 @@ class Guide:
             return
         self.expected = tuple(m._working_pose())
         # После «держать» рука ещё доседает на сотые: допуск как у ожидания, касание пишется по факту.
-        self.tol = POSE_TOL
+        self.tol = WAIT_TOL
         self.step = False
         self.phase, self.label = "wait", "Ожидаю ручное касание"
         m.surface_rev += 1
@@ -349,7 +351,7 @@ class Guide:
         if self.kind == "contact":
             # Командную точку уже проверили, теперь фиксируем фактическую позу один раз.
             self.expected = tuple(pose)
-            self.tol = POSE_TOL
+            self.tol = WAIT_TOL
             self.phase, self.label = "wait", "Ожидаю ручное касание"
         elif self.kind == "frame":
             self.phase, self.label = "scan", "Съёмка Ferret"
@@ -363,8 +365,9 @@ class Guide:
     def _begin_recheck(self, m, now, drift):
         # Only a stationary automatic UCS walk may pause for a borderline
         # measurement. Neither the accepted tolerance nor the reference moves.
-        if not (self.recheck_setup_pose and self.tol == POSE_TOL and POSE_TOL < drift <= .25):
+        if not (self.recheck_setup_pose and self.tol in (POSE_TOL, WAIT_TOL) and self.tol < drift <= self.tol + .05):
             return False
+        self.recheck_tol = self.tol
         self.resume_at = self.phase, self.label
         self.phase, self.label = "verify", "Перепроверяю остановку. Отпустите подвод"
         self.recheck_until = now + .5
@@ -374,16 +377,17 @@ class Guide:
 
     def _recheck(self, m, now):
         drift = math.dist(m.pose[:3], self.expected[:3])
-        if not m.arm.is_motion_done() or drift > .25 or now > self.recheck_until:
-            raise RuntimeError(f"Положение нестабильно. Смещение {drift:.3f} мм, допуск {POSE_TOL:g} мм. Обход отменён")
+        tol = self.recheck_tol
+        if not m.arm.is_motion_done() or drift > tol + .05 or now > self.recheck_until:
+            raise RuntimeError(f"Положение нестабильно. Смещение {drift:.3f} мм, допуск {tol:g} мм. Обход отменён")
         self.recheck_left -= 1
-        self.good_samples = self.good_samples + 1 if drift <= POSE_TOL else 0
+        self.good_samples = self.good_samples + 1 if drift <= tol else 0
         if self.good_samples == 2:
             self.phase, self.label = self.resume_at
             m.surface_rev += 1
         elif not self.recheck_left:
             raise RuntimeError(f"Не подтверждена остановка на этапе «{self.resume_at[1]}». "
-                               f"Смещение {drift:.3f} мм, допуск {POSE_TOL:g} мм. Обход отменён")
+                               f"Смещение {drift:.3f} мм, допуск {tol:g} мм. Обход отменён")
 
     def tick(self, m):
         now = time.monotonic()
@@ -406,9 +410,9 @@ class Guide:
             stopped = m.arm.is_motion_done()
             if stopped and self._begin_recheck(m, now, drift):
                 return
-            if drift > POSE_TOL or not stopped:
+            if drift > WAIT_TOL or not stopped:
                 raise RuntimeError(f"Внешнее движение во время ожидания. Точка {self.index+1}, "
-                                   f"смещение {drift:.3f} мм, допуск {POSE_TOL:g} мм. Обход отменён")
+                                   f"смещение {drift:.3f} мм, допуск {WAIT_TOL:g} мм. Обход отменён")
             return
         if self.phase == "hold":
             self._hold_tick(m, now)

@@ -231,15 +231,19 @@ class SetupTest(unittest.TestCase):
         self.plan()
         self.start()
         g = self.m.guide
+        self.arm.p[0] += .3                       # качание 0,3 мм в ожидании касания -- не СТОП (2026-12-18)
+        self.m.tick()
+        self.assertEqual(g.phase, "wait")
+        self.arm.p[0] -= .3
         old, p, n = self.m.surface_rev, g.expected, len(self.arm.moves)
-        self.arm.p[0] += .205
+        self.arm.p[0] += .505
         self.m.tick()
         self.assertEqual(g.phase, "verify")
         with self.assertRaises(RuntimeError):
             self.m.command("surface_next", owner=7, rev=old)
         with self.assertRaises(RuntimeError):
             self.cmd("hold", owner=7, dir="z-", speed=2)
-        self.arm.p[0] -= .205
+        self.arm.p[0] -= .505
         self.m.tick()
         self.assertEqual(g.phase, "verify")
         self.m.tick()
@@ -247,11 +251,11 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(p, g.expected)
         self.assertEqual(n, len(self.arm.moves))
         self.assertIsNone(self.m.points[1])
-        self.arm.p[0] += .205
+        self.arm.p[0] += .505
         for _ in range(5):
             self.m.tick()
         self.assertIsNone(self.m.guide)
-        self.assertIn("0.205", self.m.surface_notice)
+        self.assertIn("0.505", self.m.surface_notice)
         self.assertEqual(n, len(self.arm.moves))
 
     def test_borderline_transfer_waits_before_next_leg(self):
@@ -273,10 +277,10 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(len(self.arm.moves), 2)
         self.pump()
         self.assertEqual(len(self.arm.moves), 3)
-        self.arm.p[0] += .251
+        self.arm.p[0] += .551                     # в ожидании касания допуск 0,5 мм
         self.m.tick()
         self.assertIsNone(self.m.guide)
-        self.assertIn("0.251", self.m.surface_notice)
+        self.assertIn("0.551", self.m.surface_notice)
 
     def test_recheck_aborts_immediately_on_movement(self):
         self.plan()

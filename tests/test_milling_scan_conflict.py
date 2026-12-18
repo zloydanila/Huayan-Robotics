@@ -12,6 +12,18 @@ from rawshan.processes.milling import scan_map as SM, surface_camera
 
 
 class ReportTest(unittest.TestCase):
+    """Строгий режим: любой спорный узел блокирует карту (механика пересъёмки). Допуск одиночных узлов --
+    test_milling_scan_flat.py."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._strict = patch.multiple(SM, CONFLICT_SHARE=0.0, ROBUST_SPREAD=False)
+        cls._strict.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._strict.stop()
+
     def test_conflict_and_holes_reported_before_touches(self):
         s = survey()
         a, b = map(s._crop, s.H)
@@ -68,6 +80,18 @@ def bad_first_frame():
 
 
 class RetakeTest(unittest.TestCase):
+    """Строгий режим: любой спорный узел блокирует карту (механика пересъёмки). Допуск одиночных узлов --
+    test_milling_scan_flat.py."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._strict = patch.multiple(SM, CONFLICT_SHARE=0.0, ROBUST_SPREAD=False)
+        cls._strict.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._strict.stop()
+
     def setUp(self):
         self.t = t = fixture.ScanTest()
         t.setUp()

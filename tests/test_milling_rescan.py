@@ -35,6 +35,18 @@ def capture_gap(ucs, pose, cancel):
 
 
 class QualityTest(unittest.TestCase):
+    """Строгий режим: любой спорный узел блокирует карту (механика пересъёмки). Допуск одиночных узлов --
+    test_milling_scan_flat.py."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._strict = patch.multiple(SM, CONFLICT_SHARE=0.0, ROBUST_SPREAD=False)
+        cls._strict.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._strict.stop()
+
     def test_only_unneeded_edge_nodes_may_be_filled(self):
         # A long stroke 5 mm from the bottom. Y0 lies in its 8 mm band but has zero
         # interpolation weight. Y5 contributes to the actual cut and cannot be guessed.
@@ -161,6 +173,18 @@ class QualityTest(unittest.TestCase):
 
 
 class TourTest(unittest.TestCase):
+    """Строгий режим: любой спорный узел блокирует карту (механика пересъёмки). Допуск одиночных узлов --
+    test_milling_scan_flat.py."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._strict = patch.multiple(SM, CONFLICT_SHARE=0.0, ROBUST_SPREAD=False)
+        cls._strict.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._strict.stop()
+
     def setUp(self):
         self.t = fixture.ScanTest()
         self.t.setUp()

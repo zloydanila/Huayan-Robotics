@@ -105,6 +105,68 @@ class Cycle(unittest.TestCase):
         self.assertFalse(self.arm.packets)
         self.assertFalse(self.arm.starts)
 
+    def test_first_point_is_the_actual_joints(self):
+        """2026-12-18: IK от позы с округлением давал на старте 0,01-0,02° -- толчок."""
+        first = []
+        original = self.arm.servo_push
+
+        def push(points):
+            if not first:
+                first.append(list(points[0]))
+            original(points)
+        self.arm.servo_push = push
+        self.m.run(lift=10)
+        joints = list(self.arm.read_joint_pose())
+        self.until(lambda: first)
+        self.assertEqual([round(v, 4) for v in first[0]], [round(v, 4) for v in joints])
+
+    def test_approach_settles_then_short_miss_is_fixed_by_movel(self):
+        """2026-12-18: после отхода на ускорении 2500 рука качалась, проверка этапа видела 0,72 мм."""
+        self.m.run(lift=10)
+        end = tuple(self.m.job["servo"]["chunks"][0]["poses"][-1])
+        state = dict(fixed=False, calls=0)
+        real = stream.target_error
+        moves = []
+
+        def error(arm, to):
+            if not state["fixed"] and tuple(to) == end:
+                state["calls"] += 1
+                return 0.72, 0.0
+            return real(arm, to)
+        original = self.arm.move_to_pose
+
+        def move(pose, **kw):
+            moves.append((tuple(pose), kw))
+            state["fixed"] = True
+            return original(pose, **kw)
+        self.arm.move_to_pose = move
+        with patch.object(stream, "target_error", side_effect=error):
+            self.until(lambda: self.m.job is None or self.m.job["servo"]["ci"] > 0)
+        self.assertIsNotNone(self.m.job, self.messages[-2:])
+        self.assertGreater(state["calls"], 1)                     # ждал успокоения, а не отказал сразу
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(moves[0][0], end)
+        self.assertLessEqual(moves[0][1]["speed_mm_s"], 10.0)
+        self.assertTrue(any("доведена MoveL" in m for m in self.messages))
+
+    def test_far_miss_still_stops(self):
+        self.m.run(lift=10)
+        end = tuple(self.m.job["servo"]["chunks"][0]["poses"][-1])
+        real = stream.target_error
+        with patch.object(stream, "target_error",
+                          side_effect=lambda arm, to: (3.0, 0.0) if tuple(to) == end else real(arm, to)):
+            self.until(lambda: self.m.job is None)
+        self.assertTrue(any("не подтверждён (3.00 мм" in m for m in self.messages), self.messages[-2:])
+
+    def test_approach_stages_use_gentle_acceleration(self):
+        cmds = [dict(kind="L", to=(0.0, 0, 200, 180, 0, 0), speed=300.0, line=0, length=200.0, approach="отход"),
+                dict(kind="L", to=(0.0, 0, 200.5, 180, 0, 0), speed=300.0, line=1, length=.5)]
+        ch = servo.chunks(cmds, {}, (0.0, 0, 0, 180, 0, 0), 2500.0)
+        import numpy as np
+        z = ch[0]["poses"][:, 2]
+        a = np.abs(np.diff(z, 2)) / servo.DT_S ** 2
+        self.assertLess(a.max(), servo.APPROACH_ACC * 1.15)
+
     def test_no_start_if_stopped_during_prefill(self):
         self.m.run()
         original = self.arm.servo_push

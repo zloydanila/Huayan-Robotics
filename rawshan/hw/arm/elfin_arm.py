@@ -111,6 +111,44 @@ class TcpPose:
         return self.as_tuple()[axis]
 
 
+def tune_link(cps, box_id):
+    """Короткие запросы к контроллеру (IK, поза, ServoEsJ) -- без задержек ОС (2026-12-18: на Windows IK шёл
+    ~13-15 мс на вызов против ~1,4 мс на Mac, проверка G-code в 10 раз дольше, поток не успевал 100 точек/с).
+    TCP_NODELAY на обоих сокетах CPS и, на Windows, таймер 1 мс (timeBeginPeriod). RAWSHAN_NO_NET_TUNE=1 --
+    выключить (для сравнения в experiments/milling/ik_rate.py). -> что включено, для журнала."""
+    import os
+    import socket
+    if os.environ.get("RAWSHAN_NO_NET_TUNE") == "1":
+        return "off"
+    done = []
+    try:
+        rc = cps.g_clients[box_id]
+    except (AttributeError, IndexError, TypeError):
+        rc = None
+    for name in ("tcp", "tcp_fast"):
+        sock = getattr(rc, name, None)
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                done.append(f"nodelay:{name}")
+            except OSError:
+                pass
+    if os.name == "nt":
+        global _WIN_TIMER
+        if not _WIN_TIMER:
+            try:
+                import ctypes
+                _WIN_TIMER = ctypes.windll.winmm.timeBeginPeriod(1) == 0
+            except Exception:      # noqa: BLE001 -- без точного таймера работает как раньше
+                _WIN_TIMER = False
+        if _WIN_TIMER:
+            done.append("timer1ms")
+    return ",".join(done) or "none"
+
+
+_WIN_TIMER = False
+
+
 class ElfinArm:
     """One Elfin control box/robot, opened and brought up to Enabled/StandBy
     on construction, torn down with close()/the context manager. See
@@ -203,6 +241,7 @@ class ElfinArm:
         self._reset_sdk_client()
         self._check(self.cps.HRIF_Connect(self.box_id, self.host, self.port), "Connect")
         self._connected = True
+        self.net_tuning = tune_link(self.cps, self.box_id)
 
         if not self.cps.HRIF_IsConnected(self.box_id):
             raise ElfinError("Connect reported success but IsConnected is False")

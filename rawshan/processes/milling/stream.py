@@ -213,12 +213,21 @@ def build(prog, ucs, zero, rpy, tcp, current_tip, lift_mm=0.0, max_feed=RUN_MAX_
     return cmds, pauses
 
 
+TARGET_TOL_MM = 0.5
+
+
+def target_error(arm, to):
+    """(мм, °) от фактической позы фланца до to; inf, если поза некорректна."""
+    actual = arm.read_tcp_pose().as_tuple()
+    if not np.isfinite(actual).all():
+        return math.inf, math.inf
+    return math.dist(actual[:3], to[:3]), U.axis_angle_deg(actual, to)
+
+
 def verify_target(arm, cmd):
     """Do not cross the workpiece or descend until the previous waypoint is confirmed."""
-    actual = arm.read_tcp_pose().as_tuple()
-    err = math.dist(actual[:3], cmd["to"][:3])
-    turn = U.axis_angle_deg(actual, cmd["to"])
-    if not np.isfinite(actual).all() or err > 0.5 or turn > 0.1:
+    err, turn = target_error(arm, cmd["to"])
+    if not err <= TARGET_TOL_MM or not turn <= 0.1:
         raise RuntimeError(f"Этап «{cmd['approach']}» не подтверждён ({err:.2f} мм, {turn:.2f}°). Переход отменён")
 
 
