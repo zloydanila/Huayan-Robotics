@@ -39,6 +39,8 @@ from rawshan.processes.milling.setup_walk import SetupGuide, orient, setup_axes
 from rawshan.processes.milling import ucs as U, wrist
 from rawshan.hw.arm import elfin_kinematics as KIN
 
+CHECK_VERIFY_EVERY = 10            # проверка G-code: IK -- наша модель E10-L, контроллер сверяет каждую N-ю точку
+CHECK_MODEL_TOL_DEG = 0.5          # модель разошлась с контроллером больше -- дальше вся проверка через контроллер
 CHECK_CALLS_PER_TICK = 400          # расчётов кинематики за такт -- не больше, и не дольше CHECK_TICK_BUDGET_S
 CHECK_TICK_BUDGET_S = 0.08           # (было 20 за такт + пауза 50 мс: ~210 в секунду, TEST_RELIEF2 -- 2,5 мин;
                                      #  джог в это время -- повтор раз в 100 мс, сторож 300 мс: успевает)
@@ -1293,18 +1295,41 @@ class Machine:
         # Only diagnostics use this timer. Keep watchdog and scheduling clocks unchanged.
         measure = getattr(time, "perf_counter", time.monotonic)
         ik_times = []
+        # 2026-12-18: на Windows один запрос IK к контроллеру ~13-15 мс -- проверка 8327 точек шла 134 с (Mac 22 с).
+        # Модель E10-L (elfin_kinematics) считает ~1600 IK/с; контроллер сверяет каждую CHECK_VERIFY_EVERY-ю точку
+        # и любую, где модель решения не нашла. Расхождение больше CHECK_MODEL_TOL_DEG -- дальше только контроллер.
+        model = dict(calls=0, verified=0, worst=0.0, full=False, reason="")
+        timing["model"] = model
 
         def solve(p, seed):
             # A single generator advance can call IK twice (first pose or
             # a J6 fallback). Never queue another request after a STOP.
             if self.stop_requested():
                 raise RuntimeError("Запрошен СТОП")
+            model["calls"] += 1
+            q_model = None
+            if not model["full"]:
+                try:
+                    q_model = KIN.ik(tuple(float(v) for v in p), seed, tcp, limits=self.limits)
+                except Exception:          # noqa: BLE001 -- модель не справилась: решает контроллер
+                    q_model = None
+                if q_model is not None and model["calls"] % CHECK_VERIFY_EVERY != 1:
+                    return tuple(float(v) for v in q_model)
             t = measure()
             solution = arm.inverse_kin(p, seed, tcp)
             seconds = measure() - t
             ik_times.append(seconds * 1000)
             timing["ik_s"] += seconds
             timing["ik_calls"] += 1
+            if q_model is not None:
+                if solution is None:
+                    model.update(full=True, reason="контроллер не нашёл решения там, где модель нашла")
+                else:
+                    d = max(abs(a - b) for a, b in zip(q_model, solution))
+                    model["verified"] += 1
+                    model["worst"] = round(max(model["worst"], d), 4)
+                    if d > CHECK_MODEL_TOL_DEG:
+                        model.update(full=True, reason=f"модель расходится с контроллером на {d:.2f}°")
             return solution
 
         job = wrist.check(route, solve, start, joints,
@@ -1315,8 +1340,8 @@ class Machine:
                                t0=t0, timing=timing, ik_times=ik_times, next_live=0., program=self.program,
                                points=len(route), min_z=C.minimum_z(prog, self.zero))
         self.check = None
-        self.msg(f"Проверяю «{self.program}»: {len(route)} точек, шаг {step:.0f} мм, через кинематику "
-                 "контроллера (рука не двигается)")
+        self.msg(f"Проверяю «{self.program}»: {len(route)} точек, шаг {step:.0f} мм, моделью E10-L, контроллер "
+                 f"сверяет каждую {CHECK_VERIFY_EVERY}-ю (рука не двигается)")
 
     def check_cancel(self, quiet=False):
         if self._check_job is not None:
@@ -1368,6 +1393,12 @@ class Machine:
         text = {"ok": "все точки в порядке", "warn": f"жёлтых {counts['warn']} (близко к пределу)",
                 "bad": f"красных {counts['bad']}, жёлтых {counts['warn']} -- запускать нельзя"}[rep["worst"]]
         self.msg(f"Проверка «{j['program']}»: {text}", "info" if rep["worst"] == "ok" else "warn")
+        mod = timing.get("model") or {}
+        if mod.get("full"):
+            self.msg(f"Проверка: {mod['reason']} -- остаток пути проверен только контроллером (медленнее)", "warn")
+        elif mod.get("verified"):
+            self.msg(f"Проверка: {self.check['seconds']:g} с, модель сверена с контроллером в {mod['verified']} "
+                     f"точках, расхождение до {mod['worst']:.3f}°")
         best = (rep.get("j6") or {}).get("best")
         if best:
             kind = "выборочная оценка" if best.get("estimated") else "расчёт"
