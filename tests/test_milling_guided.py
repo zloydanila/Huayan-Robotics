@@ -430,6 +430,22 @@ class GuidedTest(unittest.TestCase):
         self.m.tick()
         self.assertIsNone(self.m.guide)
 
+    def test_step_tolerates_settling_sideways(self):
+        """2026-12-18: СТОП «Исходная поза изменилась на 0.085 мм (допуск 0.04, Ручной шаг Z)» -- рука качается."""
+        self.start()
+        self.pump()
+        g = self.m.guide
+        real = self.arm.move_to_pose
+
+        def move(dest, **kw):
+            real(dest, **kw)
+            self.arm.p[1] += .085                                # шаг по Z выполнен, вбок -- качание
+        self.arm.move_to_pose = move
+        self.cmd("step", owner=self.owner, step=-.1)
+        self.pump()
+        self.assertIs(self.m.guide, g)
+        self.assertEqual(g.phase, "wait")
+
     def test_revision_and_unconfirmed_step(self):
         self.start()
         self.pump()

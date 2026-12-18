@@ -15,6 +15,9 @@ MAX_VIEWS = 24
 HEARTBEAT = 2.
 SETTLE = .5
 POSE_TOL = .2
+STEP_TOL = .15    # ручной шаг Z: рука после MoveL качается на 0,05-0,1 мм (2026-12-18: СТОП на 0,045 и 0,085
+                  # при 0,04); шаг 0,1 мм всё равно виден, касание пишется по фактической позе
+STEP_Z_TOL = .05  # ... но по Z детали шаг должен совпасть с точностью до этого
 WAIT_TOL = .5     # ожидание касания: длинная E10-L со шпинделем после переезда и при касании качается на
                   # 0,2-0,3 мм (2026-12-18: СТОП на 0,213 и 0,237 мм). Точку касания проверяет подтверждение.
 HOLD_SPEEDS = (2., 10., 30.)   # мм/с, «держать» в панели обхода
@@ -365,7 +368,7 @@ class Guide:
     def _begin_recheck(self, m, now, drift):
         # Only a stationary automatic UCS walk may pause for a borderline
         # measurement. Neither the accepted tolerance nor the reference moves.
-        if not (self.recheck_setup_pose and self.tol in (POSE_TOL, WAIT_TOL) and self.tol < drift <= self.tol + .05):
+        if not (self.recheck_setup_pose and self.tol in (POSE_TOL, WAIT_TOL, STEP_TOL) and self.tol < drift <= self.tol + .05):
             return False
         self.recheck_tol = self.tol
         self.resume_at = self.phase, self.label
@@ -443,7 +446,13 @@ class Guide:
                 return
             if self._begin_recheck(m, now, math.dist(m.pose[:3], self.expected[:3])):
                 return
-            self._stationary(m)
+            pose = self._stationary(m)
+            if self.step:
+                # Шаг должен быть виден по Z детали точнее, чем общий допуск: невыполненный шаг 0,1 мм -- СТОП.
+                a, b = U.to_ucs(self.frame, pose[:3]), U.to_ucs(self.frame, self.expected[:3])
+                if abs(a[2] - b[2]) > STEP_Z_TOL:
+                    raise RuntimeError(f"Ручной шаг Z не подтверждён: по Z {a[2] - b[2]:+.3f} мм от цели "
+                                       f"(допуск {STEP_Z_TOL:g} мм). Обход отменён")
             self.phase = "send"
             return
         if not self.route:
@@ -460,5 +469,5 @@ class Guide:
         self.sent = time.monotonic()
         pct = 100 if getattr(m, "_walk_ovr", False) else m._speed_pct
         self.deadline = self.sent + 5. + math.dist(dest[:3], actual[:3])/speed * 100/max(1, pct) * 2
-        self.tol = .04 if self.step else POSE_TOL
+        self.tol = STEP_TOL if self.step else POSE_TOL
         self.expected, self.phase = dest, "moving"
