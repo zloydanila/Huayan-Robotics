@@ -55,7 +55,7 @@ async function click(id) {
   await poll();
   assert.equal(calc.value, "standard");
   assert.equal(nodes["build-warning"].hidden, false);
-  m.build = {version:"S18.1",revision:"edcb2478",servo_stride:10};
+  m.build = {version:"S18.2",revision:"edcb2478",servo_stride:10};
   m.check.timing = {ik_calls:48,ik_s:1,model:{verified:48,calls:480,full:false}};
   await poll();
   assert.equal(nodes["build-warning"].hidden, true);

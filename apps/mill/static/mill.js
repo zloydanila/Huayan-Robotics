@@ -64,11 +64,11 @@
   }
   function send(cmd, args) {
     if (cmd === "stop") { stopHold(); stopJog(true); }
-    if (!lastRendered && ["stock_capture", "run", "check", "ucs_goto", "resume", "jog_step", "surface_setup_start", "surface_start", "surface_next", "surface_step"].indexOf(cmd) >= 0) {
+    if (!lastRendered && ["surface_shift", "stock_capture", "run", "check", "ucs_goto", "resume", "jog_step", "surface_setup_start", "surface_start", "surface_next", "surface_step"].indexOf(cmd) >= 0) {
       cmdError("Нет актуального состояния робота. Дождитесь восстановления связи.");
       return;
     }
-    var single = ["run", "check", "ucs_goto", "resume", "pause", "ucs_point", "stock_capture", "surface_next", "surface_step", "surface_start", "surface_setup_start"].indexOf(cmd) >= 0;
+    var single = ["surface_shift", "run", "check", "ucs_goto", "resume", "pause", "ucs_point", "stock_capture", "surface_next", "surface_step", "surface_start", "surface_setup_start"].indexOf(cmd) >= 0;
     if (single && pending[cmd]) return;
     args = args || {};
     var m = state.machine || {};
@@ -604,7 +604,7 @@
     tag($("conn"), st[0], st[1]);
     if (s.offline) tag($("conn"), "hd", "Автономно");
     var build = m.build;
-    $("build-warning").hidden = !s.machine || !!(build && build.version === "S18.1");
+    $("build-warning").hidden = !s.machine || !!(build && build.version === "S18.2");
     var id = build ? build.version + (build.revision ? " · " + build.revision : "") : "версия неизвестна";
     $("mill-build").textContent = "Сервер " + id + (build ? " · E10-L, шаг сверки до " + build.servo_stride : "");
     $("host").title = id;
@@ -1702,7 +1702,8 @@
       hint = "Сверьте границы детали, ноль рисунка и привязку камеры к кончику. Повторите скан.";
     } else if (quality && p.error && ((edge && edge.blocked) || /заходит за край материала/.test(p.error))) {
       title = "Проверьте край заготовки";
-      hint = "Проверьте, помещается ли весь рисунок на детали, включая надпись. Сверьте ноль рисунка и привязку камеры к кончику. " +
+      hint = quality.placement ? "Сверьте весь рисунок с кромками заготовки. Карта Z отклонена." :
+        "Проверьте, помещается ли весь рисунок на детали, включая надпись. Сверьте ноль рисунка и привязку камеры к кончику. " +
         "Координаты отмечают проблемные узлы. Не переносите на них ноль. После проверки снимите карту заново.";
     } else if (scan && p.scan && p.scan.quality && p.scan.quality.can_rescan) {
       title = "Нужна досъёмка"; hint = p.scan.quality.conflict ?
@@ -1787,7 +1788,7 @@
     $("sf-touch").hidden = active || !t;
     $("sf-undo").hidden = active || !p.count;
     $("sf-apply").hidden = !!g || !p.applicable || p.ready;
-    prep.quality(p, free);
+    prep.quality(p, free, m.zero);
     $("sf-control").hidden = !scan || !!g || !(p.scan && p.scan.can_control);
     $("sf-extra").hidden = $("sf-control").hidden || !p.scan.can_extend;
     $("sf-extra").disabled = !free;

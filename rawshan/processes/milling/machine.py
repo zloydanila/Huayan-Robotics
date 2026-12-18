@@ -80,6 +80,7 @@ COMMANDS = {
     "surface_touch": {"rev"},
     "surface_undo": {"rev"},
     "surface_apply": {"rev", "reset_z"},
+    "surface_shift": {"rev", "x", "y"},
     "ucs_point": {"n"},             # 1, 2, 3, 4: кончик фрезы здесь -- точка n (0, +X, +Y, дальний угол)
     "ucs_point_clear": {"n"},       # забыть точку n (4 -- без поправки по дальнему углу)
     "ucs_save": {"ucs"},
@@ -202,7 +203,7 @@ class Machine:
         self.ucs_name = ""
         self.zero = [0.0, 0.0, 0.0]       # ноль программы в UCS
         self.program = ""
-        self.build = dict(version="S18.1", revision=None, servo_stride=SV.IK_EVERY,
+        self.build = dict(version="S18.2", revision=None, servo_stride=SV.IK_EVERY,
                           check_stride=CHECK_VERIFY_EVERY)
         self.last_servo_error = None
         self.j6_live = None
@@ -384,6 +385,8 @@ class Machine:
                 raise RuntimeError("Карта уже изменилась. Проверьте текущий шаг")
             if name not in ("surface_mode", "surface_setup") and self._discard_stale_program_state():
                 raise RuntimeError(self.surface_notice)
+            if name == "surface_shift" and self.guide is not None:
+                raise RuntimeError("Сначала снимите план обхода")
             if name == "surface_discard":
                 if self.guide is None or self.guide.active or isinstance(self.guide, SetupGuide):
                     raise RuntimeError("Можно снять только неподтверждённый план поверхности")
@@ -989,6 +992,34 @@ class Machine:
             else:
                 survey = Survey(mode, size, prog, digest, self.zero, corners)
         self.survey, self.surface_method = survey, mode
+
+    def surface_shift(self, x=None, y=None):
+        """Подтвердить только предложенную пару. Чтение состояния руки, без команд движения."""
+        s = self.survey
+        if not isinstance(s, SM.ScanSurvey) or self.surface_method != "scan":
+            raise RuntimeError("Сначала выполните скан Ferret")
+        proposal = s.quality.get("placement") or {}
+        if (s.quality["state"] != "blocked" or proposal.get("status") != "offer" or
+                s.candidate is not None or s.grid is not None or self.twist is None or
+                any(type(v) not in (int, float) for v in (x, y)) or [x, y] != proposal.get("target")):
+            raise RuntimeError("Нет подтверждённого предложения для этого нуля XY")
+        prog, digest = self._parse()
+        if digest != s.digest:
+            raise RuntimeError("Файл программы изменён. Повторите скан")
+        s.require_return(self, self._scan_pose())
+        corners = [U.to_ucs(self.ucs, p) if p else None for p in self.points]
+        if not all(p is not None for p in corners) or not np.array_equal(corners, s.corners):
+            raise RuntimeError("Изменились углы UCS. Повторите скан")
+        zero = [*proposal["target"], self.zero[2]]
+        C.require_cut_area(prog, zero, self.twist)
+        # Создаём пустой скан до изменения состояния. При любой ошибке исходные
+        # координаты и измерения остаются доступны. Проверка требует новой карты.
+        pending = SM.ScanSurvey(prog, digest, zero, corners, self.ucs, self.fixed_rpy, s.tip)
+        if self.stop_requested():
+            raise RuntimeError("Запрошен СТОП")
+        self.zero, self.survey = zero, pending
+        self.msg(f"Ноль программы X {zero[0]:.3f}, Y {zero[1]:.3f} мм в UCS. Z сохранён. "
+                 "Рука не перемещалась. Снимите новую карту Z и проверьте путь")
 
     def surface_touch(self):
         self.survey.touch(U.to_ucs(self.ucs, self._tip(self._working_pose())))

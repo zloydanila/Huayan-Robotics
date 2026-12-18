@@ -26,7 +26,7 @@ import numpy as np
 from rawshan.core.paths import DATA_DIR, calib_file
 from rawshan.motion.arm_route import route_check
 from rawshan.processes.milling import check as C, ucs as U
-from rawshan.processes.milling import guided as G, scan_quality as Q
+from rawshan.processes.milling import guided as G, scan_quality as Q, scan_placement as placement
 from rawshan.processes.milling.guided import Guide, legs
 from rawshan.processes.milling.surface import Grid
 
@@ -226,20 +226,23 @@ def _dilate(mask, k):
     return out
 
 
-def material_edge(Z, xs, ys, drop=EDGE_DROP_MM, band_mm=EDGE_BAND_MM):
+def material_edge(Z, xs, ys, drop=EDGE_DROP_MM, band_mm=EDGE_BAND_MM, *, reference=None):
     """Край заготовки на карте (2026-12-18: рисунок у края листа, за краем пол на 8 мм ниже -- кадры видят
     ступеньку по-разному, карта блокировалась). Плоскость материала -- устойчивая подгонка по узлам; ниже неё
     больше drop -- вне материала; узлы в пределах band_mm от них -- кромка. -> (вне материала, кромка)."""
     Z = np.asarray(Z, float)
     ok = np.isfinite(Z)
     none = np.zeros_like(ok)
-    if ok.sum() < 10:
+    # Для примерки продолжить ту же плоскость на поля кадра. Подложка вне
+    # исходной сетки не должна смещать оценку уровня дерева.
+    fitted = ok if reference is None else ok & reference
+    if fitted.sum() < 10:
         return none, none
     X, Y = np.meshgrid(xs, ys)
     # Начало -- медианный уровень (материала больше, чем пола за краем), а не плоскость по всем узлам:
     # та наклоняется на ступеньку и край не находится.
-    r = np.where(ok, Z - np.median(Z[ok]), 0.0)
-    use = ok & (np.abs(r) < max(drop / 2, 1.0))
+    r = np.where(ok, Z - np.median(Z[fitted]), 0.0)
+    use = fitted & (np.abs(r) < max(drop / 2, 1.0))
     uncertain = ("Не удалось отделить заготовку от фона по высоте. Сверьте кромки, ноль рисунка "
                  "и привязку камеры к кончику. Переснимите деталь")
     for _ in range(4):
@@ -252,7 +255,7 @@ def material_edge(Z, xs, ys, drop=EDGE_DROP_MM, band_mm=EDGE_BAND_MM):
         if rank < 3:
             raise RuntimeError(uncertain)
         r = np.where(ok, Z - (c[0] + c[1] * X + c[2] * Y), 0.0)
-        new = ok & (np.abs(r) < max(drop / 2, 1.0))
+        new = fitted & (np.abs(r) < max(drop / 2, 1.0))
         if new.sum() < 10:
             raise RuntimeError(uncertain)
         if (new == use).all():
@@ -508,6 +511,8 @@ class ScanSurvey:
         self.observations = np.zeros_like(self.band, int)
         self.spread = np.zeros_like(self.band, float)
         self.shots, self.poses, self.H = [], [], []
+        self._wide_x, self._wide_y = placement.extend(self.xe), placement.extend(self.ye)
+        self._wide = []
         self._retaken = {}
         self._retake_info = None
         self.folder = None
@@ -572,8 +577,12 @@ class ScanSurvey:
             # Путь задан положениями фланца при касании, а проекция видит физическую деталь.
             self.fp = tuple(edge - self.offset[:2] for edge in fp)
             self.start_pose = list(pose)
-        H = np.full((len(self.ye), len(self.xe)), np.nan) if shot.blocked else \
-            sample_heights(shot, self.xe, self.ye, self.offset)
+        # Одна проекция на снимок. В модель Z, план и сшивку идёт прежнее окно.
+        wide = (np.full((len(self._wide_y), len(self._wide_x)), np.nan) if shot.blocked else
+                sample_heights(shot, self._wide_x, self._wide_y, self.offset))
+        self._wide.append(wide)
+        pad = placement.PAD
+        H = wide[pad:-pad, pad:-pad]
         self.shots.append(shot)
         self.poses.append(list(pose))
         self.H.append(H)
@@ -637,6 +646,28 @@ class ScanSurvey:
         self.preview = [[round(float(v), 3) if np.isfinite(v) else None for v in row] for row in crop]
         return dz
 
+    def _placement(self, dz):
+        """Примерка по той же сшивке. Не подключаем кадры без опоры в основной карте."""
+        wide = len(self._wide) == len(self.H)
+        xs, ys = (self._wide_x, self._wide_y) if wide else (self.xe, self.ye)
+        stack = np.stack([h + dz[i] for i, h in enumerate(self._wide if wide else self.H)
+                          if i not in self._retaken and np.isfinite(self.H[i]).any()])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            median = np.nanmedian(stack, axis=0)
+        z = despeckle(median)
+        reference = np.ones_like(z, bool)
+        if wide:
+            p = placement.PAD
+            reference[:] = False
+            reference[p:-p, p:-p] = True
+            # Выбросы на внешней границе исходной сетки оцениваются так же, как при сшивке.
+            z[p:-p, p:-p] = despeckle(median[p:-p, p:-p])
+        off, kerb = material_edge(z, xs, ys, reference=reference)
+        spread = robust_spread(stack, median)
+        return placement.suggest(xs, ys, np.isfinite(z), off, kerb, np.isfinite(stack).sum(axis=0),
+                                 spread > NODE_CONFLICT, self.cut_support, self.path, self.zero, self.corners)
+
     def _path_nodes(self):
         """Узлы карты (без запаса), ближайшие к точкам реза."""
         mask = np.zeros((len(self.y), len(self.x)), bool)
@@ -670,9 +701,24 @@ class ScanSurvey:
                     conflict=int(self.conflicts.sum()), zones=[], extra=[], can_rescan=False, note="",
                     eligible_verify=False, can_control=False, round=self.extra_rounds)
 
+    def require_return(self, m, pose):
+        """Повтор и смена XY относятся только к текущей серии после возврата."""
+        from rawshan.calib.to_base import calibration
+        if (self.return_pose is None or self.views != len(self.H) or self.views < 2 or
+                len(self.poses) != self.views or self._verify_block):
+            raise RuntimeError("Нет завершённого скана после возврата")
+        if (not np.array_equal(self.ucs, m.ucs) or not np.array_equal(self.cut_rpy, m.fixed_rpy)
+                or not np.array_equal(self.zero, m.zero) or not np.array_equal(self.tip, tip_flange())
+                or not np.array_equal(self.camera_calibration, calibration())):
+            raise RuntimeError("Настройки UCS, ноль или привязка изменились. Начните новый скан")
+        if (math.dist(pose[:3], self.return_pose[:3]) > G.POSE_TOL or
+                U.axis_angle_deg(pose, self.return_pose) > .1):
+            raise RuntimeError("Поза после скана изменилась. Начните новый скан")
+
     def abort_scan(self, reason=None):
         """Зафиксировать отмену независимо от того, успел ли фоновый поток вернуть последний кадр."""
         self.return_pose = self.candidate = self.grid = self.viewer_grid = self.verification = None
+        self.quality.pop("placement", None)
         self._verify_block = self.error = reason or "Обход прерван. Для новой карты начните скан заново"
         self.quality.update(state="blocked", note=self.error, can_rescan=False, can_control=False,
                             eligible_verify=False, extra=[])
@@ -812,6 +858,11 @@ class ScanSurvey:
                 raise RuntimeError(q["edge_error"])
             material = q["material_edge"]
             if material and material["blocked"]:
+                try:
+                    q["placement"] = self._placement(dz)
+                except RuntimeError as err:
+                    # Неоднозначные уровни на внешних полях исключают предложение.
+                    q["placement"] = dict(status="unavailable", reason=str(err))
                 x0, y0, x1, y1 = material["bounds_mm"]
                 why = ("По скану рисунок заходит за край материала" if material["off_path"] else
                        "У кромки нет надёжной опоры для расчёта Z")
@@ -1377,18 +1428,11 @@ class ScanGuide(Guide):
         self._check_turn(m, pose)
 
     def _require_rescan(self, m, pose):
-        from rawshan.calib.to_base import calibration
         s = m.survey
         if (not s.quality["can_rescan"] or s.return_pose is None or s.views != len(s.H)
                 or len(s.poses) != s.views or s.extra_rounds >= EXTRA_ROUNDS):
             raise RuntimeError("Нет готового плана досъёмки после возврата")
-        if (not np.array_equal(s.ucs, m.ucs) or not np.array_equal(s.cut_rpy, m.fixed_rpy)
-                or not np.array_equal(s.zero, m.zero) or not np.array_equal(s.tip, tip_flange())
-                or not np.array_equal(s.camera_calibration, calibration())):
-            raise RuntimeError("Настройки UCS, ноль или привязка изменились. Начните новый скан")
-        if (math.dist(pose[:3], s.return_pose[:3]) > G.POSE_TOL or
-                U.axis_angle_deg(pose, s.return_pose) > .1):
-            raise RuntimeError("Поза после скана изменилась. Начните новый скан")
+        s.require_return(m, pose)
         for p in (pose, s.start_pose):
             tip = np.asarray(p[:3]) + U.rot(*p[3:6]) @ s.tip
             if U.to_ucs(m.ucs, tip)[2] - s.offset[2] < TURN_TIP_CLEAR:

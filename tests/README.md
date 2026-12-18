@@ -1,6 +1,11 @@
 # tests/ — автотесты без робота и камеры
 
-[S18.1](../docs/pc_start.md#проверка-s181) проверяют
+[Подбор нуля S18.2](../docs/milling_rescan.md#примерка-нуля-по-краю) проверяют
+`test_milling_scan_placement` и `node tests/mill_scan_overlay.cjs`. Сценарии включают
+герб с рамкой, недостаточную UCS, неполное покрытие, смену файла и позы,
+подтверждение переноса без движения и отказ при повторной отправке.
+
+[Скан и поток](../docs/pc_start.md#проверка-s182) проверяют
 `test_milling_scan_material_edge`, `test_milling_servo_latency` и `test_milling_servo10_lab`.
 В `node tests/mill_scan_overlay.cjs` проверяются ноль, оси, скрытие устаревшей
 траектории и разметка фона. Сценарий `node tests/mill_servo_controls.cjs`

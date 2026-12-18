@@ -252,7 +252,91 @@ window.MillPrep = function (actions) {
     finally { stockLoading = false; }
   };
 
-  function quality(p, free) {
+  // One scale for both panels, including the sampled rim beyond the original map.
+  let fitKey;
+  function fitPlot(fit, key) {
+    if (fitKey === key) return;
+    const canvas = $("sf-fit-canvas"), ctx = canvas.getContext("2d");
+    const {x,y,mask} = fit.grid, dx = x[1]-x[0], dy = y[1]-y[0];
+    const half = canvas.width/2, height = canvas.height;
+    const [left,bottom,right,top] = fit.bounds;
+    const [sx,sy] = fit.delta;
+    const corners = fit.corners || [];
+    const u = corners.map(pt=>pt[0]), v = corners.map(pt=>pt[1]);
+    const xmin = Math.min(x[0]-dx/2,left,left+sx,...u);
+    const xmax = Math.max(x[x.length-1]+dx/2,right,right+sx,...u);
+    const ymin = Math.min(y[0]-dy/2,bottom,bottom+sy,...v);
+    const ymax = Math.max(y[y.length-1]+dy/2,top,top+sy,...v);
+    const scale = Math.min((half-28)/(xmax-xmin),(height-28)/(ymax-ymin));
+    const colors = ["#202f41","#315c6b","#72599d","#efba55","#b05f72"];
+    ctx.clearRect(0,0,canvas.width,height);
+    [fit.zero,fit.target].forEach(([zx,zy],k)=>{
+      const X = a => (k+.5)*half + (a-(xmax+xmin)/2)*scale;
+      const Y = b => height/2 - (b-(ymax+ymin)/2)*scale;
+      mask.forEach((row,j)=>{
+        for (let i=0; i<row.length; i++) {
+          ctx.fillStyle = colors[row[i]];
+          ctx.fillRect(X(x[i]-dx/2),Y(y[j]+dy/2),dx*scale+.5,dy*scale+.5);
+        }
+      });
+      if (corners.length === 4) {
+        ctx.beginPath();
+        corners.forEach(([a,b],i)=>i ? ctx.lineTo(X(a),Y(b)) : ctx.moveTo(X(a),Y(b)));
+        ctx.closePath();
+        ctx.setLineDash([10,7]);
+        ctx.strokeStyle = "#ffdd8a"; ctx.lineWidth = 2.2;
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      cuts(ctx,(a,b)=>[X(a+zx),Y(b+zy)],k ? "#73f5d2" : "#fff",1.3);
+    });
+    fitKey = key;
+  }
+
+  function placement(p, free, zero) {
+    const q = p.scan && p.scan.quality, fit = q && q.placement;
+    const box = $("sf-fit"), plot = $("sf-fit-plot"), button = $("sf-fit-apply");
+    button.disabled = button.hidden = plot.hidden = true;
+    button.onclick = null;
+    box.hidden = !fit || !p.views || p.scanning || !!(p.guide && p.guide.active) ||
+      p.ready || p.applicable || !p.error || q.state !== "blocked";
+    if (box.hidden) return;
+    const match = program && program.ok && p.digest && p.digest === program.digest &&
+      program.paths && program.thinned === 1 && zero && zero.length === 3 &&
+      fit.zero && zero.every((value,i)=>value === fit.zero[i]);
+    const validXY = a => Array.isArray(a) && a.length === 2 && a.every(Number.isFinite);
+    const show = match && fit.grid && validXY(fit.target) && validXY(fit.delta);
+    const offer = show && fit.status === "offer" && fit.inside_ucs && fit.corners &&
+      fit.corners.length === 4 && fit.missing === 0 && fit.conflicts === 0 && fit.single === 0;
+    box.className = offer ? "offer" : "";
+    note("sf-fit-title",offer ? "Предложение Ferret" : show ? "Только примерка" : "Сдвиг не подтверждён");
+    note("sf-fit-reason",match || fit.status === "unavailable" ? fit.reason : "Сверьте ноль и откройте полный предпросмотр той же программы.");
+    $("sf-fit-xy").hidden = $("sf-fit-limit").hidden = plot.hidden = !show;
+    note("sf-fit-counts",show && (fit.missing || fit.conflicts || fit.single) ?
+      "Без данных "+fit.missing+" · спорных "+fit.conflicts+" · по одному кадру "+fit.single : "");
+    if (!show) return;
+    const signed = n => (n>0 ? "+" : "") + fmt(n,2);
+    const xy = pair => "X "+fmt(pair[0],3)+"  Y "+fmt(pair[1],3)+" мм";
+    const delta = "ΔX "+signed(fit.delta[0])+" · ΔY "+signed(fit.delta[1])+" мм";
+    note("sf-fit-delta",delta);
+    note("sf-fit-target",(offer ? "Новый ноль в UCS" : "Примерка в UCS")+" · "+xy(fit.target));
+    fitPlot(fit, [p.rev,p.digest,...fit.zero,...fit.target].join("/"));
+    button.hidden = !offer;
+    button.disabled = !offer || !free || blocked || !!p.guide;
+    if (button.disabled) return;
+    const args = {rev:p.rev, x:fit.target[0], y:fit.target[1]};
+    button.onclick = () => {
+      if (button.disabled || !window.confirm("Сдвинуть ноль программы в осях детали?\n"+
+          delta+"\nСейчас  "+xy(fit.zero)+"\nПосле переноса  "+xy(fit.target)+
+          "\nZ остаётся "+fmt(fit.zero[2],3)+" мм. Робот не двинется.\n"+
+          "Карта Z и проверка пути сбросятся. Повторите скан и проверку перед запуском.")) return;
+      button.disabled = true;
+      send("surface_shift", args);
+    };
+  }
+
+  function quality(p, free, zero) {
+    placement(p, free, zero);
     const scan = p.scan, q = scan && scan.quality, v = scan && scan.verification;
     $("sf-quality").hidden = !q || !p.views || !!(p.guide && p.guide.active);
     if ($("sf-quality").hidden) return;

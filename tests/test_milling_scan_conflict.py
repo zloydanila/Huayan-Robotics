@@ -73,7 +73,8 @@ def bad_first_frame():
         nonlocal first
         h = sample(*args)
         if first:
-            h[SM.EXT, SM.EXT + 3] += .91
+            # Не зависеть от ширины полей кадра. Сбой в прежнем узле X15 Y0.
+            h[np.argmin(abs(args[2])), np.argmin(abs(args[1] - 15))] += .91
             first = False
         return h
     return patch.object(SM, "sample_heights", side_effect=read)

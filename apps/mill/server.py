@@ -225,7 +225,7 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True, *, offlin
             elif (type(args.get("grid_wait")) is not int or args["grid_wait"] not in (9, 12)
                   or (args["grid_wait"] == 9 and args.get("size") not in (3, 5))):
                 return _err("Проверьте высоту ожидания сетки")
-        if name in ("surface_rescan", "surface_verify", "surface_adaptive", "surface_discard",
+        if name in ("surface_rescan", "surface_verify", "surface_adaptive", "surface_discard", "surface_shift",
                     "surface_setup", "surface_setup_start", "surface_plan", "surface_control", "surface_start", "surface_step",
                     "surface_next", "surface_hold", "surface_release") and (
                 set(body) != fields or set(args) != fields):

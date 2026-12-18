@@ -8,13 +8,15 @@ const read = file => fs.readFileSync(path.join(__dirname, "../apps/mill/static",
 const nodes = {}, lines = [], images = [];
 const noop = () => {};
 const make = () => ({parentElement:{after:noop}, replaceChildren:noop,
-  getContext:()=>({clearRect:noop, fillText:noop, beginPath:noop, stroke:noop,
+  getContext:()=>({clearRect:noop, fillRect:noop, closePath:noop, setLineDash:noop, fillText:noop, beginPath:noop, stroke:noop,
     moveTo:(...xy)=>lines.push(["start", ...xy]), lineTo:(...xy)=>lines.push(["end", ...xy])})});
 for (const [, id] of read("index.html").matchAll(/\bid="([^"]+)"/g)) nodes[id] = make();
 const ctx = {canvas:{width:720,height:440}, drawImage:ink=>images.push(ink)};
-const window = {};
+const sent = [], prompts = [];
+let accepted = false;
+const window = {confirm:text=>{prompts.push(text); return accepted;}};
 vm.runInNewContext(read("prep.js"), {document:{getElementById:id=>nodes[id],createElement:make},window});
-const prep = window.MillPrep({});
+const prep = window.MillPrep({send:(...args)=>sent.push(args)});
 const program = {ok:true, digest:"abc", thinned:1, cut_bounds:[[0,0],[10,10]], paths:[
   {kind:"rapid",pts:[[80,5],[0,0]]}, {kind:"cut",pts:[[0,0],[10,10]]}]};
 const p = {digest:"abc",x:[20,25,30], y:[10,15,20], views:11, scan:{quality:{path_nodes:9,
@@ -46,3 +48,77 @@ prep.quality(p,true);
 assert.match(nodes["sf-quality-note"].textContent, /X 20,0…30,0.*Y 10,0…15,0.*ниже материала 2.*у кромки 1/);
 assert.ok(nodes["sf-rescan"].hidden);
 console.log("Ferret cut preview and edge counts OK");
+
+// The proposal stays bound to the reviewed revision. The operator must explicitly
+// accept, and neither a sparse preview nor a partial measurement can enable it.
+const q = p.scan.quality, zero = [20,10,-.125], button = nodes["sf-fit-apply"];
+const plot = nodes["sf-fit-plot"], card = nodes["sf-fit"];
+const fit = {status:"offer", reason:"Проверьте границы", zero, target:[20,15.12345678],
+  delta:[0,5.12345678], bounds:[20,10,30,20], inside_ucs:true, total:8,
+  missing:0, single:0, conflicts:0, corners:[[15,5],[35,5],[35,30],[15,30]],
+  grid:{x:[15,20,25,30,35],y:[5,10,15,20,25,30],mask:["22222","33333","11111","11111","11111","11111"]}};
+p.rev = 1234;
+p.error = "Область реза у кромки";
+q.placement = fit;
+const show = (free=true, origin=zero) => prep.quality(p,free,origin);
+Object.assign(nodes["sf-fit-canvas"], {width:1120,height:580});
+lines.length = 0;
+show();
+assert.ok(!button.disabled && !button.hidden && !card.hidden && !plot.hidden);
+assert.match(nodes["sf-fit-delta"].textContent, /ΔY \+5,12/);
+assert.match(nodes["sf-fit-target"].textContent, /15,123/);
+assert.equal(lines.length, 12); // Four UCS corners and exactly one cut in each panel.
+const before = lines[4], after = lines[10], scale = (lines[5][1]-before[1])/10;
+assert.ok(scale > 0);
+assert.ok(Math.abs((before[2]-lines[5][2])/10-scale) < 1e-8);
+assert.ok(Math.abs(after[1]-before[1]-560) < 1e-8);
+assert.ok(Math.abs((before[2]-after[2])-scale*fit.delta[1]) < 1e-8);
+show();
+assert.equal(lines.length, 12);
+p.rev++;
+show();
+assert.equal(lines.length, 24);
+button.onclick();
+assert.equal(sent.length,0);
+assert.match(prompts.at(-1), /Z остаётся -0,125.*Робот не двинется/);
+assert.match(prompts.at(-1), /Повторите скан/);
+accepted = true;
+button.onclick();
+assert.equal(sent.length,1);
+assert.deepEqual(JSON.parse(JSON.stringify(sent[0])),["surface_shift",{rev:1235,x:20,y:15.12345678}]);
+assert.ok(button.disabled);
+for (const test of [{status:"preview"}, {inside_ucs:false}, {missing:1}, {single:1}, {conflicts:1}]) {
+  q.placement = {...fit,...test};
+  show();
+  assert.ok(!plot.hidden && button.hidden && button.disabled);
+  assert.equal(button.onclick,null);
+}
+q.placement = {status:"unavailable",reason:"Нужен новый скан"};
+show();
+assert.ok(!card.hidden && plot.hidden && button.hidden);
+assert.match(nodes["sf-fit-reason"].textContent,/Нужен новый скан/);
+q.placement = fit;
+show(false);
+assert.ok(button.disabled);
+show(true,[20,10,0]);
+assert.ok(button.disabled && plot.hidden);
+program.thinned = 2;
+show();
+assert.ok(button.disabled && plot.hidden);
+program.thinned = 1;
+p.digest = "mismatch";
+show();
+assert.ok(button.disabled && plot.hidden);
+p.digest = "abc";
+p.guide = {active:false};
+show();
+assert.ok(button.disabled);
+p.guide.active = true;
+show();
+assert.ok(card.hidden && plot.hidden && button.disabled);
+delete p.guide;
+p.error = "";
+show();
+assert.ok(card.hidden && plot.hidden && button.disabled);
+assert.equal(sent.length,1);
+console.log("Ferret placement overlay, revision and explicit XY confirmation OK");
