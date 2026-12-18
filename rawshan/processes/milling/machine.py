@@ -202,6 +202,8 @@ class Machine:
         self.ucs_name = ""
         self.zero = [0.0, 0.0, 0.0]       # ноль программы в UCS
         self.program = ""
+        self.build = dict(version="S18.1", revision=None, servo_stride=SV.IK_EVERY,
+                          check_stride=CHECK_VERIFY_EVERY)
         self.last_servo_error = None
         self.j6_live = None
         self._j6_next = 0.
@@ -1313,7 +1315,11 @@ class Machine:
                     q_model = KIN.ik(tuple(float(v) for v in p), seed, tcp, limits=self.limits)
                 except Exception:          # noqa: BLE001 -- модель не справилась: решает контроллер
                     q_model = None
-                if q_model is not None and model["calls"] % CHECK_VERIFY_EVERY != 1:
+                if self.stop_requested():
+                    raise RuntimeError("Запрошен СТОП")
+                if q_model is not None and (len(q_model) != 6 or not np.isfinite(q_model).all()):
+                    q_model = None
+                if q_model is not None and (model["calls"] - 1) % CHECK_VERIFY_EVERY:
                     return tuple(float(v) for v in q_model)
             t = measure()
             solution = arm.inverse_kin(p, seed, tcp)
@@ -1321,6 +1327,8 @@ class Machine:
             ik_times.append(seconds * 1000)
             timing["ik_s"] += seconds
             timing["ik_calls"] += 1
+            if solution is not None and (len(solution) != 6 or not np.isfinite(solution).all()):
+                raise RuntimeError("Некорректные углы контроллера при проверке")
             if q_model is not None:
                 if solution is None:
                     model.update(full=True, reason="контроллер не нашёл решения там, где модель нашла")
@@ -1733,6 +1741,7 @@ class Machine:
                         state_before=sv.get("feedback"), ik_per_s=sv.get("ik_per_s"),
                         servo_fast=sv.get("servo_fast", False), min_buffer_points=sv.get("min_buffer_points"))
             info.update(sv.get("rejection", {}))
+            info["ik"] = self._servo_stats(sv)
         self.last_servo_error = info
 
     @staticmethod
@@ -1760,6 +1769,44 @@ class Machine:
         pause = sv["chunks"][sv["ci"]]["pause_k"]
         return pause is None or pause in job["asked"]
 
+    @staticmethod
+    def _servo_stats(sv):
+        stats = sv.get("ik_stats")
+        if not stats:
+            return None
+        result = dict(stats, mean_ms=round(sv["ik_ms"] / stats["requests"], 2) if stats["requests"] else None)
+        if stats.get("full_calls") and sv["full_ms"] > 0:
+            result["full_per_s"] = round(stats["full_calls"] * 1000 / sv["full_ms"], 1)
+        return result
+
+    def _servo_ik(self, sv, pose, seed, tcp):
+        """One controller request. Do not retry a rejected anchor or issue another RPC after STOP."""
+        if self.stop_requested():
+            return None
+        measure = getattr(time, "perf_counter", time.monotonic)
+        start = measure()
+        try:
+            return self.arm.inverse_kin(tuple(float(v) for v in pose), seed, tcp)
+        finally:
+            ms = (measure() - start) * 1000
+            stats = sv["ik_stats"]
+            stats["requests"] += 1
+            sv["ik_ms"] += ms
+            stats["max_ms"] = max(stats["max_ms"], round(ms, 2))
+            if stats["mode"] == "full" and stats["reason"]:
+                stats["full_calls"] += 1
+                sv["full_ms"] += ms
+
+    def _servo_full(self, sv, reason):
+        stats = sv["ik_stats"]
+        if stats["mode"] == "full":
+            return
+        stats.update(mode="full", reason=reason, at=sv["k_raw"], full_calls=0)
+        sv["full_ms"] = 0.
+        self._record("ik_fallback", chunk=sv["ci"], ik=self._servo_stats(sv))
+        self.msg(f"Поток, участок {sv['ci'] + 1}, точка {sv['k_raw']}. {reason}. "
+                 "Дальше расчёт контроллером в каждой точке", "warn")
+
     def _servo_solve(self, s, sv, ch, n):
         """Keep a bounded lookahead and validate the actual sampled motion, including lift and resume."""
         arm = self.arm
@@ -1767,7 +1814,10 @@ class Machine:
             sv["filter"] = SV.JointFilter()
             sv["last_wire"] = None
             sv["d_prev"] = None
-            sv["ik_full"] = False
+            sv["filter_note"] = ""
+            sv["ik_stats"] = dict(mode="sampled" if SV.IK_EVERY > 1 else "full",
+                                  stride=SV.IK_EVERY, requests=0, interpolated=0, max_ms=0., reason="")
+            sv["ik_ms"] = 0.
             sv["k_raw"] = 0
             self._working_pose()
             S.verify_target(arm, dict(to=ch["poses"][0], approach="начало участка ServoEsJ"))
@@ -1795,6 +1845,7 @@ class Machine:
             if not k and max(delta) > 0.5:
                 raise RuntimeError("Начальные углы ServoEsJ не совпадают с текущими")
             if not k:
+                sv["ik_stats"]["start_delta_deg"] = round(float(max(delta)), 5)
                 # Первая точка -- ровно фактические углы: IK от позы с округлением 0,001 давал 0,01-0,02° --
                 # толчок на старте участка (2026-12-18).
                 q = tuple(float(v) for v in sv["initial_joints"])
@@ -1808,11 +1859,14 @@ class Machine:
             if q_nom is None and filt.ok:
                 try:
                     q_nom = KIN.ik(tuple(float(v) for v in ch["poses"][k]), q, tcp, limits=self.limits)
+                    if np.shape(q_nom) != (6,) or not np.isfinite(q_nom).all():
+                        q_nom = None
                 except Exception:                         # noqa: BLE001 -- без фильтра, как раньше
                     q_nom = None
             filt.add(q, q_nom)
             if not filt.ok and not sv.get("filter_note"):
                 sv["filter_note"] = filt.reason
+                self._servo_full(sv, filt.reason)
                 self.msg(f"Поток: фильтр углов выключен ({filt.reason}) -- углы контроллера как есть", "warn")
             sv["seed"] = list(q)
             sv["k_raw"] += 1
@@ -1824,17 +1878,18 @@ class Machine:
                 return
             k = sv["k_raw"]
             block = None
-            if k > 0 and not sv.get("ik_full") and filt.ok and sv.get("d_prev") is not None:
+            if k > 0 and sv["ik_stats"]["mode"] == "sampled" and filt.ok and sv["d_prev"] is not None:
                 block = self._servo_sampled(ch, k, min(n - 1, k + SV.IK_EVERY - 1), tcp, sv)
-                if block is None and not sv.get("ik_full"):
-                    sv["ik_full"] = True
-                    self.msg("Поток: поправка контроллера к модели скачет -- дальше IK контроллера в каждой точке "
-                             "(медленнее)", "warn")
+                if self.stop_requested():
+                    return
             if block is not None:
                 for i, (q, q_nom) in enumerate(block):
                     accept(k + i, q, q_nom)
+                sv["ik_stats"]["interpolated"] += len(block) - 1
                 continue
-            q = arm.inverse_kin(tuple(float(v) for v in ch["poses"][k]), sv["seed"], tcp)
+            q = self._servo_ik(sv, ch["poses"][k], sv["seed"], tcp)
+            if self.stop_requested():
+                return
             accept(k, q, None)
         ready = filt.take(final=sv["k_raw"] >= n)
         # Check the final angles at the precision actually sent by servo_esj_points.
@@ -1858,22 +1913,34 @@ class Machine:
         seed = list(sv["seed"])
         nom = []
         for k in range(k0, k1 + 1):
+            if self.stop_requested():
+                return None
             try:
                 q = KIN.ik(tuple(float(v) for v in ch["poses"][k]), seed, tcp, limits=self.limits)
             except Exception:                              # noqa: BLE001 -- модель не справилась
                 q = None
-            if q is None:
+            if q is None or np.shape(q) != (6,) or not np.isfinite(q).all():
+                self._servo_full(sv, f"Модель E10-L не решила точку {k}")
                 return None
             nom.append(np.asarray(q, float))
             seed = list(q)
-        qc = self.arm.inverse_kin(tuple(float(v) for v in ch["poses"][k1]), list(nom[-1] + sv["d_prev"]), tcp)
-        if qc is None or len(qc) != 6 or not np.isfinite(qc).all():
+        qc = self._servo_ik(sv, ch["poses"][k1], list(nom[-1] + sv["d_prev"]), tcp)
+        if self.stop_requested():
             return None
+        if qc is None or np.shape(qc) != (6,) or not np.isfinite(qc).all():
+            raise RuntimeError(f"ServoEsJ. Контроллер не подтвердил опорную точку {k1}")
         d0, d1 = np.asarray(sv["d_prev"], float), np.asarray(qc, float) - nom[-1]
-        if np.abs(d1 - d0).max() > SV.IK_SAMPLE_JUMP_DEG:
-            return None
         m = len(nom)
-        sv["ik_ctrl"] = sv.get("ik_ctrl", 0) + 1
+        # Last and partial blocks may have fewer than IK_EVERY intervals.
+        # Validate before accepting any interpolated pose, not after filter shutdown.
+        limit = min(SV.IK_SAMPLE_JUMP_DEG, m * SV.FILTER_STEP_DEG)
+        jump = float(np.abs(d1 - d0).max())
+        if np.abs(d1).max() > SV.FILTER_MAX_DEG:
+            self._servo_full(sv, f"Поправка E10-L в точке {k1} больше {SV.FILTER_MAX_DEG:g}°")
+            return None
+        if jump >= limit:
+            self._servo_full(sv, f"Изменение поправки E10-L до точки {k1} {jump:.4f}° при границе {limit:g}°")
+            return None
         return [(tuple(float(v) for v in q + d0 + (d1 - d0) * (i + 1) / m), tuple(float(v) for v in q))
                 for i, q in enumerate(nom)]
 
@@ -1897,19 +1964,36 @@ class Machine:
             return False
         now = time.monotonic()
         prefill = min(n, SV.prefill_points(dt))
+        # The average from the sampled warm-up is obsolete after an IK fallback.
+        # Eight full RPCs alone already exceeding the period leave no budget for
+        # Push or status reads. Do not feed a long chunk until it runs dry.
+        stats = sv.get("ik_stats") or {}
+        calls = stats.get("full_calls", 0)
+        if (sv.get("prepared") is not None and n - sv["k_ik"] > prefill and calls >= 8
+                and sv["full_ms"] >= calls * dt * 1000):
+            rate = calls * 1000 / sv["full_ms"]
+            raise RuntimeError(f"После перехода на полный расчёт ServoEsJ контроллер выдаёт {rate:.1f} "
+                               f"ответов/с при необходимых более {1/dt:g}. {stats['reason']}. "
+                               "Дозагрузка остановлена")
         if sv.get("prepared") is None:
             if sv["k_ik"] < prefill:
                 return False
             # A long chunk needs sustained IK while the controller consumes one point per dt.
             elapsed = now - sv["calc_start"]
             sv["ik_per_s"] = round(sv["k_ik"] / elapsed, 1) if elapsed > 0 else None
+            self._record("ik_ready", chunk=sv["ci"], ik=self._servo_stats(sv), ik_per_s=sv["ik_per_s"])
             # A fully buffered approach used to mask a controller too slow for
             # the cut. Use that measurement before Init, never start to benchmark.
             later_stream = (sv["k_ik"] >= SV.BATCH and any(
                 len(c["poses"]) > SV.prefill_points(dt) for c in sv["chunks"][sv["ci"]+1:]))
-            if (sv["k_ik"] < n or later_stream) and elapsed >= sv["k_ik"] * dt:
-                rate = sv["k_ik"] / elapsed
+            rate = sv["k_ik"] / elapsed if elapsed > 0 else math.inf
+            if calls >= 8 and sv["full_ms"] > 0:
+                rate = min(rate, calls * 1000 / sv["full_ms"])
+            if (sv["k_ik"] < n or later_stream) and rate <= 1/dt:
                 why = " Для следующих участков не хватит скорости." if sv["k_ik"] == n else ""
+                stats = self._servo_stats(sv)
+                if stats and stats["reason"]:
+                    why += f" Каждую точку считает контроллер ({stats['reason']})."
                 raise RuntimeError(f"Расчёт ServoEsJ слишком медленный ({rate:.1f} точек/с, "
                                    f"нужно больше {1/dt:g}). Участок не запущен." + why + SV.rate_hint(rate, dt))
             sv["operation"] = "InitServoEsJ"
@@ -2061,9 +2145,9 @@ class Machine:
             arm.wait_until_ready()                        # ... и дождаться StandBy: следующий кусок / MoveL
             if ch["pause_k"] is not None:
                 s["asked"].discard(ch["pause_k"])
-            self._record("end", chunk=sv["ci"])
+            self._record("end", chunk=sv["ci"], ik=self._servo_stats(sv))
             sv.update(ci=sv["ci"] + 1, joints=[], k_ik=0, k_raw=0, k_push=0, started=None, prepared=None,
-                      feedback=None, ik_per_s=None, operation="ik")
+                      feedback=None, ik_per_s=None, ik_stats=None, filter=None, operation="ik")
             if sv["ci"] >= len(sv["chunks"]):
                 self._set_override(self._speed_pct)
                 return True
@@ -2097,7 +2181,7 @@ class Machine:
                  else "prefill" if sv.get("prepared") is not None else "ik")
         stream = dict(period_ms=round(sv["dt"]*1000), chunk=sv["ci"] + 1, chunks=len(sv["chunks"]), phase=phase,
                       points=len(sv["chunks"][sv["ci"]]["poses"]), solved=sv["k_ik"], accepted=sv["k_push"],
-                      ik_per_s=sv.get("ik_per_s"), filter_reason=getattr(sv.get("filter"), "reason", ""),
+                      ik_per_s=sv.get("ik_per_s"), ik=self._servo_stats(sv), filter_reason=getattr(sv.get("filter"), "reason", ""),
                       servo_fast=sv.get("servo_fast", False), min_buffer_points=sv.get("min_buffer_points"))
         return dict(remaining_s=round(left), plan_pct=round(100.0 * (1 - left / total), 1), slow=None,
                     servo=stream)
@@ -2202,7 +2286,7 @@ class Machine:
                     self.msg(self._done_text(self.job))
                     self.job = None
             except RuntimeError as e:
-                self.abort(f"{e}. Проверьте позицию и траекторию заново")
+                self.abort(f"{str(e).rstrip('.')}. Проверьте позицию и траекторию заново")
         elif self._check_job is not None:
             self._check_tick()
         elif self._ovr_pending is not None and self.arm.is_motion_done():
@@ -2242,7 +2326,7 @@ class Machine:
             **(self._servo_remaining(r) if r.get("servo") else _remaining(r, self._speed_pct)))
         pa = self.part_axes
         axes = self.jog_axes().round(6).tolist() if self.ucs is not None or pa is not None else None
-        return dict(connected=self.arm is not None, run=run,
+        return dict(connected=self.arm is not None, run=run, build=dict(self.build),
                     trace=self.trace.snapshot() if self.trace else dict(error=self.trace_error),
                     ucs_retract=True, tool_axis_verified=self.tool_axis_verified,
                     axes_rev=self.axes_rev, jog_rot=axes,

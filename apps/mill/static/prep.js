@@ -35,6 +35,27 @@ window.MillPrep = function (actions) {
     ctx.strokeStyle = color;
     ctx.stroke();
   }
+  // Cache only the cut lines. Heights and contact markers can change on each poll.
+  let ink, inkKey;
+  function outline(ctx, p, zero, w, h) {
+    const row = $("sf-outline-row");
+    row.hidden = !(p.scan && program && program.ok && program.digest && program.digest === p.digest &&
+      program.paths && program.thinned === 1 && zero && zero.length >= 2 && p.views);
+    if (row.hidden || !$("sf-outline").checked) return;
+    const dx = p.x[1]-p.x[0], dy = p.y[1]-p.y[0];
+    const key = [p.digest,zero[0],zero[1],p.x[0],p.y[0],dx,dy,w,h].join("/");
+    if (key !== inkKey) {
+      ink = document.createElement("canvas");
+      ink.width = ctx.canvas.width;
+      ink.height = ctx.canvas.height;
+      cuts(ink.getContext("2d"), (x,y) => [
+        68 + ((x + zero[0] - p.x[0])/dx + .5)*w,
+        31 + (p.y.length - .5 - (y + zero[1] - p.y[0])/dy)*h
+      ], "rgba(255,255,255,.82)", 1.15);
+      inkKey = key;
+    }
+    ctx.drawImage(ink,0,0);
+  }
   function route(id, edges, color) {
     const canvas = $(id), ctx = canvas.getContext("2d");
     ctx.clearRect(0,0,canvas.width,canvas.height);
@@ -237,8 +258,16 @@ window.MillPrep = function (actions) {
     if ($("sf-quality").hidden) return;
     const consistent = q.consistent == null ? "" : "\nБез расхождений "+fmt(q.consistent_coverage,2)+"% · "+q.consistent+" из "+q.path_nodes;
     note("sf-coverage", "Полоса реза с данными · "+fmt(q.coverage,2)+"% · "+q.measured+" из "+q.path_nodes+consistent,
-      q.weak || q.conflict ? "problem" : "");
+      q.weak || q.conflict || q.edge_error || (q.material_edge && q.material_edge.blocked) ? "problem" : "");
     const warnings = ["По одному кадру "+q.single, "без опоры "+q.weak, "расхождений "+q.conflict];
+    const edge = q.material_edge;
+    if (edge) {
+      warnings.unshift("Исключено в полосе реза · ниже материала " + edge.off_band + " · у кромки " + edge.kerb_band);
+      if (edge.blocked && edge.bounds_mm) {
+        const [x0, y0, x1, y1] = edge.bounds_mm;
+        warnings.unshift("Проблемные опоры Z в UCS · X " + fmt(x0) + "…" + fmt(x1) + " · Y " + fmt(y0) + "…" + fmt(y1) + " мм");
+      }
+    }
     const st = q.stitch, worst = st && st.worst;
     if (q.conflict && worst) warnings.push("Максимум "+
       (Number(st.peak_mm.toFixed(3)) <= st.limit_mm ? "чуть больше "+fmt(st.limit_mm,2) : fmt(st.peak_mm,3))+
@@ -326,5 +355,5 @@ window.MillPrep = function (actions) {
     }
     if (!observation && s.offline) note("stock-note","В автономном режиме можно распознать модель А4 и примерить открытый рисунок.");
   }
-  return {render,quality};
+  return {render,quality,outline};
 };

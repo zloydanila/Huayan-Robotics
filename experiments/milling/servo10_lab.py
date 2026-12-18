@@ -7,6 +7,7 @@ import random
 import tempfile
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -22,7 +23,7 @@ from rawshan.station.sim import arm as sim
 OFFSET = (-1.6, .5, 5.7, 0., .03, -.15)
 
 
-def load_job(path):
+def load_job(path, *, windows=False):
     """Deliberately narrow replay fixture. No extraction, settings writes or G-code execution."""
     with zipfile.ZipFile(path) as archive:
         def read(name):
@@ -38,15 +39,25 @@ def load_job(path):
     digest = hashlib.sha256(program).hexdigest()
     if digest != state["check"]["digest"]:
         raise ValueError("Хеш программы отличается от проверенного")
-    if (summary["from_line"] or summary["lift"] or summary["period_s"] != .01
+    lift = 10 if windows else 0
+    if (summary["from_line"] or summary["lift"] != lift or summary["period_s"] != .01
             or summary["dropped"] or state["speed_pct"] != 100):
-        raise ValueError("Нужен полный журнал от начала при 100%, 10 мс и без подъёма")
+        raise ValueError(f"Нужен журнал от начала при 100%, 10 мс и подъёме {lift} мм")
     marks = gcode.parse(program.decode("utf-8-sig")).events
-    if (len(cmds) < 3 or [(e.kind, bool(e.start)) for e in marks] !=
+    spindle = 3 if windows else 2  # lifted fixture includes a separate retract
+    if (len(cmds) <= spindle or [(e.kind, bool(e.start)) for e in marks] !=
             [("spindle", True), ("spindle", False), ("end", False)]
-            or not cmds[1]["line"] < marks[0].line < cmds[2]["line"]
+            or not cmds[spindle - 1]["line"] < marks[0].line < cmds[spindle]["line"]
             or marks[1].line <= cmds[-1]["line"]):
         raise ValueError("Ожидался один запрос включения после подвода и выключение в конце")
+    seed = next((e["joints"] for e in events if e["event"] == "pose"), None)
+    if np.shape(seed) != (6,) or not np.isfinite(seed).all():
+        raise ValueError("В журнале нет исходных углов")
+    if windows:
+        # stream.build suppresses spindle prompts during an air run. Replay the plan,
+        # not historical push packets sampled with different approach acceleration.
+        return dict(cmds=cmds, start=summary["start_pose"], state=state, pauses={},
+                    seed=seed, logged=[], digest=digest)
     logged = [[], []]
     for e in events:
         if e["event"] == "push":
@@ -54,15 +65,18 @@ def load_job(path):
             if ci not in (0, 1) or len(logged[ci]) != e["first"]:
                 raise ValueError("Нужен непрерывный журнал двух подводов без основного участка")
             logged[ci].extend(e["joints"])
-    seed = next(e["joints"] for e in events if e["event"] == "pose")
     return dict(cmds=cmds, start=summary["start_pose"], state=state, pauses={2: "M3"},
                 seed=seed, logged=[np.asarray(rows, float) for rows in logged], digest=digest)
 
 
 def plan(job, dt=.01):
     st = job["state"]
-    chunks = SV.chunks(job["cmds"], job["pauses"], job["start"], st["limits"]["acc"],
-                       st["speed_pct"], playback_dt=dt)
+    # The 17 Dec fixture predates the independent 500 mm/s² approach cap.
+    # Only the historical holdout must match those already logged data.
+    acc = st["limits"]["acc"]
+    cap = acc if job["logged"] else SV.APPROACH_ACC
+    with patch.object(SV, "APPROACH_ACC", cap):
+        chunks = SV.chunks(job["cmds"], job["pauses"], job["start"], acc, st["speed_pct"], playback_dt=dt)
     if len(chunks) != 3 or any(q.shape != c["poses"].shape or not np.isfinite(q).all()
                                for q, c in zip(job["logged"], chunks)):
         raise ValueError("Подводы не совпали с архивом")
@@ -125,11 +139,13 @@ def needs_query(index, stride):
 def replay(job, chunks, tables, *, ik_ms, stride=1, jitter=False, period_ms=10, seed=20261217, idle_ms=5):
     """Run the actual solver, filter, safety checks, package encoder and in-memory receiver.
 
-    The response table replaces only the IK oracle. Its construction time is not virtual robot time.
+    A table models historical runs. With tables=None, let the current Machine choose
+    its own anchors and solve each controller request in the synthetic arm instead.
     """
+    windows = tables is None
     dt = period_ms / 1000
-    inputs = [interpolate(local, full, stride) for local, full in tables]
-    if stride > 1:
+    inputs = [] if windows else [interpolate(local, full, stride) for local, full in tables]
+    if not windows and stride > 1:
         # Ensure skipping calls did not rely on a seed from an unmeasured reference point.
         previous = job["seed"]
         for ch, rows in zip(chunks, inputs, strict=True):
@@ -140,7 +156,14 @@ def replay(job, chunks, tables, *, ik_ms, stride=1, jitter=False, period_ms=10, 
                 previous = rows[k]
     clock, rng = Clock(), random.Random(seed)
     began = clock.now
-    with (tempfile.TemporaryDirectory() as tmp, patch.object(paths, "MILLING_DIR", tmp),
+    def model(*args, **kwargs):
+        clock.sleep(.0006)
+        return kin.ik(*args, **kwargs)
+
+    # The historical oracle models the requested stride. Never sample its table twice.
+    with (patch.object(SV, "IK_EVERY", stride if windows else 1),
+          patch.object(M, "KIN", SimpleNamespace(ik=model) if windows else kin),
+          tempfile.TemporaryDirectory() as tmp, patch.object(paths, "MILLING_DIR", tmp),
           patch.object(sim, "time", clock), patch.object(M, "time", clock),
           patch.object(elfin_arm, "time", clock)):
         st = job["state"]
@@ -152,7 +175,8 @@ def replay(job, chunks, tables, *, ik_ms, stride=1, jitter=False, period_ms=10, 
         m.fixed_rpy, m.ucs = st["fixed_rpy"], st["ucs"]
         m._store["tool_axis"] = st["tool_axis"]
         sv = dict(chunks=chunks, dt=dt, ci=0, joints=[], k_ik=0, k_push=0, started=None,
-                  t_read=0., seed=list(arm.q), jump=SV.jump_limits(m.vmax), pct=100.)
+                  t_read=0., seed=list(arm.q), jump=SV.jump_limits(m.vmax), pct=100.,
+                  servo_fast=windows and idle_ms == 0)
         m.job = dict(cmds=job["cmds"], pauses=job["pauses"], servo=sv, cur=0, asked=set(),
                      paused=False, held=False, prompt="")
         calls = 0
@@ -161,6 +185,11 @@ def replay(job, chunks, tables, *, ik_ms, stride=1, jitter=False, period_ms=10, 
 
         def oracle(pose, previous, tcp):
             nonlocal calls
+            if windows:
+                calls += 1
+                clock.sleep(.001 * ik_ms)
+                q = SyntheticArmModel.ik(pose, previous)
+                return None if q is None else [round(v, 3) for v in q]
             ci, k = sv["ci"], sv["k_raw"]
             if tuple(chunks[ci]["poses"][k]) != pose:
                 raise ValueError("Запрошена другая поза")
@@ -179,7 +208,7 @@ def replay(job, chunks, tables, *, ik_ms, stride=1, jitter=False, period_ms=10, 
                 if rng.random() < .01:
                     delay += rng.uniform(40, 100)
             clock.sleep(delay / 1000)
-            live = sv["started"] is not None and sv["ci"] == len(chunks) - 1
+            live = sv["started"] is not None and (windows or sv["ci"] == len(chunks) - 1)
             if live and push:
                 leads.append(dt * sv["k_push"] - (clock.now - sv["started"]))
                 if leads[-1] <= 0:
@@ -194,7 +223,10 @@ def replay(job, chunks, tables, *, ik_ms, stride=1, jitter=False, period_ms=10, 
         try:
             while clock.now - began < 2 * sum(c["seconds"] for c in chunks) + 60:
                 pose_ms = rng.uniform(8, 16) + rng.uniform(0, 4) if jitter else 12
-                clock.sleep(((idle_ms if m.calculation_pending else 50) + pose_ms) / 1000)
+                wait = idle_ms if m.calculation_pending else 50
+                if windows:  # mirror the service sleep after each tick, including the first
+                    wait = 0 if clock.now == began or m.servo_fast_pending else 5 if m.calculation_pending else 50
+                clock.sleep((wait + pose_ms) / 1000)
                 m.pose, _ = arm.read_pose_with_joints()
                 done = m._servo_tick(m.job)
                 if sv.get("filter_note"):
@@ -214,6 +246,10 @@ def replay(job, chunks, tables, *, ik_ms, stride=1, jitter=False, period_ms=10, 
                      packets=arm.packets, queries=calls, start_rates=rates,
                      observed_min=min(buffers, default=None),
                      lead_ms=round(min(leads)*1000, 3) if leads else None)
+        if windows:
+            stats.update(simulation="windows", program_sha256=job["digest"], commands=len(job["cmds"]),
+                         chunks=[len(c["poses"]) for c in chunks], lift_mm=10, servo_fast=sv["servo_fast"],
+                         model_ms=.6, push_ms=63, rpc_ms=13, service_ms=12)
         if reason != "ok":
             return stats, []
         wire = [np.vstack(packets) for packets in arm.recorded]
@@ -299,5 +335,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path, help="Диагностика остановки герба после двух подводов")
     parser.add_argument("--seed", type=int, default=20261217, help="Сценарий колебаний задержек")
+    parser.add_argument("--windows", type=int, choices=(1, 10), help="Модель задержек Windows, шаг IK в точках. "
+                        "Нужен ZIP прогона с подъёмом 10 мм")
+    parser.add_argument("--fast", action="store_true", help="Без паузы между тактами расчёта в модели Windows")
     args = parser.parse_args()
-    report(load_job(args.archive), seed=args.seed)
+    if args.windows:
+        job = load_job(args.archive, windows=True)
+        stats, _ = replay(job, plan(job), None, ik_ms=20.8, stride=args.windows, idle_ms=0 if args.fast else 5)
+        print(json.dumps(stats, ensure_ascii=False))
+    elif args.fast:
+        parser.error("--fast требует --windows")
+    else:
+        report(load_job(args.archive), seed=args.seed)

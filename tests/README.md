@@ -1,5 +1,11 @@
 # tests/ — автотесты без робота и камеры
 
+[S18.1](../docs/pc_start.md#проверка-s181) проверяют
+`test_milling_scan_material_edge`, `test_milling_servo_latency` и `test_milling_servo10_lab`.
+В `node tests/mill_scan_overlay.cjs` проверяются ноль, оси, скрытие устаревшей
+траектории и разметка фона. Сценарий `node tests/mill_servo_controls.cjs`
+проверяет также расхождение версий и приоритет сообщения о кромке.
+
 [Переключатель ServoEsJ](../docs/milling_servo10.md#сравнение-в-панели)
 проверяют `test_milling_servo_fast` и `test_milling_lab`. Сравниваются все
 запросы IK и команды в обоих режимах, проверяются M3, потеря связи, СТОП,

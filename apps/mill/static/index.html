@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rawshan · Фрезеровщик</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/mill/static/mill.css?v=incident-4">
-<link rel="stylesheet" href="/mill/static/prep.css?v=incident-4">
+<link rel="stylesheet" href="/mill/static/mill.css?v=s18-1">
+<link rel="stylesheet" href="/mill/static/prep.css?v=s18-1">
 </head>
 <body class="rs-ui">
 
@@ -21,6 +21,7 @@
   <button class="rs-b ghost" data-cmd="disconnect" id="b-disconnect">Отключить</button>
   <button class="rs-b stop" data-cmd="stop">СТОП</button>
 </div>
+<div id="build-warning" role="status" hidden>Версия сервера не соответствует панели. После полной остановки оборудования перезапустите сервер из обновлённой папки и обновите страницу.</div>
 <div role="alert" id="cmd-error" class="rs-err" hidden></div>
 <div role="status" id="j6-notice" hidden></div>
 <div class="rs-body">
@@ -284,8 +285,10 @@
                 <label id="sf-evidence" hidden><input type="checkbox" id="sf-confidence"> Опора карты Z
                   <span class="rs-muted"> · серый — пропуск, красный — слабая, жёлтый — средняя, зелёный — высокая</span>
                 </label>
+                <label id="sf-outline-row" hidden><input type="checkbox" id="sf-outline" checked> Наложить рисунок · белые линии реза</label>
                 <canvas id="sf-canvas" width="720" height="440" aria-label="Высота в осях детали"></canvas>
                 <div class="sf-scale"><span id="sf-low"></span><i></i><span id="sf-high"></span></div>
+                <div id="sf-edge-key" class="rs-muted" hidden>Фиолетовый — ниже плоскости · жёлтый — у кромки · красный и розовый — эти узлы нужны для расчёта Z</div>
                 <div id="sf-readout" class="rs-muted">Высоты от плоскости UCS в мм · серый — нет данных</div>
               </div>
               <div id="walk-list" hidden></div>
@@ -427,6 +430,7 @@
           <option value="40">40 мс · 25 точек/с · ¼ скорости</option>
         </select>
       </label>
+      <div id="mill-build" class="rs-muted"></div>
       <label id="servo-calc-row" class="rs-row" hidden>Расчёт углов
         <select id="servo-calc" class="rs-inp" autocomplete="off" aria-describedby="mode-note">
           <option value="standard" selected>Обычный · пауза 5 мс</option>
@@ -467,7 +471,7 @@
 </div>
 
 <iframe title="Снятие материала в 3D" id="material-frame" hidden style="position:fixed;inset:auto 0 0;width:100%;border:0;z-index:8;height:calc(100% - 54px)"></iframe>
-<script src="/mill/static/prep.js?v=incident-4"></script>
-<script src="/mill/static/mill.js?v=servo10-1"></script>
+<script src="/mill/static/prep.js?v=s18-1"></script>
+<script src="/mill/static/mill.js?v=s18-1"></script>
 </body>
 </html>

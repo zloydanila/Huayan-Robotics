@@ -58,6 +58,9 @@ def main():
     print("СИМУЛЯТОР" if scene else "ОБОРУДОВАНИЕ", args.profile, url, flush=True)
     if busy(port):
         print("Порт уже занят. Проверьте открытый экземпляр программы.")
+        if args.profile == "mill":
+            print("Новый сервер фрезеровщика не запущен. git pull не обновляет работающий процесс. "
+                  "После полной остановки оборудования закройте прежний сервер и запустите Mill.cmd заново.")
         if not args.no_browser:
             webbrowser.open(url)
         return

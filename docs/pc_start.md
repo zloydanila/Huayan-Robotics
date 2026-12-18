@@ -1,5 +1,29 @@
 # Отдельные программы и первый прогон
 
+## Проверка S18.1
+
+Версия с диагностикой [ServoEsJ](milling_servo10.md#проверка-на-windows-в-s181)
+и [кромки Ferret](milling_rescan.md#когда-в-кадре-край-заготовки) находится в
+отдельной ветке. Для первого запуска на Windows из новой папки в PowerShell
+
+```powershell
+git clone --branch codex/mill-scan-stream-18 --single-branch https://github.com/zloydanila/Huayan-Robotics.git mill-scan-stream-18
+cd mill-scan-stream-18
+git log -1 --oneline
+.\Mill.cmd
+```
+
+В уже настроенной чистой копии с правильным `origin` для первого перехода
+подойдут `git fetch origin codex/mill-scan-stream-18` и
+`git switch -c codex/mill-scan-stream-18 FETCH_HEAD`. Перед сменой кода
+остановите установку и закройте прежний сервер. Если порт 8100 занят,
+ярлык открывает уже работающий процесс. После запуска перезагрузите страницу
+Ctrl+F5, сверьте **Скорость и ускорение → Сервер S18.1** и короткий хеш
+с `git log`. При отсутствии Git выводится только версия.
+До подключения проверьте калибровки именно этой копии. Существующие файлы
+сканов и калибровки сохраняйте отдельно. Для теста без контроллера используйте
+`python apps/mill/server.py --offline --port 8110` в окружении проекта.
+
 ## Получить рабочую ветку
 
 Для [объединённой фрезеровки](milling_integration.md) используйте отдельную ветку `codex/mill-integration`.

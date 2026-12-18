@@ -333,10 +333,17 @@
       "Сначала проверьте в воздухе. Ползунок действует со следующего запуска. Пауза останавливает поток." : "";
   }
   function servoDetails(sv) {
-    if (sv.period_ms !== 10) return "";
-    var text = sv.servo_fast === true ? " · ускоренный расчёт" : " · обычный расчёт";
+    var text = sv.period_ms === 10 ? (sv.servo_fast === true ? " · ускоренный расчёт" : " · обычный расчёт") : "";
+    var ik = sv.ik;
+    if (ik) {
+      text += ik.mode === "sampled" ? " · E10-L, шаг до " + ik.stride : " · контроллер в каждой точке";
+      text += " · запросов " + ik.requests + " · между опорами " + ik.interpolated;
+      if (Number.isFinite(ik.mean_ms)) text += " · запрос в среднем " + fx(ik.mean_ms, 2) + " мс";
+      if (Number.isFinite(ik.full_per_s)) text += " · полный расчёт " + ik.full_per_s + " запросов/с";
+      if (ik.reason && !(sv.reason || "").includes(ik.reason)) text += " · " + ik.reason;
+    }
     if (Number.isFinite(sv.min_buffer_points)) {
-      text += " · мин. запас при опросе " + sv.min_buffer_points + " точ. (" + (sv.min_buffer_points * 10) + " мс)";
+      text += " · мин. запас при опросе " + sv.min_buffer_points + " точ. (" + (sv.min_buffer_points * sv.period_ms) + " мс)";
     }
     return text;
   }
@@ -560,15 +567,19 @@
     var t = c.timing;
     if (!t || !t.ik_calls || !(t.ik_s>0)) return "";
     var rate = t.ik_calls/t.ik_s, ms = +$("servo-period").value;
-    var txt = "Подготовка "+fx(t.prepare_s,2)+" с · запросы кинематики "+fx(t.ik_s,1)+" с · "+fx(rate,1)+"/с без передачи потока.";
+    var txt = "Подготовка "+fx(t.prepare_s,2)+" с · ответы контроллера "+fx(t.ik_s,1)+" с · "+fx(rate,1)+" запросов/с.";
     if (t.ik_p95_ms != null) {
       var channel = {fast:"быстрый", standard:"основной", unknown:"не определён"}[t.ik_channel];
       txt += " Запрос IK · медиана "+fx(t.ik_p50_ms,2)+" мс · 95% до "+fx(t.ik_p95_ms,2)+
         " мс · максимум "+fx(t.ik_max_ms,2)+" мс."+(channel ? " Канал SDK · "+channel+"." : "");
     }
-    var warn = state.machine.mode === "servo" && rate <= 1000/ms;
-    if (warn) txt += " Для "+ms+" мс нужно больше "+(1000/ms)+"/с. "+
-      (ms<40 && rate>31.25 ? "Для проверки в воздухе доступно 40 мс с четвертью подачи." : "Проверьте связь с контроллером.");
+    var model = t.model, warn = !!(model && model.full);
+    if (model) {
+      txt += " E10-L · сверено " + model.verified + " из " + model.calls + ".";
+      if (warn) txt += " Переход на контроллер. " + model.reason + ".";
+    }
+    if (state.machine.mode === "servo")
+      txt += " При " + ms + " мс нужно больше " + (1000/ms) + " точек/с. Темп потока измеряется отдельно перед стартом участка.";
     return '<div class="'+(warn ? "wz-warn" : "rs-muted")+'">'+esc(txt)+'</div>';
   }
   function render(s) {
@@ -592,6 +603,11 @@
                disconnected: ["hd", "не подключено"] }[s.status] || ["hd", "—"];
     tag($("conn"), st[0], st[1]);
     if (s.offline) tag($("conn"), "hd", "Автономно");
+    var build = m.build;
+    $("build-warning").hidden = !s.machine || !!(build && build.version === "S18.1");
+    var id = build ? build.version + (build.revision ? " · " + build.revision : "") : "версия неизвестна";
+    $("mill-build").textContent = "Сервер " + id + (build ? " · E10-L, шаг сверки до " + build.servo_stride : "");
+    $("host").title = id;
     $("host").textContent = s.offline ? "Без оборудования" : s.host ? "контроллер " + s.host : "";
     $("b-connect").disabled = s.offline || stockBusy || ready || s.status === "connecting";
     $("b-disconnect").disabled = !ready || busy;
@@ -620,7 +636,7 @@
         (failure.period_ms ? " · " + failure.period_ms + " мс" : "") + servoDetails(failure) +
         (failure.chunk ? " · участок " + failure.chunk : "") +
         (failure.accepted != null ? " · принято " + failure.accepted : "") +
-        (failure.ik_per_s ? " · " + failure.ik_per_s + " точек/с" : "") +
+        (failure.ik_per_s ? " · при подготовке " + failure.ik_per_s + " точек/с" : "") +
         " — " + (failure.reason || "код " + failure.code);
     }
 
@@ -759,7 +775,7 @@
         (run.prompt ? '<div style="color:' + C.orange + '">' + esc(run.prompt) + "</div>" : "");
       if (run.servo) {
         var sv = run.servo, phase = {ik:"расчёт углов", prefill:"заполнение буфера", running:"поток", pause:"пауза"};
-        rh += '<div class="rs-muted">ServoEsJ · ' + sv.period_ms + ' мс' + servoDetails(sv) + ' · участок ' + sv.chunk + "/" + sv.chunks + " · " +
+        rh += '<div class="rs-muted">ServoEsJ · ' + sv.period_ms + ' мс' + esc(servoDetails(sv)) + ' · участок ' + sv.chunk + "/" + sv.chunks + " · " +
           phase[sv.phase] + " · рассчитано " + sv.solved + ", принято " + sv.accepted + " из " + sv.points +
           " точек" + (sv.ik_per_s ? " · при подготовке " + sv.ik_per_s + " точек/с" : "") +
           (sv.filter_reason ? " · фильтр углов отключён (" + esc(sv.filter_reason) + ")" : "") +
@@ -1469,6 +1485,7 @@
     var m = state.machine, p = m.surface;
     if (!p.scan || !p.scan.quality || !lastRendered || p.scanning || (p.guide && p.guide.active)) return;
     var report = {schema:"rawshan.mill.quality.v1", exported_at:new Date().toISOString(),
+      build:m.build, grid:{x:p.x, y:p.y, z:p.z},
       program:m.program, digest:p.digest, ucs:m.ucs, zero:m.zero, points:m.ucs_points,
       applied:p.ready, applicable:p.applicable, error:p.error, scan:p.scan};
     var a = document.createElement("a");
@@ -1540,9 +1557,12 @@
     sfMark(Math.floor(x*this.naturalWidth), Math.floor(y*this.naturalHeight));
   };
 
-  function sfMap(p, live) {
+  function sfMap(p, live, zero) {
     var canvas = $("sf-canvas"), ctx = canvas.getContext("2d"), nx = p.x.length, ny = p.y.length;
     var support = p.scan && p.scan.support;
+    var edge = p.scan && p.scan.quality && p.scan.quality.material_edge;
+    function edgeCode(j, i) { return edge && edge.mask && edge.mask[j] ? +edge.mask[j][i] : 0; }
+    $("sf-edge-key").hidden = !edge;
     $("sf-evidence").hidden = !support;
     var evidence = support && $("sf-confidence").checked;
     document.querySelector("#sf-map .sf-scale").hidden = !!evidence;
@@ -1559,13 +1579,16 @@
         var x = 68 + i*w, y = 31 + (ny-1-j)*h, a = Math.abs(z)/limit;
         ctx.fillStyle = z == null ? "#424b58" : "hsl(" + (z < 0 ? 209 : 28) + "," + (a*83) + "%," + (34+16*a) + "%)";
         if (evidence) ctx.fillStyle = ["#424b58","#c95358","#daac40","#228977"][support[j][i]];
+        var code = edgeCode(j, i);
+        if (code) ctx.fillStyle = ["","#7862a6","#f2ca59","#fa3e52","#f28ec4"][code];
         ctx.fillRect(x+1, y+1, w-1, h-1);
-        if (!evidence && w >= 70 && h >= 38) {
+        if (!code && !evidence && w >= 70 && h >= 38) {
           ctx.fillStyle = z == null ? "#8f9dae" : "white";
           ctx.fillText(z == null ? "·" : fx(z, 2), x+w/2, y+h/2);
         }
       });
     });
+    prep.outline(ctx, p, zero, w, h);
     function point(q, r, color) {
       if (!q) return;
       var x = (q[0]-p.x[0])/(p.x[1]-p.x[0]), y = (q[1]-p.y[0])/(p.y[1]-p.y[0]);
@@ -1591,7 +1614,9 @@
       var i = Math.floor((e.offsetX*720/canvas.clientWidth-68)/w);
       var j = ny-1-Math.floor((e.offsetY*440/canvas.clientHeight-31)/h);
       if (p.z[j] && i >= 0 && i < nx) $("sf-readout").textContent =
-        "X " + fx(p.x[i]) + "   Y " + fx(p.y[j]) + "   Z " + fx(p.z[j][i], 2) + " мм";
+        "X " + fx(p.x[i]) + "   Y " + fx(p.y[j]) + " мм · " +
+        (["", "Ниже материала", "У кромки", "Опора реза ниже материала", "Опора реза у кромки"][edgeCode(j, i)] ||
+         (p.z[j][i] == null ? "Нет данных" : "Z " + fx(p.z[j][i], 2) + " мм"));
     };
     canvas.onmouseleave = function () { $("sf-readout").textContent = "Бирюзовый круг — цель · белый — кончик · серый — нет данных"; };
   }
@@ -1626,6 +1651,8 @@
     if (!work) return;
     var total = p.x.length*p.y.length, found = total-p.missing, t = p.target, raw = lv.raw;
     var photo = !!p.image, targetOk = false, hint = "", title = "";
+    var quality = scan && p.scan && p.scan.quality;
+    var edge = quality && quality.material_edge;
     $("sf-meta").textContent = p.x.length+" × "+p.y.length+"  ·  "+found+" из "+total+" узлов" +
       (auto || scan ? "  ·  кадров " + p.views : "  ·  из UCS " + (found-p.count));
     $("sf-size").hidden = auto || scan;
@@ -1651,7 +1678,7 @@
       $("sf-back").hidden = !p.mark_mode || !sfMarks.length;
       $("sf-anchor").textContent = p.mark_mode && sfMarks.length < 2 ? "Запомнить метку " + (sfMarks.length+1) : "Привязать кадр";
       $("sf-anchor").disabled = !free || !sfPixel;
-    } else sfMap(p, lv);
+    } else sfMap(p, lv, m.zero);
     $("sf-detail").hidden = !photo || !sfPixel;
     if (p.scanning) {
       title = "Идёт съёмка Ferret…"; hint = "Прогрев 3 с, затем сбор 24 кадров ИК и глубины. Не двигайте руку. Для отмены нажмите СТОП.";
@@ -1670,12 +1697,19 @@
       title = p.views ? "Осталось узлов — " + p.missing : "Первый кадр Ferret";
       hint = p.views ? "Сместите камеру к серой зоне. Оставьте в кадре минимум три уже измеренных узла." :
         "В кадре нужна контрастная метка на месте одного из касаний UCS, немного в стороне от кромки. Для «По 3 меткам» все три метки UCS должны быть видны одновременно.";
+    } else if (quality && p.error && quality.edge_error) {
+      title = "Не удалось отделить деталь от фона";
+      hint = "Сверьте границы детали, ноль рисунка и привязку камеры к кончику. Повторите скан.";
+    } else if (quality && p.error && ((edge && edge.blocked) || /заходит за край материала/.test(p.error))) {
+      title = "Проверьте край заготовки";
+      hint = "Проверьте, помещается ли весь рисунок на детали, включая надпись. Сверьте ноль рисунка и привязку камеры к кончику. " +
+        "Координаты отмечают проблемные узлы. Не переносите на них ноль. После проверки снимите карту заново.";
     } else if (scan && p.scan && p.scan.quality && p.scan.quality.can_rescan) {
       title = "Нужна досъёмка"; hint = p.scan.quality.conflict ?
         "Оранжевым отмечены спорные зоны. Оставьте руку и деталь на месте. Рассчитайте повтор всех ракурсов спорных участков." :
         "Оранжевым отмечены центры пропусков. Оставьте руку и заготовку на месте. Рассчитайте только дополнительные кадры.";
     } else if (p.error) {
-      title = "Карта отклонена"; hint = scan && p.scan && p.scan.quality && p.scan.quality.conflict ?
+      title = "Карта отклонена"; hint = quality && quality.conflict && /расход|расхожд|разброс/.test(p.error) ?
         "Кадры расходятся. Проверьте крепление и переснимите всю область или выберите «Точный» для измерения касаниями." : scan ? "Причина — ниже. Нажмите «Начать заново», поправьте позу камеры и снимите снова." :
         "Отмените последнее касание или начните заново.";
     } else if (t && raw) {

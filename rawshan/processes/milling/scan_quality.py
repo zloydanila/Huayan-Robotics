@@ -72,6 +72,24 @@ def path_mask(prog, zero, xs, ys, reach, *, support=None):
     return mask
 
 
+def material_report(xs, ys, band, support, off, kerb, off_path, drop):
+    """Маска в порядке y, x карты. 1/2 — низкий уровень/ободок, 3/4 — там же под резом."""
+    if not (off | kerb).any():
+        return None
+    on_low, on_kerb = support & off, support & kerb
+    j, i = np.nonzero(on_low | on_kerb)
+    bounds = None
+    if i.size:
+        bounds = [round(float(v), 3) for v in (xs[i.min()], ys[j.min()], xs[i.max()], ys[j.max()])]
+    codes = np.zeros(off.shape, np.uint8)
+    codes[off], codes[kerb] = 1, 2
+    codes[on_low], codes[on_kerb] = 3, 4
+    return dict(blocked=bool(i.size), drop_mm=drop, off_path=int(off_path.sum()),
+                support_off=int(on_low.sum()), support_kerb=int(on_kerb.sum()),
+                off_band=int((band & off).sum()), kerb_band=int((band & kerb).sum()),
+                bounds_mm=bounds, mask=[row.tobytes().decode("ascii") for row in codes + ord("0")])
+
+
 def interior(corners, x, y, inset):
     """Маска внутри выпуклого контура UCS с отступом от его сторон."""
     if len(corners) != 4 or any(p is None for p in corners):

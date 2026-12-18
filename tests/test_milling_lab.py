@@ -12,7 +12,7 @@ import numpy as np
 from apps.mill.service import MillService
 from experiments.milling.servo_cycle_sim import replay
 from experiments.milling.trace_report import report
-from rawshan.processes.milling import tuning
+from rawshan.processes.milling import servo, tuning
 from rawshan.hw.arm.elfin_arm import ElfinArm
 
 STATE = json.loads((Path(__file__).resolve().parents[1] / "experiments" / "milling" / "wall_sim.json")
@@ -90,13 +90,27 @@ class Lab(unittest.TestCase):
         self.assertFalse(list(self.root.glob("*.zip")))
 
     def test_underflow_and_slow_solver(self):
-        for stress in ("stall", "slow_ik"):
-            with self.subTest(stress=stress):
+        for stress, stride in (("stall", servo.IK_EVERY), ("stall", 1), ("slow_ik", 1)):
+            with self.subTest(stress=stress, stride=stride), patch.object(servo, "IK_EVERY", stride):
                 result = self.run_wall(stress=stress)
                 self.assertTrue(result["blocked"])
                 stats = report(result["trace"])
                 self.assertNotEqual(stats["summary"]["reason"], "completed")
                 self.assertEqual(stats["sent"], result["samples"])
+                if stress == "slow_ik":
+                    self.assertEqual(result["samples"], 0)
+                    self.assertIn("слишком медленный", result["failure"]["reason"])
+
+    def test_sampled_ik_sustains_the_same_slow_controller(self):
+        # Same deterministic 13–17 ms latency as the controller-only failure case above.
+        result = self.run_wall(stress="slow_ik")
+        self.assertFalse(result["blocked"])
+        self.assertGreater(result["transport"]["ik_calls"], 0)
+        self.assertLess(result["transport"]["ik_calls"], result["samples"])
+        self.assertGreater(result["min_buffer_points"], 0)
+        stats = report(result["trace"])
+        self.assertEqual(stats["summary"]["reason"], "completed")
+        self.assertEqual(stats["sent"], result["samples"])
 
     def test_transfer_model_resets_at_pauses_and_scales_linearly(self):
         v = np.ones((100, 3))

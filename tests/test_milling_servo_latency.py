@@ -140,3 +140,80 @@ class ServoLatency(unittest.TestCase):
         self.play(40)
         self.assertTrue(any("в каждой точке" in t for t in self.messages), self.messages[-3:])
 
+
+    def test_partial_block_rejects_large_correction_per_interval(self):
+        # A jump of .02 degrees passes a fixed .05 degree block limit, but not
+        # the filter's .005 degree limit over just two intervals.
+        sv = dict(ci=0, k_raw=1, seed=[0.]*6, d_prev=np.zeros(6), ik_ms=0.,
+                  ik_stats=dict(mode="sampled", requests=0, max_ms=0., reason=""))
+        ch = dict(poses=np.zeros((3, 6)))
+        with patch.object(M.KIN, "ik", return_value=np.zeros(6)), \
+                patch.object(self.arm, "inverse_kin", return_value=np.array([.02, 0, 0, 0, 0, 0])):
+            self.assertIsNone(self.m._servo_sampled(ch, 1, 2, None, sv))
+        self.assertEqual(sv["ik_stats"]["mode"], "full")
+        self.assertIn("0.01°", sv["ik_stats"]["reason"])
+        self.assertEqual(sv["k_raw"], 1)
+
+    def test_failed_anchor_cannot_start_or_retry(self):
+        self.m.run(period_ms=10)
+        if self.m._confirm:
+            self.m.run(period_ms=10)
+        inv = self.arm.inverse_kin
+        calls = []
+
+        def invalid(*args):
+            calls.append(args[0])
+            return inv(*args) if len(calls) == 1 else [float("nan")]*6
+
+        self.arm.inverse_kin = invalid
+        self.m.tick()
+        self.assertIsNone(self.m.job)
+        self.assertFalse(self.arm.packets or self.arm.starts)
+        self.assertIn("опорную точку", self.m.last_servo_error["reason"])
+        self.assertEqual(self.m.last_servo_error["ik"]["requests"], 2)
+        self.assertEqual(len(calls), 2)
+
+    def test_stop_during_local_computation_prevents_rpc_and_fallback(self):
+        self.m.run(period_ms=10)
+        if self.m._confirm:
+            self.m.run(period_ms=10)
+        sv = self.m.job["servo"]
+        original = M.KIN.ik
+        stopping = []
+
+        def model(*args, **kwargs):
+            if sv.get("k_raw", 0):
+                stopping.append(True)
+            return original(*args, **kwargs)
+
+        self.m.stop_requested = lambda: bool(stopping)
+        with patch.object(M.KIN, "ik", side_effect=model):
+            self.m.tick()
+        self.assertTrue(stopping)
+        self.assertFalse(self.arm.packets or self.arm.starts)
+        self.assertEqual(self.m.snapshot()["run"]["servo"]["ik"]["requests"], 1)
+        self.m.stop()
+
+    def test_slow_fallback_during_long_chunk_does_not_wait_for_underflow(self):
+        real = self.arm.inverse_kin
+        jump = []
+
+        def drift(*a):
+            q = real(*a)
+            sv = self.m.job and self.m.job.get("servo")
+            if sv and sv["ci"] == 2 and sv["started"] is not None and not jump:
+                jump.append(sv["k_push"])
+                return (q[0] + .09, *q[1:])
+            return q
+
+        self.arm.inverse_kin = drift
+        self.play(10)
+        self.assertTrue(jump)
+        error = self.m.last_servo_error
+        self.assertEqual(error["chunk"], 3)
+        self.assertTrue(error["started"])
+        self.assertEqual(error["ik"]["mode"], "full")
+        self.assertAlmostEqual(error["ik"]["full_per_s"], 67.1, places=1)
+        self.assertIn("Изменение поправки", error["ik"]["reason"])
+        self.assertIn("Дозагрузка остановлена", error["reason"])
+        self.assertIsNone(self.m.resume_at)

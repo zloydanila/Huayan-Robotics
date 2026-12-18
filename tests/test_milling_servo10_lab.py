@@ -42,6 +42,48 @@ class Servo10Lab(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Хеш"):
                 lab.load_job(path)
 
+    def test_windows_air_run_uses_live_solver_and_ignores_archived_pushes(self):
+        start = (600., 0, 300., 180., 0., 0.)
+        program = b"G21 G90\nG0 Z5\nM3\nG1 X45 F420\nM5\nM30"
+        digest = hashlib.sha256(program).hexdigest()
+        state = dict(check=dict(digest=digest), speed_pct=100, limits=dict(acc=2500.), lin_vmax=2000.,
+                     fixed_rpy=start[3:], tool_axis=[0., 0.], ucs=[680., 0, 215., 0, 0, 0])
+        cmds = [dict(kind="L", to=(x, 0., z, *start[3:]), speed=speed, line=line, radius=0.)
+                for x, z, line, speed in ((600., 330., 0, 200.), (680., 330., 0, 200.),
+                                          (680., 220., 2, 200.), (725., 220., 4, 7.))]
+        cmds[0]["approach"], cmds[1]["approach"] = "отход", "переход"
+        events = [dict(event="pose", joints=[0., 0., 120., 0., 60., 0.]),
+                  dict(event="push", chunk=0, first=0, joints=[[999.] * 6])]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "trace.zip")
+            with zipfile.ZipFile(path, "w") as z:
+                z.writestr("mill_state.json", json.dumps(state))
+                z.writestr("summary.json", json.dumps(dict(from_line=0, lift=10, period_s=.01,
+                                                           start_pose=start, dropped=0)))
+                z.writestr("program.nc", program)
+                z.writestr("events.jsonl", "\n".join(map(json.dumps, events)))
+                z.writestr("commands.json", json.dumps(cmds))
+            with self.assertRaisesRegex(ValueError, "подъёме"):
+                lab.load_job(path)
+            job = lab.load_job(path, windows=True)
+        self.assertEqual(job["pauses"], {})  # M3 does not pause an air run
+        self.assertEqual(job["logged"], [])
+        chunks = lab.plan(job)
+        blocked, _ = lab.replay(job, chunks, None, ik_ms=20.8, stride=1)
+        self.assertEqual(blocked["points"], 0)
+        self.assertIn("слишком медленный", blocked["result"])
+        hashes = []
+        for idle in (5, 0):
+            stats, _ = lab.replay(job, chunks, None, ik_ms=20.8, stride=10, idle_ms=idle)
+            self.assertEqual(stats["result"], "ok", stats)
+            self.assertEqual(stats["program_sha256"], digest)
+            self.assertEqual(stats["points"], sum(len(c["poses"]) for c in chunks))
+            self.assertEqual(stats["queries"], sum(1 + (len(c["poses"]) + 8) // 10 for c in chunks))
+            self.assertGreater(stats["observed_min"], 0)
+            self.assertIs(stats["servo_fast"], idle == 0)
+            hashes.append(stats["wire_sha256"])
+        self.assertEqual(hashes[0], hashes[1])
+
     def test_real_filter_and_wire_with_in_memory_transport(self):
         start = (600., 0, 300., 180., 0., 0.)
         points = [(680., 0, 300.), (680., 0, 220.), (1010., 0, 220.)]

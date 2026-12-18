@@ -2,6 +2,9 @@
 поток подключается к контроллеру, крутит machine.tick() и отдаёт снимок состояния."""
 import collections
 import logging
+from functools import lru_cache
+from pathlib import Path
+import subprocess
 import os
 import queue
 import threading
@@ -43,6 +46,21 @@ SERVICE_COMMANDS = {"tune": {"period_ms"}, "use_tuning": {"period_ms", "profile"
 SINGLE_COMMANDS = {"run", "check", "ucs_goto", "resume", "pause", "ucs_point", "stock_capture"}
 
 
+@lru_cache(maxsize=1)
+def server_revision():
+    """Capture once at startup. A git pull on disk cannot upgrade the live process."""
+    root = Path(__file__).resolve().parents[2]
+    if (root / ".git").exists():
+        try:
+            value = subprocess.run(["git", "rev-parse", "--short=8", "HEAD"], cwd=root,
+                                   capture_output=True, timeout=1, check=True).stdout.decode("ascii").strip()
+            if 8 <= len(value) <= 40 and all(c in "0123456789abcdef" for c in value):
+                return value
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            pass
+    return None
+
+
 class MillService:
     def __init__(self, host="192.168.157.2", port=10003, store_file=None):
         self.host, self.port = host, port
@@ -50,6 +68,7 @@ class MillService:
         self.status = "disconnected"          # disconnected | connecting | ready | error
         self.messages = collections.deque(maxlen=50)
         self.machine = Machine(None, self.msg, store_file or paths.calib_file("milling.json"))
+        self.machine.build["revision"] = server_revision()
         self.machine.trace_root = os.path.join(paths.MILLING_DIR, "telemetry")
         self.machine.recent_messages = lambda: list(self.messages)
         self.stock = StockCapture()

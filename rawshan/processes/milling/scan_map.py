@@ -35,7 +35,7 @@ FLAT_FILE = calib_file("ferret_depth_flat.json")   # поправка глуби
 CONFLICT_SHARE = 0.02      # спорных узлов у реза больше этой доли -- карта не принимается ...
 CONFLICT_CLUSTER = 6       # ... или столько спорных узлов подряд (пятно); одиночные -- медиана кадров
 EDGE_DROP_MM = 3.0         # узел ниже плоскости материала больше чем на столько -- вне материала (край заготовки)
-EDGE_BAND_MM = 5.0         # полоса у кромки: кадры видят ступеньку по-разному -- не спорные, высота -- с материала
+EDGE_BAND_MM = 5.0         # у кромки кадры видят ступеньку по-разному, опираться на неё при резе нельзя
 ROBUST_SPREAD = True       # разброс узла без одного самого далёкого кадра (при 3 и больше кадрах)
 OUT = os.path.join(DATA_DIR, "milling", "surface_scan")
 STEP = 5.0                 # шаг карты, мм
@@ -240,15 +240,30 @@ def material_edge(Z, xs, ys, drop=EDGE_DROP_MM, band_mm=EDGE_BAND_MM):
     # та наклоняется на ступеньку и край не находится.
     r = np.where(ok, Z - np.median(Z[ok]), 0.0)
     use = ok & (np.abs(r) < max(drop / 2, 1.0))
+    uncertain = ("Не удалось отделить заготовку от фона по высоте. Сверьте кромки, ноль рисунка "
+                 "и привязку камеры к кончику. Переснимите деталь")
     for _ in range(4):
+        # При двух равных полках медиана может оказаться между ними.
+        # У пустой или вырожденной выборки нет надёжной опорной плоскости.
+        if use.sum() < 10:
+            raise RuntimeError(uncertain)
         A = np.c_[np.ones(int(use.sum())), X[use], Y[use]]
-        c = np.linalg.lstsq(A, Z[use], rcond=None)[0]
+        c, _, rank, _ = np.linalg.lstsq(A, Z[use], rcond=None)
+        if rank < 3:
+            raise RuntimeError(uncertain)
         r = np.where(ok, Z - (c[0] + c[1] * X + c[2] * Y), 0.0)
         new = ok & (np.abs(r) < max(drop / 2, 1.0))
-        if new.sum() < 10 or (new == use).all():
+        if new.sum() < 10:
+            raise RuntimeError(uncertain)
+        if (new == use).all():
             break
         use = new
     off = ok & (r < -drop)
+    # При преобладании фона медиана может оказаться на нём. Не выдавать
+    # противоположную ступень за рельеф, пригодный для компенсации Z.
+    high = ok & (r > drop)
+    if high.any() and conflict_cluster(high) >= CONFLICT_CLUSTER:
+        raise RuntimeError(uncertain)
     if not off.any():
         return none, none
     step = min(abs(xs[1] - xs[0]), abs(ys[1] - ys[0]))
@@ -488,7 +503,8 @@ class ScanSurvey:
         # Камера может не видеть саму кромку. Послабление только вне опоры
         # интерполяции и только там, где есть все четыре границы UCS.
         inner = Q.interior(self.corners, *np.meshgrid(self.x, self.y), CONTROL_INSET)
-        self.edge = np.zeros_like(self.band) if inner is None else self.band & ~inner & ~self._crop(required)
+        self.cut_support = self._crop(required)
+        self.edge = np.zeros_like(self.band) if inner is None else self.band & ~inner & ~self.cut_support
         self.observations = np.zeros_like(self.band, int)
         self.spread = np.zeros_like(self.band, float)
         self.shots, self.poses, self.H = [], [], []
@@ -596,8 +612,15 @@ class ScanSurvey:
             self.spread = self._crop(robust_spread(stack, Z) if ROBUST_SPREAD else
                                      np.nanmax(stack, axis=0) - np.nanmin(stack, axis=0))
         self.merged = despeckle(Z)
-        off, kerb = material_edge(self.merged, self.xe, self.ye)
-        # Вне материала и у кромки -- без высоты: заполнится со стороны материала (fill), не медианой ступеньки.
+        # У первого ракурса может ещё не быть опорной плоскости. Не прерывать
+        # сбор кадров, но запретить применение, если и итог не определён.
+        edge_error = None
+        try:
+            off, kerb = material_edge(self.merged, self.xe, self.ye)
+        except RuntimeError as exc:
+            edge_error = str(exc)
+            off = kerb = np.zeros_like(self.merged, bool)
+        # Расчётную высоту допустимо достроить только вне опоры реза.
         self.merged = np.where(off | kerb, np.nan, self.merged)
         self.off_material, self.kerb = self._crop(off), self._crop(kerb)
         cut = self._path_nodes()
@@ -609,6 +632,7 @@ class ScanSurvey:
         self.holes = self.band & ~self.edge & (self.observations == 0) & ~self.off_material & ~self.kerb
         self.conflicts = self.band & (self.spread > NODE_CONFLICT) & ~self.off_material & ~self.kerb
         self.quality = self._progress(self.holes)
+        self.quality["edge_error"] = edge_error
         self.missing = int(np.isnan(crop).sum())
         self.preview = [[round(float(v), 3) if np.isfinite(v) else None for v in row] for row in crop]
         return dz
@@ -629,11 +653,16 @@ class ScanSurvey:
 
     def _progress(self, holes):
         total, weak = int(self.band.sum()), int(holes.sum())
-        edge = int((self.edge & (self.observations == 0)).sum())
-        measured = total - weak - edge
+        edge = int((self.edge & (self.observations == 0) & ~self.off_material & ~self.kerb).sum())
+        measured = int((self.band & (self.observations > 0)).sum())
+        # При смещении между узлами в билинейном расчёте участвует до четырёх
+        # высот, даже если ближайшая из них целиком на материале.
+        material = Q.material_report(self.x, self.y, self.band, self.cut_support, self.off_material,
+                                     self.kerb, self.off_path, EDGE_DROP_MM)
         # A disputed node can also have been rejected by despeckle. Count it only once.
         consistent = measured - int((self.conflicts & (self.observations > 0)).sum())
         return dict(state="collecting", path_nodes=total, measured=measured, edge_missing=edge,
+                    material_edge=material,
                     scan_id=os.path.basename(self.folder) if self.folder else None,
                     coverage=round(100 * measured / total, 2),
                     consistent=consistent, consistent_coverage=round(100 * consistent / total, 2),
@@ -779,15 +808,18 @@ class ScanSurvey:
                                    "камеры (hand-eye) и что рука стояла неподвижно")
             seam_error = check_overlaps(active, dz, self.pairs)
             report["p90_max_mm"] = seam_error
-            if self.off_path.any():
-                j, i = np.argwhere(self.off_path).mean(axis=0)
-                raise RuntimeError(f"Рисунок заходит за край материала: {int(self.off_path.sum())} узлов траектории "
-                                   f"ниже материала больше чем на {EDGE_DROP_MM:g} мм, около X {self.x[0] + i * (self.x[1] - self.x[0]):.0f}, "
-                                   f"Y {self.y[0] + j * (self.y[1] - self.y[0]):.0f} мм. Сдвиньте ноль рисунка на материал "
-                                   "или выберите «Точный»")
-            if self.kerb_path.any():
-                notes.append(f"У кромки материала {int(self.kerb_path.sum())} узлов траектории: высота взята с "
-                             f"материала (до {EDGE_BAND_MM:g} мм от края). Проверьте там касанием")
+            if q["edge_error"]:
+                raise RuntimeError(q["edge_error"])
+            material = q["material_edge"]
+            if material and material["blocked"]:
+                x0, y0, x1, y1 = material["bounds_mm"]
+                why = ("По скану рисунок заходит за край материала" if material["off_path"] else
+                       "У кромки нет надёжной опоры для расчёта Z")
+                raise RuntimeError(f"{why}. Опорных узлов ниже поверхности более чем на {EDGE_DROP_MM:g} мм "
+                                   f"— {material['support_off']}, у кромки — {material['support_kerb']}. "
+                                   f"Область в UCS X {x0:g}…{x1:g}, Y {y0:g}…{y1:g} мм. "
+                                   "Сверьте границы рисунка на детали, ноль и привязку камеры к кончику. "
+                                   "После проверки повторите скан")
             share = float(self.conflicts.sum()) / max(1, int(self.band.sum()))
             cluster = conflict_cluster(self.conflicts) if self.conflicts.any() else 0
             if self.conflicts.any() and share <= CONFLICT_SHARE and cluster < CONFLICT_CLUSTER:
@@ -892,6 +924,8 @@ class ScanSurvey:
             self.missing = 0
             self.candidate = candidate
             edge = self.quality["edge_missing"]
+            if material:
+                edge += material["off_band"] + material["kerb_band"]
             note = (f"Не измерены {edge} краевых узлов вне опоры реза" if edge else
                     "Вся полоса реза измерена. Покрытие не гарантирует точность Z")
             self.quality.update(state="ok", can_control=True,

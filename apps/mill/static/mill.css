@@ -266,3 +266,7 @@ body.tab-surface #col-surface { display: flex; grid-column: span 2; }
 #setup-direction { white-space:pre-line; font-variant-numeric:tabular-nums; color:var(--text2); }
 #setup-progress { background:var(--green); }
 #setup-start { height:auto; min-height:40px; white-space:normal; }
+
+#build-warning { background: #582526; color: #ffdfbf; padding: 8px 16px; }
+#sf-edge-key { margin: 8px 0; line-height: 1.45; }
+#mill-build { font-size: 13px; margin: 6px 0; }

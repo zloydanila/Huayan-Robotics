@@ -95,13 +95,19 @@ class FastServo(unittest.TestCase):
         self.assertFalse(arm.starts or arm.packets)
 
     def test_slow_ik_still_rejected_before_first_packet(self):
+        # Keep the original 14.9 ms per pose and also exhaust the sampled solver's budget.
+        for stride in (1, M.SV.IK_EVERY):
+            with self.subTest(stride=stride), patch.object(M.SV, "IK_EVERY", stride):
+                self._slow_ik_rejected(.0149 * stride)
+
+    def _slow_ik_rejected(self, delay):
         m, arm, clock = self.machine()
         m.run(**FAST)
         m.run(**FAST)
         original = arm.inverse_kin
 
         def slow(*args):
-            clock.sleep(.0149)
+            clock.sleep(delay)
             return original(*args)
 
         arm.inverse_kin = slow
@@ -149,8 +155,9 @@ class FastServo(unittest.TestCase):
         self.assertIs(m.last_servo_error["servo_fast"], True)
 
     def test_start_ack_and_stale_counters_cannot_hide_empty_buffer(self):
-        for fault in ("start", "counter"):
-            with self.subTest(fault=fault):
+        # Slower approach acceleration can require a refill before the M3 pause too.
+        for fault, stage in (("start", 3), ("counter", 1), ("counter", 3)):
+            with self.subTest(fault=fault, stage=stage):
                 m, arm, clock = self.machine()
                 m.run(**FAST)
                 m.run(**FAST)
@@ -159,14 +166,14 @@ class FastServo(unittest.TestCase):
 
                 def start(dt, lookahead):
                     begin(dt, lookahead)
-                    if len(arm.starts) == 3:
+                    if len(arm.starts) == stage:
                         before.append(arm.count)
                         if fault == "start":
                             clock.sleep(arm.starts[-1] * dt + .01)
 
                 def can_push(size):
                     ready = read(size)
-                    if fault == "counter" and m.job["servo"]["started"] is not None:
+                    if fault == "counter" and len(arm.starts) == stage and m.job["servo"]["started"] is not None:
                         # Last packet not counted, all acknowledged points consumed.
                         count = m.job["servo"]["k_push"] - 1
                         arm.servo_state_before = (0, count, count)
@@ -181,6 +188,7 @@ class FastServo(unittest.TestCase):
                         break
                     if m.job["paused"]:
                         m.command("resume")
+                self.assertEqual(len(arm.starts), stage)
                 self.assertEqual(before, [arm.count])
                 self.assertIsNone(m.job)
                 self.assertIsNone(m.resume_at)
@@ -189,6 +197,11 @@ class FastServo(unittest.TestCase):
                               m.last_servo_error["reason"])
 
     def test_late_push_during_motion_aborts_immediately_without_retry(self):
+        for stage in (1, 3):
+            with self.subTest(stage=stage):
+                self._late_push(stage)
+
+    def _late_push(self, stage):
         m, arm, clock = self.machine()
         m.run(**FAST)
         m.run(**FAST)
@@ -198,7 +211,7 @@ class FastServo(unittest.TestCase):
         def push(points):
             original(points)
             sv = m.job["servo"]
-            if sv["started"] is not None:
+            if len(arm.starts) == stage and sv["started"] is not None:
                 delayed.append(arm.count)
                 clock.sleep(2.5)  # acknowledgement arrives after the previous buffer expired
 
@@ -210,7 +223,7 @@ class FastServo(unittest.TestCase):
                 break
             if m.job["paused"]:
                 m.command("resume")
-        self.assertEqual(len(arm.starts), 3)
+        self.assertEqual(len(arm.starts), stage)
         self.assertEqual(delayed, [arm.count])
         self.assertIsNone(m.job)
         self.assertIsNone(m.check)
@@ -230,7 +243,8 @@ class FastServo(unittest.TestCase):
         m.command("run", lift=0, **args)
         self.assertIsNone(m.job)
         m.command("run", lift=0, **args)
-        counts = [len(c["poses"]) for c in m.job["servo"]["chunks"]]
+        poses = [c["poses"] for c in m.job["servo"]["chunks"]]
+        counts = [len(chunk) for chunk in poses]
         self.assertEqual(len(counts), 3)
         requests, buffers, sleeps, commands, watchdog = [], [], [], [], []
         solve, rpc = arm.inverse_kin, arm.transport.sendAndRecv
@@ -301,12 +315,21 @@ class FastServo(unittest.TestCase):
         self.assertGreater(min(buffers), 0)
         self.assertEqual(len(arm.starts), len(counts))
         self.assertEqual(arm.count, sum(counts))
-        self.assertEqual(len(requests), sum(counts))
+        # Controller anchors include both endpoints and the short final block of each chunk.
+        expected = [tuple(chunk[k]) for chunk in poses
+                    for k in [*range(0, len(chunk) - 1, M.SV.IK_EVERY), len(chunk) - 1]]
+        self.assertEqual([pose for pose, seed, tcp in requests], expected)
+        if M.SV.IK_EVERY == 1:
+            self.assertEqual(len(requests), sum(counts))
+        else:
+            self.assertLess(len(requests), sum(counts))
         return requests, [np.vstack(packets) for packets in arm.recorded]
 
     def test_service_keeps_watchdog_m3_and_every_joint_command(self):
-        normal, before = self.play(False)
-        fast, after = self.play(True)
-        self.assertEqual(fast, normal)
-        for classic, accelerated in zip(before, after, strict=True):
-            np.testing.assert_array_equal(accelerated, classic)
+        for stride in (1, M.SV.IK_EVERY):
+            with self.subTest(stride=stride), patch.object(M.SV, "IK_EVERY", stride):
+                normal, before = self.play(False)
+                fast, after = self.play(True)
+                self.assertEqual(fast, normal)
+                for classic, accelerated in zip(before, after, strict=True):
+                    np.testing.assert_array_equal(accelerated, classic)

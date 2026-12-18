@@ -18,9 +18,15 @@ nodes.lift.value = "10";
 const m = {mode:"servo", program:"part.nc", ucs:[0,0,0], zero:[0,0,0],
   check:{program:"part.nc", digest:"abc", worst:"ok", counts:{bad:0,warn:0}, marks:[]}};
 const state = {status:"ready", machine:m}, sent = [], prompts = [];
-const document = {getElementById:id => nodes[id], querySelectorAll:() => [], addEventListener:noop,
+let clickHandler;
+const fills = [];
+const canvas = {clearRect:noop, fillText:noop, beginPath:noop, arc:noop, stroke:noop,
+  fillRect() { fills.push(this.fillStyle); }};
+nodes["sf-canvas"].getContext = () => canvas;
+const document = {getElementById:id => nodes[id], querySelectorAll:() => [], querySelector:() => ({}),
+  addEventListener(name,fn) { if (name === "click") clickHandler = fn; },
   createElement:() => ({}), head:{appendChild:noop}, body:{classList:{toggle:noop}}};
-const window = {addEventListener:noop, crypto:{getRandomValues:a => a}, MillPrep:() => ({render:noop}),
+const window = {addEventListener:noop, crypto:{getRandomValues:a => a}, MillPrep:() => ({render:noop,quality:noop,outline:noop}),
   confirm(text) { prompts.push(text); return true; }};
 let poll;
 const ctx = {window, document, console, AbortController, setTimeout:fn => fn(), clearTimeout:noop,
@@ -48,6 +54,14 @@ async function click(id) {
   await settle();
   await poll();
   assert.equal(calc.value, "standard");
+  assert.equal(nodes["build-warning"].hidden, false);
+  m.build = {version:"S18.1",revision:"edcb2478",servo_stride:10};
+  m.check.timing = {ik_calls:48,ik_s:1,model:{verified:48,calls:480,full:false}};
+  await poll();
+  assert.equal(nodes["build-warning"].hidden, true);
+  assert.match(nodes["mill-build"].textContent, /edcb2478.*E10-L/);
+  assert.match(nodes["check-res"].innerHTML, /48.0 запросов.*сверено 48 из 480/);
+  assert.doesNotMatch(nodes["check-res"].innerHTML, /четвертью подачи/);
   assert.equal((await click("b-air")).servo_fast, undefined);
   choose(calc, "fast");
   for (const id of ["b-air", "b-air", "b-start", "b-from"]) {
@@ -78,10 +92,13 @@ async function click(id) {
   assert.ok(calc.disabled && period.disabled);
   assert.equal(calc.value, "fast");
   assert.match(nodes.run.innerHTML, /ускоренный расчёт.*83 точ.*830 мс/);
-  m.last_servo_error = {...m.run.servo, min_buffer_points:0, reason:"stop"};
+  m.last_servo_error = {...m.run.servo, min_buffer_points:0, reason:"stop",
+    ik:{mode:"full",requests:38,interpolated:243,mean_ms:20.8,full_per_s:48.1,reason:"Изменение поправки"}};
+
   m.run = null;
   await poll();
   assert.match(nodes["servo-reason"].textContent, /ускоренный расчёт.*0 точ/);
+  assert.match(nodes["servo-reason"].textContent, /контроллер в каждой точке.*48.1 запросов.*Изменение поправки/);
   assert.equal(calc.value, "standard"); // observing another client's run cannot opt us in
   m.check.worst = "bad";
   m.check.counts.bad = 1;
@@ -95,5 +112,19 @@ async function click(id) {
   assert.equal(sent.length, before);
   choose(calc, "standard");
   assert.equal((await click("b-air")).force, 1);
-  console.log("ServoEsJ panel OK");
+  m.surface = {mode:"scan", views:13, missing:3, x:[0,5], y:[0,5], z:[[null,null],[null,1]],
+    error:"По скану рисунок заходит за край материала", scan:{quality:{conflict:13,zones:[],
+      material_edge:{blocked:true,mask:["34","10"]}}}};
+  clickHandler({target:{closest:() => ({getAttribute:() => "surface"})}});
+  assert.equal(nodes["sf-title"].textContent, "Проверьте край заготовки");
+  assert.doesNotMatch(nodes["sf-info"].textContent, /Кадры расходятся/);
+  assert.deepEqual(fills.slice(-4,-1), ["#fa3e52","#f28ec4","#7862a6"]);
+  assert.equal(nodes["sf-edge-key"].hidden, false);
+  assert.ok(nodes["sf-apply"].hidden && nodes["sf-control"].hidden);
+  m.surface.scan.quality.material_edge = null;
+  m.surface.error = "В полосе реза узлы с расхождением кадров";
+  await poll();
+  assert.equal(nodes["sf-edge-key"].hidden, true);
+  assert.match(nodes["sf-info"].textContent, /Кадры расходятся/);
+  console.log("ServoEsJ and scan panel OK");
 })().catch(err => {console.error(err); process.exitCode = 1;});

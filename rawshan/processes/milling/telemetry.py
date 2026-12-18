@@ -103,7 +103,7 @@ class Trace:
                                 notes.append("Нет файла " + str(src.relative_to(folder)))
                                 continue
                             z.write(src, "scan/" + src.relative_to(folder).as_posix())
-                z.writestr("summary.json", encode(dict(version=1, id=self.id, duration_s=self.duration,
+                z.writestr("summary.json", encode(dict(version=1, id=self.id, build=state.get("build"), duration_s=self.duration,
                            reason=self.reason, dropped=self.dropped, notes=notes, lift=job["lift"],
                            from_line=job["from_line"], period_s=job.get("servo", {}).get("dt"),
                            servo_fast=job.get("servo", {}).get("servo_fast", False),
