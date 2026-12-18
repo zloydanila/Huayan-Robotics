@@ -122,3 +122,66 @@ show();
 assert.ok(card.hidden && plot.hidden && button.disabled);
 assert.equal(sent.length,1);
 console.log("Ferret placement overlay, revision and explicit XY confirmation OK");
+
+// A rejected scan can only prepare the next stage. No automatic starts or XY shifts.
+const ext = {status:"rescan", reason:"Проверьте границы", targets:[{n:4,xy:[35,35]}, {n:3,xy:[15,35]}],
+  extra:[{x:25,y:33}]};
+const outside = {...fit, inside_ucs:false, status:"preview", extension:ext};
+const plan = nodes["sf-extend"], expand = nodes["sf-expand"];
+p.error = "Область реза у кромки";
+q.placement = outside;
+p.rev++;
+lines.length = 0;
+show();
+assert.equal(lines.length,16); // Added proposed outline only in the second view.
+assert.ok(!plan.disabled && !plan.hidden && expand.hidden && button.hidden);
+assert.match(plan.textContent,/досъёмку/);
+plan.onclick();
+assert.deepEqual(JSON.parse(JSON.stringify(sent.at(-1))),["surface_extend",{rev:p.rev,clearance:20}]);
+p.guide = {extension:"rescan",scan:true,rescan:true,stops:[["frame",[25,33,150]]]};
+show();
+assert.ok(plan.hidden && expand.hidden && prep.canStartExtension(p,zero));
+assert.ok(!prep.canStartExtension(p,[20,10,0]));
+program.thinned = 2;
+assert.ok(!prep.canStartExtension(p,zero));
+program.thinned = 1;
+delete p.guide;
+ext.status = "touch";
+p.rev++;
+show();
+assert.match(plan.textContent,/касания/);
+assert.ok(!plan.disabled && !plan.hidden && expand.hidden);
+p.guide = {extension:"touch",control:true,clearance:20,corner_ids:[4,3],
+  stops:[["contact",[35,35,0]],["contact",[15,35,0]]]};
+assert.ok(prep.canStartExtension(p,zero));
+p.guide.corner_ids.reverse();
+assert.ok(!prep.canStartExtension(p,zero));
+ext.status = "confirm";
+show();
+assert.ok(plan.hidden && expand.hidden);
+delete p.guide;
+p.rev++;
+for (const patch of [{grid:null}, {corners:[]}, {zero:[20,10,1]}, {extension:{...ext,status:"blocked"}}]) {
+  q.placement = {...outside,...patch};
+  show();
+  assert.ok(expand.hidden && plan.hidden && button.hidden);
+}
+q.placement = outside;
+show(false);
+assert.ok(expand.hidden && expand.disabled);
+show();
+assert.ok(!expand.disabled && !expand.hidden && button.hidden && plan.hidden);
+accepted = false;
+expand.onclick();
+assert.equal(sent.length,2);
+assert.match(prompts.at(-1),/Z остаётся -0,125/);
+accepted = true;
+expand.onclick();
+assert.deepEqual(JSON.parse(JSON.stringify(sent.at(-1))),["surface_expand",{rev:p.rev,x:20,y:15.12345678}]);
+assert.ok(expand.disabled);
+p.guide = {extension:"survey",scan:true,stops:[["frame0",[10,10,150]]]};
+p.error = "";
+assert.ok(!prep.canStartExtension(p,zero));
+p.scan.outside_ucs = true;
+assert.ok(prep.canStartExtension(p,zero));
+console.log("UCS survey, rescan, corner order and explicit expansion confirmation OK");

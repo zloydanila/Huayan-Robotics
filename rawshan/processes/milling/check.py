@@ -72,6 +72,10 @@ def rotate_steps(rpy_from, rpy_to, step_deg=1.0):
     return out
 
 
+class OutsideCutArea(RuntimeError):
+    """Есть рез за границей корректного выпуклого контура UCS."""
+
+
 def require_cut_area(prog, zero, twist):
     """Check sampled cutting paths inside the convex UCS quadrilateral 1-2-4-3."""
     corners = [(0., 0.), twist.p2[:2], twist.p4[:2], twist.p3[:2]]
@@ -89,7 +93,7 @@ def require_cut_area(prog, zero, twist):
         for p in move.pts:
             x, y = p[0]+zero[0], p[1]+zero[1]
             if any(not (x-a)*nx + (y-b)*ny >= -1e-6 for a, b, nx, ny in edges):
-                raise RuntimeError(f"Строка {move.line}: резание вне четырёх углов UCS "
+                raise OutsideCutArea(f"Строка {move.line}: резание вне четырёх углов UCS "
                                    f"(X {x:.2f}, Y {y:.2f} мм). Проверьте ноль программы и размеры детали")
 
 

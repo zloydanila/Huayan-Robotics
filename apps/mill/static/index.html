@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rawshan · Фрезеровщик</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/mill/static/mill.css?v=s18-2">
-<link rel="stylesheet" href="/mill/static/prep.css?v=s18-2">
+<link rel="stylesheet" href="/mill/static/mill.css?v=s18-3">
+<link rel="stylesheet" href="/mill/static/prep.css?v=s18-3">
 </head>
 <body class="rs-ui">
 
@@ -289,6 +289,8 @@
                   <span class="fit-board">Заготовка</span><span class="fit-edge">Кромка</span>
                   <span class="fit-low">Фон</span><span class="fit-weak">Слабые данные</span>
                   <span class="fit-empty">Нет данных</span><span class="fit-ucs">Контур UCS</span>
+                  <span id="sf-new-key" hidden>Новые углы UCS</span>
+                  <span id="sf-frame-key" hidden>Центры досъёмки</span>
                 </figcaption>
               </figure>
               <div id="sf-map">
@@ -321,7 +323,14 @@
                 </div>
                 <p id="sf-fit-reason"></p>
                 <p id="sf-fit-counts"></p>
+                <div id="sf-extension" hidden>
+                  <b id="sf-extension-title"></b>
+                  <p id="sf-extension-details"></p>
+                  <p id="sf-extension-note"></p>
+                </div>
                 <p id="sf-fit-limit">Показана ось фрезы. Проверьте радиус инструмента, крепления и привязку камеры.</p>
+                <button class="rs-b primary" id="sf-extend" disabled hidden>Рассчитать досъёмку</button>
+                <button class="rs-b success" id="sf-expand" disabled hidden>Расширить UCS…</button>
                 <button class="rs-b primary" id="sf-fit-apply" hidden disabled>Сдвинуть ноль XY…</button>
               </section>
               <div id="sf-quality" hidden>
@@ -492,7 +501,7 @@
 </div>
 
 <iframe title="Снятие материала в 3D" id="material-frame" hidden style="position:fixed;inset:auto 0 0;width:100%;border:0;z-index:8;height:calc(100% - 54px)"></iframe>
-<script src="/mill/static/prep.js?v=s18-2"></script>
-<script src="/mill/static/mill.js?v=s18-2"></script>
+<script src="/mill/static/prep.js?v=s18-3"></script>
+<script src="/mill/static/mill.js?v=s18-3"></script>
 </body>
 </html>

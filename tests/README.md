@@ -1,11 +1,18 @@
 # tests/ — автотесты без робота и камеры
 
+[Расширение UCS S18.3](../docs/milling_rescan.md#расширение-ucs-по-ferret)
+проверяют `test_milling_extension_geometry`, `test_milling_scan_extension` и
+`test_milling_extension_a4`. Проверяются поле камеры, отказ при потере данных,
+две или три новые точки, отмена, запрет обычного старта и полный переход
+герба А4 на новую UCS и карту. Интерфейс проверяют `node tests/mill_scan_overlay.cjs`
+и `node tests/mill_servo_controls.cjs`.
+
 [Подбор нуля S18.2](../docs/milling_rescan.md#примерка-нуля-по-краю) проверяют
 `test_milling_scan_placement` и `node tests/mill_scan_overlay.cjs`. Сценарии включают
 герб с рамкой, недостаточную UCS, неполное покрытие, смену файла и позы,
 подтверждение переноса без движения и отказ при повторной отправке.
 
-[Скан и поток](../docs/pc_start.md#проверка-s182) проверяют
+[Скан и поток](../docs/pc_start.md#проверка-s183) проверяют
 `test_milling_scan_material_edge`, `test_milling_servo_latency` и `test_milling_servo10_lab`.
 В `node tests/mill_scan_overlay.cjs` проверяются ноль, оси, скрытие устаревшей
 траектории и разметка фона. Сценарий `node tests/mill_servo_controls.cjs`

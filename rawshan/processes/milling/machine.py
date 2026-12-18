@@ -17,6 +17,7 @@
     m.snapshot()                          # состояние для страницы
 """
 from concurrent.futures import Future
+from copy import copy
 import threading
 import json
 import math
@@ -32,10 +33,10 @@ from rawshan.processes.milling import programs as P
 from rawshan.processes.milling import servo as SV, telemetry
 from rawshan.processes.milling import stream as S
 from rawshan.processes.milling import twist as T
-from rawshan.processes.milling.surface import Survey
+from rawshan.processes.milling.surface import MAX_Z, Survey
 from rawshan.processes.milling.guided import Guide
-from rawshan.processes.milling import scan_map as SM
-from rawshan.processes.milling.setup_walk import SetupGuide, orient, setup_axes
+from rawshan.processes.milling import scan_map as SM, scan_extension
+from rawshan.processes.milling.setup_walk import MAX_TOUCH_DEG, SetupGuide, orient, setup_axes
 from rawshan.processes.milling import ucs as U, wrist
 from rawshan.hw.arm import elfin_kinematics as KIN
 
@@ -81,6 +82,9 @@ COMMANDS = {
     "surface_undo": {"rev"},
     "surface_apply": {"rev", "reset_z"},
     "surface_shift": {"rev", "x", "y"},
+    "surface_extend": {"rev", "clearance"},
+    "surface_extend_start": {"rev", "owner"},
+    "surface_expand": {"rev", "x", "y"},
     "ucs_point": {"n"},             # 1, 2, 3, 4: кончик фрезы здесь -- точка n (0, +X, +Y, дальний угол)
     "ucs_point_clear": {"n"},       # забыть точку n (4 -- без поправки по дальнему углу)
     "ucs_save": {"ucs"},
@@ -203,7 +207,7 @@ class Machine:
         self.ucs_name = ""
         self.zero = [0.0, 0.0, 0.0]       # ноль программы в UCS
         self.program = ""
-        self.build = dict(version="S18.2", revision=None, servo_stride=SV.IK_EVERY,
+        self.build = dict(version="S18.3", revision=None, servo_stride=SV.IK_EVERY,
                           check_stride=CHECK_VERIFY_EVERY)
         self.last_servo_error = None
         self.j6_live = None
@@ -385,7 +389,7 @@ class Machine:
                 raise RuntimeError("Карта уже изменилась. Проверьте текущий шаг")
             if name not in ("surface_mode", "surface_setup") and self._discard_stale_program_state():
                 raise RuntimeError(self.surface_notice)
-            if name == "surface_shift" and self.guide is not None:
+            if name in ("surface_shift", "surface_extend", "surface_expand") and self.guide is not None:
                 raise RuntimeError("Сначала снимите план обхода")
             if name == "surface_discard":
                 if self.guide is None or self.guide.active or isinstance(self.guide, SetupGuide):
@@ -394,7 +398,7 @@ class Machine:
                 self.surface_rev += 1
                 self.surface_notice = ""
                 return
-            if name in ("surface_step", "surface_next", "surface_start", "surface_setup_start"):
+            if name in ("surface_step", "surface_next", "surface_start", "surface_setup_start", "surface_extend_start"):
                 if not self.guide:
                     raise RuntimeError("Сначала рассчитайте маршрут")
             else:
@@ -945,6 +949,14 @@ class Machine:
         # A legacy surface tab must never confirm the first UCS contact.
         if isinstance(self.guide, SetupGuide):
             raise RuntimeError("Подтвердите точку 1 на вкладке настройки UCS")
+        if getattr(self.guide, "extension", None):
+            raise RuntimeError("Для выезда за UCS подтвердите маршрут расширения")
+        self.guide.start_motion(self, owner)
+
+    def surface_extend_start(self, owner=None):
+        if not getattr(self.guide, "extension", None):
+            raise RuntimeError("Сначала рассчитайте маршрут расширения")
+        self._extension_survey()
         self.guide.start_motion(self, owner)
 
     def surface_step(self, owner=None, step=0):
@@ -985,13 +997,93 @@ class Machine:
             if self.ucs is None or not self.program:
                 raise RuntimeError("Нужны UCS и открытая программа")
             prog, digest = self._parse()
-            self._check_cut_area(prog)
             corners = [U.to_ucs(self.ucs, p) if p else None for p in self.points]
             if mode == "scan":
                 survey = SM.ScanSurvey(prog, digest, self.zero, corners, self.ucs, self.fixed_rpy, SM.tip_flange())
+                try:
+                    self._check_cut_area(prog)
+                except C.OutsideCutArea:
+                    # Разрешаем только разведку с отдельным подтверждением выезда.
+                    lo, hi = survey.path.min(axis=0), survey.path.max(axis=0)
+                    try:
+                        scan_extension.extend_corners(corners, [*lo, *hi])
+                    except ValueError as exc:
+                        raise RuntimeError(f"Рез вне четырёх углов UCS. {exc}") from exc
+                    survey.outside_ucs = True
+                    self.msg("Рез вне UCS. Доступна только съёмка для расширения границ", "warn")
             else:
+                self._check_cut_area(prog)
                 survey = Survey(mode, size, prog, digest, self.zero, corners)
         self.survey, self.surface_method = survey, mode
+
+    def _extension_survey(self):
+        s = self.survey
+        if not isinstance(s, SM.ScanSurvey) or self.surface_method != "scan" or self.twist is None:
+            raise RuntimeError("Для расширения нужны скан Ferret и четыре угла UCS")
+        if (len(self.point_poses) != 4 or any(p is None for p in (*self.point_poses, *self.points))
+                or not np.array_equal([U.to_ucs(self.ucs, p) for p in self.points], s.corners)):
+            raise RuntimeError("Углы UCS изменились или нет поз касаний. Проверьте настройку")
+        if self.tool_to_part_deg > MAX_TOUCH_DEG or abs(self.twist.z4) > MAX_Z:
+            raise RuntimeError("Проверьте наклон фрезы и перепад высот перед расширением UCS")
+        return s
+
+    def surface_extend(self, clearance):
+        """Расчёт следующего прохода без движения. Команда пуска отдельная."""
+        s = self._extension_survey()
+        if type(clearance) not in (int, float) or not 20 <= clearance <= 80:
+            raise RuntimeError("Для расширения нужен переход 20–80 мм")
+        if (s.quality.get("placement") or {}).get("extension", {}).get("status") == "rescan":
+            self.guide = SM.ScanGuide(self, clearance, rescan=True, extension=True)
+        else:
+            self.guide = SM.ExtensionGuide(self, clearance)
+
+    def _expanded_frame(self, measured):
+        """Расчёт на копии. Никаких изменений рабочих точек, проверок и сохранённых UCS."""
+        s = self._extension_survey()
+        fit = s.quality["placement"]
+        targets = fit["extension"]["targets"]
+        if [n for n, _ in measured] != [p["n"] for p in targets] or not measured:
+            raise RuntimeError("Неполный набор новых углов")
+        trial = copy(self)
+        trial.points, trial.point_poses = list(self.points), list(self.point_poses)
+        trial.guide = trial.survey = trial.scanning = trial._check_job = None
+        trial.msg = lambda *args: None
+        for (n, pose), target in zip(measured, targets):
+            p = U.to_ucs(self.ucs, pose[:3])
+            if (n not in (2, 3, 4) or not np.isfinite(pose).all() or abs(p[2]) > MAX_Z
+                    or math.dist(p[:2], target["xy"]) > .2):
+                raise RuntimeError("Новое касание за пределами допуска UCS")
+            trial._record_point(n, pose)
+        trial.ucs_tool()
+        if trial.tool_to_part_deg > MAX_TOUCH_DEG or abs(trial.twist.z4) > MAX_Z:
+            raise RuntimeError("Проверьте наклон фрезы и перепад высот новых углов")
+        trial.zero = [*fit["target"], self.zero[2]]
+        prog, digest = self._parse()
+        if digest != s.digest:
+            raise RuntimeError("Файл программы изменён. Повторите скан")
+        C.require_cut_area(prog, trial.zero, trial.twist)
+        corners = [U.to_ucs(trial.ucs, p) for p in trial.points]
+        trial.survey = SM.ScanSurvey(prog, digest, trial.zero, corners, trial.ucs, trial.fixed_rpy, s.tip)
+        return trial
+
+    def surface_expand(self, x=None, y=None):
+        """Принятие новой рамки и нуля XY только после последнего отхода. Рука стоит."""
+        s = self._extension_survey()
+        fit, _ = s.extension("confirm")
+        if (not s.extension_pending or any(type(v) not in (int, float) for v in (x, y))
+                or [x, y] != fit["target"]):
+            raise RuntimeError("Подтвердите именно предложенный ноль XY и новые углы")
+        measured, pose = s.extension_pending
+        trial = self._expanded_frame(measured)
+        s.require_return(self, self._working_pose(), expected=pose)
+        if self.stop_requested():
+            raise RuntimeError("Запрошен СТОП")
+        self.points, self.point_poses, self.touch_seq = trial.points, trial.point_poses, trial.touch_seq
+        self.ucs, self.ucs_name, self.twist = trial.ucs, "", trial.twist
+        self.fixed_rpy, self.part_axes, self.axes_rev = trial.fixed_rpy, trial.part_axes, trial.axes_rev
+        self.zero, self.survey = trial.zero, trial.survey
+        self.msg(f"UCS расширена. Ноль X {x:.3f}, Y {y:.3f} мм, смещение Z сохранено. "
+                 "Заново снимите карту Z и проверьте весь путь")
 
     def surface_shift(self, x=None, y=None):
         """Подтвердить только предложенную пару. Чтение состояния руки, без команд движения."""
@@ -1660,8 +1752,11 @@ class Machine:
             self.scanning = None
             self.surface_rev += 1
             self.surface_notice = "Съёмка отменена"
+        if isinstance(self.survey, SM.ScanSurvey) and self.survey.extension_pending is not None:
+            self.survey.abort_scan("Расширение отменено. Исходная UCS сохранена")
+            self.surface_rev += 1
         if self.guide:
-            if isinstance(self.guide, SM.ScanGuide) and self.guide.active and self.survey.views:
+            if isinstance(self.guide, (SM.ScanGuide, SM.ExtensionGuide)) and self.guide.active and self.survey.views:
                 self.survey.abort_scan()
             self.guide = None
             self.surface_rev += 1

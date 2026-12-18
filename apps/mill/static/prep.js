@@ -1,4 +1,4 @@
-/* Local comparison and camera overlays. Nothing here changes the UCS or starts a motion. */
+/* Preparation and Ferret overlays. Expansion requires confirmation. Motion starts separately. */
 window.MillPrep = function (actions) {
   "use strict";
   const {api, send, open, list, setTab} = actions;
@@ -252,9 +252,51 @@ window.MillPrep = function (actions) {
     finally { stockLoading = false; }
   };
 
+  const validXY = a => Array.isArray(a) && a.length === 2 && a.every(Number.isFinite);
+  function fullPreview(p, zero) {
+    return Number.isSafeInteger(p.rev) && Array.isArray(zero) && zero.length === 3 && zero.every(Number.isFinite) &&
+      program && program.ok && p.digest && p.digest === program.digest && program.thinned === 1 &&
+      Array.isArray(program.paths) && program.paths.some(path=>path.kind === "cut" && path.pts.length > 1);
+  }
+  function matches(p, zero, fit) {
+    return fullPreview(p, zero) && Array.isArray(fit.zero) && fit.zero.length === 3 &&
+      zero.every((value,i)=>value === fit.zero[i]);
+  }
+  function extensionFor(fit) {
+    const ext = fit.extension;
+    if (!ext || fit.status !== "preview" || fit.inside_ucs !== false || !fit.grid ||
+        !validXY(fit.target) || !validXY(fit.delta) || !fit.corners || fit.corners.length !== 4 ||
+        !fit.corners.every(validXY)) return null;
+    if (ext.status === "blocked") return ext;
+    if (!["rescan","touch","confirm"].includes(ext.status) || !Array.isArray(ext.targets) ||
+        !ext.targets.length || ext.targets.some(t=>![2,3,4].includes(t.n) || !validXY(t.xy)) ||
+        new Set(ext.targets.map(t=>t.n)).size !== ext.targets.length) return null;
+    if (ext.status === "rescan" && (!Array.isArray(ext.extra) || !ext.extra.length ||
+        ext.extra.some(t=>!validXY([t.x,t.y])))) return null;
+    return ext;
+  }
+
+  // Check again when a plan is returned, including after opening another program.
+  function canStartExtension(p, zero) {
+    const g = p.guide, q = p.scan && p.scan.quality, fit = q && q.placement;
+    if (!g || g.active || p.scanning || p.ready || p.applicable) return false;
+    if (!Array.isArray(g.stops) || !g.stops.length) return false;
+    if (g.extension === "survey") return p.scan && p.scan.outside_ucs && g.scan && !p.error && fullPreview(p,zero);
+    if (!p.views || !p.error ||
+        !fit || q.state !== "blocked" || !matches(p, zero, fit)) return false;
+    const ext = extensionFor(fit);
+    if (!ext || ext.status !== g.extension) return false;
+    if (ext.status === "rescan") return g.scan && g.rescan &&
+      g.stops.filter(t=>t[0]==="frame").length === ext.extra.length;
+    return ext.status === "touch" && g.control && g.clearance === 20 && Array.isArray(g.corner_ids) &&
+      g.stops.length === ext.targets.length && g.corner_ids.length === g.stops.length &&
+      g.corner_ids.every((n,i)=>n===ext.targets[i].n && g.stops[i][0] === "contact" &&
+        ext.targets[i].xy.every((v,k)=>v === g.stops[i][1][k]));
+  }
+
   // One scale for both panels, including the sampled rim beyond the original map.
   let fitKey;
-  function fitPlot(fit, key) {
+  function fitPlot(fit, key, targets, extra) {
     if (fitKey === key) return;
     const canvas = $("sf-fit-canvas"), ctx = canvas.getContext("2d");
     const {x,y,mask} = fit.grid, dx = x[1]-x[0], dy = y[1]-y[0];
@@ -262,12 +304,13 @@ window.MillPrep = function (actions) {
     const [left,bottom,right,top] = fit.bounds;
     const [sx,sy] = fit.delta;
     const corners = fit.corners || [];
-    const u = corners.map(pt=>pt[0]), v = corners.map(pt=>pt[1]);
+    const points = [...corners,...targets.map(t=>t.xy),...extra.map(t=>[t.x,t.y])];
+    const u = points.map(pt=>pt[0]), v = points.map(pt=>pt[1]);
     const xmin = Math.min(x[0]-dx/2,left,left+sx,...u);
     const xmax = Math.max(x[x.length-1]+dx/2,right,right+sx,...u);
     const ymin = Math.min(y[0]-dy/2,bottom,bottom+sy,...v);
     const ymax = Math.max(y[y.length-1]+dy/2,top,top+sy,...v);
-    const scale = Math.min((half-28)/(xmax-xmin),(height-28)/(ymax-ymin));
+    const scale = Math.min((half-48)/(xmax-xmin),(height-48)/(ymax-ymin));
     const colors = ["#202f41","#315c6b","#72599d","#efba55","#b05f72"];
     ctx.clearRect(0,0,canvas.width,height);
     [fit.zero,fit.target].forEach(([zx,zy],k)=>{
@@ -289,6 +332,25 @@ window.MillPrep = function (actions) {
         ctx.setLineDash([]);
       }
       cuts(ctx,(a,b)=>[X(a+zx),Y(b+zy)],k ? "#73f5d2" : "#fff",1.3);
+      if (k && targets.length) {
+        const proposed = corners.slice();  // contour order 1, 2, 4, 3
+        targets.forEach(t=>{ proposed[[1,2,4,3].indexOf(t.n)] = t.xy; });
+        ctx.beginPath();
+        proposed.forEach(([a,b],i)=>i ? ctx.lineTo(X(a),Y(b)) : ctx.moveTo(X(a),Y(b)));
+        ctx.closePath();
+        ctx.strokeStyle = "#77c7ff";
+        ctx.lineWidth = 3;
+        ctx.stroke();
+        function badge(a,b,text,color) {
+          ctx.fillStyle = color;
+          ctx.fillRect(X(a)-17,Y(b)-16,34,32);
+          ctx.fillStyle = "#102031";
+          ctx.fillText(text,X(a),Y(b));
+        }
+        ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.font = "bold 22px sans-serif";
+        extra.forEach((f,i)=>badge(f.x,f.y,"К"+(i+1),"#ffda8b"));
+        targets.forEach(t=>badge(t.xy[0],t.xy[1],String(t.n),"#77c7ff"));
+      }
     });
     fitKey = key;
   }
@@ -296,15 +358,16 @@ window.MillPrep = function (actions) {
   function placement(p, free, zero) {
     const q = p.scan && p.scan.quality, fit = q && q.placement;
     const box = $("sf-fit"), plot = $("sf-fit-plot"), button = $("sf-fit-apply");
-    button.disabled = button.hidden = plot.hidden = true;
-    button.onclick = null;
+    const plan = $("sf-extend"), expand = $("sf-expand");
+    plot.hidden = $("sf-extension").hidden = $("sf-frame-key").hidden = $("sf-new-key").hidden = true;
+    for (const b of [button, plan, expand]) {
+      b.disabled = b.hidden = true;
+      b.onclick = null;
+    }
     box.hidden = !fit || !p.views || p.scanning || !!(p.guide && p.guide.active) ||
       p.ready || p.applicable || !p.error || q.state !== "blocked";
     if (box.hidden) return;
-    const match = program && program.ok && p.digest && p.digest === program.digest &&
-      program.paths && program.thinned === 1 && zero && zero.length === 3 &&
-      fit.zero && zero.every((value,i)=>value === fit.zero[i]);
-    const validXY = a => Array.isArray(a) && a.length === 2 && a.every(Number.isFinite);
+    const match = matches(p, zero, fit);
     const show = match && fit.grid && validXY(fit.target) && validXY(fit.delta);
     const offer = show && fit.status === "offer" && fit.inside_ucs && fit.corners &&
       fit.corners.length === 4 && fit.missing === 0 && fit.conflicts === 0 && fit.single === 0;
@@ -320,7 +383,48 @@ window.MillPrep = function (actions) {
     const delta = "ΔX "+signed(fit.delta[0])+" · ΔY "+signed(fit.delta[1])+" мм";
     note("sf-fit-delta",delta);
     note("sf-fit-target",(offer ? "Новый ноль в UCS" : "Примерка в UCS")+" · "+xy(fit.target));
-    fitPlot(fit, [p.rev,p.digest,...fit.zero,...fit.target].join("/"));
+    const ext = extensionFor(fit);
+    const targets = ext && ext.status !== "blocked" ? ext.targets : [];
+    const extra = ext && ext.status === "rescan" ? ext.extra : [];
+    $("sf-new-key").hidden = !targets.length;
+    $("sf-frame-key").hidden = !extra.length;
+    fitPlot(fit, [p.rev,p.digest,...fit.zero,...fit.target,ext && ext.status].join("/"), targets, extra);
+    if (ext) {
+      const confirm = ext.status === "confirm", touch = ext.status === "touch";
+      note("sf-fit-title", confirm ? "Подтвердите границы UCS" : "Примерка за пределами UCS");
+      note("sf-fit-reason",Number.isFinite(fit.outside_mm) ?
+        "Выход за контур на "+fmt(fit.outside_mm,2)+" мм. "+ext.reason : ext.reason);
+      if (!targets.length || p.guide) return;
+      $("sf-extension").hidden = false;
+      const title = confirm ? "Новые углы измерены" : touch ? "Осталось подтвердить касания" :
+        "Досъёмка · кадров " + extra.length;
+      note("sf-extension-title", title);
+      const points = targets.map(t=>"Угол "+t.n+"   ·   "+xy(t.xy)).join("\n");
+      const tilt = confirm && Number.isFinite(ext.tilt_deg) && Number.isFinite(ext.z4_mm) ?
+        "\nНаклон "+fmt(ext.tilt_deg,2)+"° · Z угла 4 "+fmt(ext.z4_mm,2)+" мм" : "";
+      const frames = extra.map((f,i)=>"\nК"+(i+1)+"   ·   "+xy([f.x,f.y])).join("");
+      note("sf-extension-details", points + frames + tilt);
+      note("sf-extension-note",confirm ? "Отмена через «Начать заново». Исходные углы сохранятся." :
+        "Расчёт без движения. Проверьте маршрут и отдельно подтвердите запуск.");
+      const action = confirm ? expand : plan;
+      const move = fit.delta.some(v=>v!==0);
+      action.textContent = confirm ? (move ? "Расширить UCS и сдвинуть XY…" : "Расширить UCS…") :
+        touch ? "Рассчитать касания" : "Рассчитать досъёмку";
+      action.hidden = action.disabled = !free || blocked;
+      if (action.disabled) return;
+      const rev = p.rev;
+      action.onclick = () => {
+        if (action.disabled) return;
+        if (confirm && !window.confirm("Применить расширенные границы UCS?\n"+points+tilt+
+            "\nПлоскость может измениться по новым касаниям.\n"+delta+
+            "\nНоль программы  "+xy(fit.target)+" · Z остаётся "+fmt(fit.zero[2],3)+" мм.\n"+
+            "Робот не двинется. Снимите новую карту Z и повторите проверку пути.")) return;
+        action.disabled = true;
+        if (confirm) send("surface_expand", {rev,x:fit.target[0],y:fit.target[1]});
+        else send("surface_extend", {rev,clearance:20});
+      };
+      return;
+    }
     button.hidden = !offer;
     button.disabled = !offer || !free || blocked || !!p.guide;
     if (button.disabled) return;
@@ -439,5 +543,5 @@ window.MillPrep = function (actions) {
     }
     if (!observation && s.offline) note("stock-note","В автономном режиме можно распознать модель А4 и примерить открытый рисунок.");
   }
-  return {render,quality,outline};
+  return {render,quality,outline,canStartExtension};
 };

@@ -27,6 +27,7 @@ from rawshan.core.paths import DATA_DIR, calib_file
 from rawshan.motion.arm_route import route_check
 from rawshan.processes.milling import check as C, ucs as U
 from rawshan.processes.milling import guided as G, scan_quality as Q, scan_placement as placement
+from rawshan.processes.milling import scan_extension
 from rawshan.processes.milling.guided import Guide, legs
 from rawshan.processes.milling.surface import Grid
 
@@ -518,6 +519,9 @@ class ScanSurvey:
         self.folder = None
         self.return_pose = None
         self.extra_rounds = 0
+        self.outside_ucs = False
+        self.extension_rounds = 0
+        self.extension_pending = None
         self.previous_weak = None
         self.verification = self._verify_block = None
         self.conflicts = np.zeros_like(self.band)
@@ -646,12 +650,12 @@ class ScanSurvey:
         self.preview = [[round(float(v), 3) if np.isfinite(v) else None for v in row] for row in crop]
         return dz
 
-    def _placement(self, dz):
-        """Примерка по той же сшивке. Не подключаем кадры без опоры в основной карте."""
+    def _placement(self, dz, *, full=False, fixed_delta=None):
+        """Внешние кадры подключаем только после проверки их общей сшивки."""
         wide = len(self._wide) == len(self.H)
         xs, ys = (self._wide_x, self._wide_y) if wide else (self.xe, self.ye)
         stack = np.stack([h + dz[i] for i, h in enumerate(self._wide if wide else self.H)
-                          if i not in self._retaken and np.isfinite(self.H[i]).any()])
+                          if i not in self._retaken and (full or np.isfinite(self.H[i]).any())])
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             median = np.nanmedian(stack, axis=0)
@@ -665,8 +669,41 @@ class ScanSurvey:
             z[p:-p, p:-p] = despeckle(median[p:-p, p:-p])
         off, kerb = material_edge(z, xs, ys, reference=reference)
         spread = robust_spread(stack, median)
-        return placement.suggest(xs, ys, np.isfinite(z), off, kerb, np.isfinite(stack).sum(axis=0),
-                                 spread > NODE_CONFLICT, self.cut_support, self.path, self.zero, self.corners)
+        fit = placement.suggest(xs, ys, np.isfinite(z), off, kerb, np.isfinite(stack).sum(axis=0),
+                                spread > NODE_CONFLICT, self.cut_support, self.path, self.zero, self.corners,
+                                fixed_delta=fixed_delta, scout=wide and self.fp is not None)
+        if fit["status"] == "preview" and fit["corners"] and not fit["inside_ucs"]:
+            fit["extension"] = scan_extension.propose(self, fit)
+            fit["reason"] = f"Рисунку не хватает {fit['outside_mm']:g} мм в текущей UCS."
+        return fit
+
+    def finish_extension(self, first, count, delta):
+        """Сшиваем поля отдельно. Результат годится только для примерки, никогда для реза."""
+        if (first < 2 or not 1 <= count <= EXTRA_MAX or self.views != first + count
+                or len(self._wide) != self.views or self._verify_block
+                or any(not np.isfinite(h).any() for h in self._wide[first:])):
+            raise RuntimeError("Неполная досъёмка или кадр без данных")
+        active = [np.full_like(h, np.nan) if i in self._retaken else h for i, h in enumerate(self._wide)]
+        anchor = next(i for i, h in enumerate(active) if np.isfinite(h).any())
+        dz, pairs = stitch(active, anchor)
+        if not np.all(np.abs(dz) <= MAX_SEAM):
+            raise RuntimeError("Слишком большой перепад кадров досъёмки")
+        check_overlaps(active, dz, pairs)
+        fit = self._placement(dz, full=True, fixed_delta=delta)
+        if not fit.get("extension"):
+            raise RuntimeError("После досъёмки положение рисунка не подтверждено. Проверьте кромку и привязку")
+        self.error = fit["extension"]["reason"]
+        self.quality.update(state="blocked", note=self.error, placement=fit, can_control=False,
+                            can_rescan=False, eligible_verify=False, extra=[])
+
+    def extension(self, stage):
+        fit = self.quality.get("placement") or {}
+        ext = fit.get("extension") or {}
+        if (self.quality["state"] != "blocked" or fit.get("status") != "preview"
+                or fit.get("inside_ucs") is not False or ext.get("status") != stage
+                or self.candidate is not None or self.grid is not None or self._verify_block):
+            raise RuntimeError("Нет подтверждённого плана расширения UCS. Проверьте текущий этап")
+        return fit, ext
 
     def _path_nodes(self):
         """Узлы карты (без запаса), ближайшие к точкам реза."""
@@ -701,7 +738,7 @@ class ScanSurvey:
                     conflict=int(self.conflicts.sum()), zones=[], extra=[], can_rescan=False, note="",
                     eligible_verify=False, can_control=False, round=self.extra_rounds)
 
-    def require_return(self, m, pose):
+    def require_return(self, m, pose, *, expected=None):
         """Повтор и смена XY относятся только к текущей серии после возврата."""
         from rawshan.calib.to_base import calibration
         if (self.return_pose is None or self.views != len(self.H) or self.views < 2 or
@@ -711,13 +748,15 @@ class ScanSurvey:
                 or not np.array_equal(self.zero, m.zero) or not np.array_equal(self.tip, tip_flange())
                 or not np.array_equal(self.camera_calibration, calibration())):
             raise RuntimeError("Настройки UCS, ноль или привязка изменились. Начните новый скан")
-        if (math.dist(pose[:3], self.return_pose[:3]) > G.POSE_TOL or
-                U.axis_angle_deg(pose, self.return_pose) > .1):
+        if expected is None:
+            expected = self.return_pose
+        if (math.dist(pose[:3], expected[:3]) > G.POSE_TOL or U.axis_angle_deg(pose, expected) > .1):
             raise RuntimeError("Поза после скана изменилась. Начните новый скан")
 
     def abort_scan(self, reason=None):
         """Зафиксировать отмену независимо от того, успел ли фоновый поток вернуть последний кадр."""
         self.return_pose = self.candidate = self.grid = self.viewer_grid = self.verification = None
+        self.extension_pending = None
         self.quality.pop("placement", None)
         self._verify_block = self.error = reason or "Обход прерван. Для новой карты начните скан заново"
         self.quality.update(state="blocked", note=self.error, can_rescan=False, can_control=False,
@@ -871,6 +910,9 @@ class ScanSurvey:
                                    f"Область в UCS X {x0:g}…{x1:g}, Y {y0:g}…{y1:g} мм. "
                                    "Сверьте границы рисунка на детали, ноль и привязку камеры к кончику. "
                                    "После проверки повторите скан")
+            if self.outside_ucs:
+                q["placement"] = self._placement(dz, fixed_delta=(0., 0.))
+                raise RuntimeError("Рез выходит за углы UCS. Скан только для примерки. " + q["placement"]["reason"])
             share = float(self.conflicts.sum()) / max(1, int(self.band.sum()))
             cluster = conflict_cluster(self.conflicts) if self.conflicts.any() else 0
             if self.conflicts.any() and share <= CONFLICT_SHARE and cluster < CONFLICT_CLUSTER:
@@ -1048,7 +1090,7 @@ class ScanSurvey:
                                                           quality=dict(self.quality, eligible_verify=(
                                                               self.grid is None and self.quality["eligible_verify"])),
                                                           verification=self.verification,
-                                                          first=self.start_pose is not None))
+                                                          outside_ucs=self.outside_ucs, first=self.start_pose is not None))
 
 
 def look_point(m, pose):
@@ -1367,18 +1409,79 @@ class VerifyGuide(ControlGuide):
         return dict(super().snapshot(), verify=True, tolerance=VERIFY_TOL)
 
 
+class ExtensionGuide(ControlGuide):
+    """Только изменяемые углы. Сохраняем показания отдельно до явного принятия UCS."""
+
+    extension = "touch"
+
+    def __init__(self, m, clearance):
+        s = m.survey
+        _, ext = s.extension("touch")
+        pose = m._working_pose()
+        s.require_return(m, pose)
+        self.clearance = float(clearance)
+        self.corner_ids = [t["n"] for t in ext["targets"]]
+        self.adaptive = False
+        self.touches = []
+        stops = [("contact", [*t["xy"], G.WAIT_Z]) for t in ext["targets"]]
+        self._init_route(stops, pose, m.ucs, s.digest)
+        self.rpy = tuple(m.fixed_rpy)
+
+    def _begin(self, m, pose):
+        s = m.survey
+        s.require_return(m, pose)
+        _, ext = s.extension("touch")
+        if (self.corner_ids != [t["n"] for t in ext["targets"]] or
+                [p[:2] for _, p in self.stops] != [t["xy"] for t in ext["targets"]]):
+            raise RuntimeError("Углы изменились. Пересчитайте маршрут")
+
+    def _record(self, m, pose, p):
+        if abs(p[2]) > G.MAX_Z:
+            raise RuntimeError("Касание за пределами ±6 мм от прежней UCS. Проверьте деталь")
+        self.touches.append(tuple(pose))
+
+    def _arrive(self, m):
+        if self.kind != "finish":
+            return Guide._arrive(self, m)
+        pose = self._stationary(m)
+        s = m.survey
+        _, ext = s.extension("touch")
+        if len(self.touches) != len(self.corner_ids):
+            raise RuntimeError("Подтвердите каждое новое касание")
+        measured = tuple(zip(self.corner_ids, self.touches))
+        trial = m._expanded_frame(measured)
+        s.extension_pending = (measured, tuple(pose))
+        s.error = "Новые углы измерены. Сверьте результат и подтвердите расширение UCS."
+        ext.update(status="confirm", reason=s.error, tilt_deg=round(trial.tool_to_part_deg, 3),
+                   z4_mm=round(trial.twist.z4, 3))
+        s.quality["note"] = s.error
+        m.guide = None
+        m.surface_rev += 1
+        m.surface_notice = s.error
+        m.msg(s.error)
+
+    def snapshot(self):
+        return dict(super().snapshot(), extension=self.extension, corner_ids=self.corner_ids)
+
+
 class ScanGuide(Guide):
     """Скан камерой одним запуском. Без кадра 0: (автонаклон камеры) -> кадр 0 -> план -> кадры -> возврат
     в исходную позу. С кадром 0, снятым вручную: кадры -> возврат в старт -> поворот к ориентации фрезы."""
 
     MOVE_SPEED = 20.0       # наклон и возврат в исходную позу, мм/с
 
-    def __init__(self, m, clearance=20, *, rescan=False):
+    def __init__(self, m, clearance=20, *, rescan=False, extension=False):
         s = m.survey
         if s is None or s.mode != "scan":
             raise RuntimeError("Сначала выберите скан камерой")
         self.rescan = rescan
+        self.extension = "rescan" if extension else ("survey" if s.outside_ucs else None)
         self.retake = None
+        if extension:
+            fit, ext = s.extension("rescan")
+            self.centers = [(p["x"], p["y"]) for p in ext["extra"]]
+            self.delta = tuple(fit["delta"])
+            self.first = s.views
         if s.can_control:
             raise RuntimeError("Скан завершён. Выберите контрольные касания или начните новый скан")
         self.clearance = float(clearance)
@@ -1390,7 +1493,7 @@ class ScanGuide(Guide):
         self.failed = ""
         if self.rescan:
             self._require_rescan(m, pose)
-            if s.quality["conflict"]:
+            if not extension and s.quality["conflict"]:
                 self.retake = (s.views, [p["frame"] for p in s.quality["extra"]],
                                s.conflicts.copy(), s.quality["stitch"]["peak_mm"])
             # При автонаклоне возврат предшествующего прохода — в исходную позу,
@@ -1426,27 +1529,43 @@ class ScanGuide(Guide):
         self._init_route(stops, pose, m.ucs, s.digest)
         self.rpy = tuple(pose[3:6])
         self._check_turn(m, pose)
+        if self.extension == "survey":
+            self._require_clearance(m, pose)
 
     def _require_rescan(self, m, pose):
         s = m.survey
-        if (not s.quality["can_rescan"] or s.return_pose is None or s.views != len(s.H)
-                or len(s.poses) != s.views or s.extra_rounds >= EXTRA_ROUNDS):
+        if self.extension == "rescan":
+            fit, ext = s.extension("rescan")
+            if (not self.centers or len(self.centers) > EXTRA_MAX or s.extension_rounds >= EXTRA_ROUNDS
+                    or self.first != s.views or tuple(fit["delta"]) != self.delta
+                    or self.centers != [(p["x"], p["y"]) for p in ext["extra"]]):
+                raise RuntimeError("План расширения изменился. Пересчитайте досъёмку")
+        elif not s.quality["can_rescan"] or s.extra_rounds >= EXTRA_ROUNDS:
             raise RuntimeError("Нет готового плана досъёмки после возврата")
         s.require_return(m, pose)
-        for p in (pose, s.start_pose):
+        self._require_clearance(m, pose, s.start_pose)
+
+    @staticmethod
+    def _require_clearance(m, *poses):
+        s = m.survey
+        for p in poses:
             tip = np.asarray(p[:3]) + U.rot(*p[3:6]) @ s.tip
             if U.to_ucs(m.ucs, tip)[2] - s.offset[2] < TURN_TIP_CLEAR:
                 raise RuntimeError("Недостаточная высота для досъёмки. Начните новый скан выше")
 
     def _frames(self, m, pose):
         good, bad, seed = [], 0, m.arm.read_joint_pose()
-        for kind, xyz in m.survey.plan_stops(rescan=self.rescan):
+        stops = (m.survey._positions(self.centers) if self.extension == "rescan" else
+                 m.survey.plan_stops(rescan=self.rescan))
+        for kind, xyz in stops:
             q = m.arm.inverse_kin((*U.from_ucs(m.ucs, xyz), *pose[3:6]), seed, m._tcp())
             if q is None or len(q) != 6 or not np.isfinite(q).all():
                 bad += 1
                 continue
             good.append((kind, xyz))
             seed = q
+        if self.extension and bad:
+            raise RuntimeError("Часть ракурсов расширения недостижима. Проверьте положение руки")
         if self.retake and bad:
             raise RuntimeError("Нельзя повторить все спорные ракурсы. Начните новый скан")
         if not good:
@@ -1465,6 +1584,8 @@ class ScanGuide(Guide):
     def snapshot(self):
         d = super().snapshot()
         d.update(scan=True, unreachable=self.unreachable, auto_tilt=self.auto, rescan=self.rescan)
+        if self.extension:
+            d["extension"] = self.extension
         return d
 
     def _stationary(self, m):
@@ -1564,11 +1685,19 @@ class ScanGuide(Guide):
             self._require_rescan(m, pose)
             if self.retake and m.survey.views != self.retake[0]:
                 raise RuntimeError("Набор кадров изменился. Рассчитайте досъёмку заново")
+        if self.extension == "survey":
+            self._require_clearance(m, pose)
+            if not np.array_equal(m.survey.tip, tip_flange()):
+                raise RuntimeError("Изменилась привязка фрезы. Начните новый скан")
         surface_camera.session_begin()            # камера открыта весь скан; закроет machine после обхода
         if self.rescan:
             s = m.survey
-            s.previous_weak = None if self.retake else s.quality["weak"]
-            s.extra_rounds += 1
+            if self.extension == "rescan":
+                s.extension_rounds += 1
+                s.quality.pop("placement", None)
+            else:
+                s.previous_weak = None if self.retake else s.quality["weak"]
+                s.extra_rounds += 1
             s.error, s.return_pose = "", None
             s.quality.update(state="collecting", can_rescan=False, note="", round=s.extra_rounds)
 
@@ -1588,6 +1717,15 @@ class ScanGuide(Guide):
             return
         s = m.survey
         s.return_pose = list(m._scan_pose())
+        if self.extension == "rescan":
+            try:
+                s.require_return(m, s.return_pose, expected=self.home)
+                s.finish_extension(self.first, len(self.centers), self.delta)
+            except RuntimeError as exc:
+                s.abort_scan(f"{exc}. Начните новый скан")
+            m.surface_notice = s.error
+            m.msg("Досъёмка UCS. " + s.error, "warn")
+            return
         if self.retake:
             try:
                 s._replace_views(*self.retake)

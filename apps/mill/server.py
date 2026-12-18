@@ -226,6 +226,7 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True, *, offlin
                   or (args["grid_wait"] == 9 and args.get("size") not in (3, 5))):
                 return _err("Проверьте высоту ожидания сетки")
         if name in ("surface_rescan", "surface_verify", "surface_adaptive", "surface_discard", "surface_shift",
+                    "surface_extend", "surface_extend_start", "surface_expand",
                     "surface_setup", "surface_setup_start", "surface_plan", "surface_control", "surface_start", "surface_step",
                     "surface_next", "surface_hold", "surface_release") and (
                 set(body) != fields or set(args) != fields):
@@ -233,7 +234,7 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True, *, offlin
         if name in ("surface_setup", "surface_setup_start") and (
                 type(args["turn"]) is not int or args["turn"] not in (0, 90, 180, 270)):
             return _err("Проверьте направление X и Y")
-        if name in ("surface_rescan", "surface_verify", "surface_adaptive", "surface_control"):
+        if name in ("surface_rescan", "surface_verify", "surface_adaptive", "surface_control", "surface_extend"):
             counts = {"surface_verify": (1, 2, 3), "surface_adaptive": (2, 5, 7)}.get(name)
             if (not 20 <= args["clearance"] <= 80 or
                     (counts and (type(args["count"]) is not int or args["count"] not in counts))):

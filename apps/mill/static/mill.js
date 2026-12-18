@@ -64,11 +64,11 @@
   }
   function send(cmd, args) {
     if (cmd === "stop") { stopHold(); stopJog(true); }
-    if (!lastRendered && ["surface_shift", "stock_capture", "run", "check", "ucs_goto", "resume", "jog_step", "surface_setup_start", "surface_start", "surface_next", "surface_step"].indexOf(cmd) >= 0) {
+    if (!lastRendered && ["surface_extend", "surface_extend_start", "surface_expand", "surface_shift", "stock_capture", "run", "check", "ucs_goto", "resume", "jog_step", "surface_setup_start", "surface_start", "surface_next", "surface_step"].indexOf(cmd) >= 0) {
       cmdError("Нет актуального состояния робота. Дождитесь восстановления связи.");
       return;
     }
-    var single = ["surface_shift", "run", "check", "ucs_goto", "resume", "pause", "ucs_point", "stock_capture", "surface_next", "surface_step", "surface_start", "surface_setup_start"].indexOf(cmd) >= 0;
+    var single = ["surface_extend", "surface_extend_start", "surface_expand", "surface_shift", "run", "check", "ucs_goto", "resume", "pause", "ucs_point", "stock_capture", "surface_next", "surface_step", "surface_start", "surface_setup_start"].indexOf(cmd) >= 0;
     if (single && pending[cmd]) return;
     args = args || {};
     var m = state.machine || {};
@@ -604,7 +604,7 @@
     tag($("conn"), st[0], st[1]);
     if (s.offline) tag($("conn"), "hd", "Автономно");
     var build = m.build;
-    $("build-warning").hidden = !s.machine || !!(build && build.version === "S18.2");
+    $("build-warning").hidden = !s.machine || !!(build && build.version === "S18.3");
     var id = build ? build.version + (build.revision ? " · " + build.revision : "") : "версия неизвестна";
     $("mill-build").textContent = "Сервер " + id + (build ? " · E10-L, шаг сверки до " + build.servo_stride : "");
     $("host").title = id;
@@ -1302,7 +1302,21 @@
   $("walk-discard").onclick = function () { sfSend("discard"); };
   $("walk-start").onclick = function () {
     var p = state.machine.surface;
-    if (!p.guide || p.guide.setup || p.guide.active || !walkVisible()) return;
+    if (this.disabled || !p.guide || p.guide.setup || p.guide.active || !walkVisible()) return;
+    if (p.guide.extension) {
+      if (!prep.canStartExtension(p, state.machine.zero)) return;
+      var rev = p.rev;
+      var goal = p.guide.extension === "touch" ?
+        "Подвезти фрезу к углам UCS "+p.guide.corner_ids.join(" → ")+"? Касания подтверждаете вы. После подтверждения начнётся отход." :
+        p.guide.extension === "survey" ? "Запустить скан за текущим контуром UCS только для примерки?" :
+        "Доснять область за контуром UCS и вернуться? Положение заготовки и руки после скана не менялось?";
+      if (!window.confirm(goal+"\nСверьте привязку камеры и прежние касания на заготовке. Если они на подложке или перепад неизвестен, отмените обход."+
+        "\nРобот начнёт движение. Проверьте маршрут и возврат. "+
+        "Шпиндель выключен, зона свободна в том числе за границами UCS, нет людей или препятствий на пути руки, фрезы, камеры и проводов.")) return;
+      walkMine = true;
+      send("surface_extend_start", {rev:rev, owner:owner});
+      return;
+    }
     if (window.confirm(p.guide.rescan ?
         "Запустить только досъёмку? Сверьте наклон, переезды и возврат. Рука и деталь должны остаться в положении после первого скана. Шпиндель выключен, рабочая зона свободна." :
         p.mode === "scan" && !p.guide.control ?
@@ -1389,7 +1403,8 @@
     var list = '<div><b>№</b><b>В UCS</b><b>X</b><b>Y</b><b>Z</b></div>';
     list += [["start", g.start]].concat(g.stops).map(function (q,i) {
       return '<div class="' + (active && i === g.index+1 ? "now" : "") + '"><span>'+(i || "·")+'</span><span>'+
-        ({start:"Старт",frame:"Кадр",contact:"Касание",orient:"Возврат",tilt:"Наклон",frame0:"Кадр 0",back:"Назад",home:"Исходная"})[q[0]]+'</span>'+
+        (g.extension === "touch" && i ? "Угол " + esc((g.corner_ids || [])[i-1]) :
+          ({start:"Старт",frame:"Кадр",contact:"Касание",orient:"Возврат",tilt:"Наклон",frame0:"Кадр 0",back:"Назад",home:"Исходная"})[q[0]])+'</span>'+
         q[1].map(function(v){ return "<span>"+fx(v,1)+"</span>"; }).join("")+"</div>";
     }).join("");
     var table = $("walk-list");
@@ -1399,7 +1414,16 @@
       var row = table.querySelector(".now");
       if (row) table.scrollTop = row.offsetTop - table.firstElementChild.offsetTop - 48;
     }
-    if (g.verify)
+    if (g.extension === "survey")
+      $("walk-summary").textContent = "Скан за границами UCS только для примерки. " +
+        (!p.views ? "После кадра 0 рука автоматически продолжит обход. " : "") +
+        "Проверьте наклон, область обхода и возврат. Карта не будет применена.";
+    else if (g.extension === "rescan")
+      $("walk-summary").textContent = "Досъёмка за границами UCS · кадров " + frames + ". Проверьте все переезды, наклон камеры и возврат. Касания запускаются отдельно.";
+    else if (g.extension === "touch")
+      $("walk-summary").textContent = "Новые углы UCS · " + (g.corner_ids || []).join(" → ") + ". Переход на Z +" +
+        g.clearance + " мм. Подтверждайте только фактическое касание. После отхода проверьте границы и примите их отдельно.";
+    else if (g.verify)
       $("walk-summary").textContent = "Независимая проверка Z, точек " + g.stops.length +
         ". Переход на Z +" + g.clearance + " мм. Подтверждайте только фактическое касание. Замеры не меняют форму карты. При превышении допуска карта будет отклонена.";
     else if (g.rescan)
@@ -1418,7 +1442,11 @@
       (g.auto_tilt ? "вернётся и восстановит ориентацию фрезы UCS." : "вернётся в старт и повернёт фрезу к ориентации UCS.");
     else $("walk-summary").textContent = "Кадров до "+frames+" · касаний "+(g.stops.length-frames)+
       ". Переход на Z от +"+g.clearance+" мм. Ожидание на +"+g.wait_z+" мм от плоскости UCS. Сверьте маршрут и свободное пространство.";
-    $("walk-start").disabled = !free || ((!scan || g.control) && +$("walk-height").value !== g.clearance);
+    $("walk-start").textContent = g.extension === "survey" ? "Запустить скан для примерки →" :
+      g.extension === "rescan" ? "Запустить досъёмку →" :
+      g.extension === "touch" ? "Подвезти к новым углам →" : "Запустить обход →";
+    $("walk-start").disabled = !free || (g.extension ? opening || !prep.canStartExtension(p, state.machine.zero) :
+      ((!scan || g.control) && +$("walk-height").value !== g.clearance));
     $("walk-discard").disabled = !free || active;
     if (!active) return;
     walkControls(g, raw, targetOk);
@@ -1426,7 +1454,8 @@
 
   function walkControls(g, raw, targetOk) {
     var wait = g.phase === "wait";
-    $("walk-stage").textContent = walkMine ? g.label : "Обход запущен на другой странице";
+    var corner = g.extension === "touch" && g.corner_ids && g.corner_ids[g.index];
+    $("walk-stage").textContent = walkMine ? (corner ? "Угол UCS "+corner+" · " : "") + g.label : "Обход запущен на другой странице";
     $("walk-z").textContent = "Z от UCS   "+fx(raw && raw[2],2)+" мм";
     $("walk-hand").hidden = !walkMine || (!wait && !g.stepping && !g.holding);
     document.querySelectorAll("[data-hold]").forEach(function(b) {
@@ -1697,6 +1726,12 @@
       title = p.views ? "Осталось узлов — " + p.missing : "Первый кадр Ferret";
       hint = p.views ? "Сместите камеру к серой зоне. Оставьте в кадре минимум три уже измеренных узла." :
         "В кадре нужна контрастная метка на месте одного из касаний UCS, немного в стороне от кромки. Для «По 3 меткам» все три метки UCS должны быть видны одновременно.";
+    } else if (quality && p.error && quality.placement && quality.placement.extension) {
+      var stage = quality.placement.extension.status;
+      title = stage === "confirm" ? "Сверьте новые углы" : stage === "blocked" ?
+        "Расширение недоступно" : "Рисунок выходит за UCS";
+      hint = stage === "blocked" ? "Проверьте причину в карточке примерки. Карта Z отклонена." :
+        "Оставьте руку и деталь на месте. Сверьте предложенный контур с заготовкой. До подтверждения действуют прежние углы UCS.";
     } else if (quality && p.error && quality.edge_error) {
       title = "Не удалось отделить деталь от фона";
       hint = "Сверьте границы детали, ноль рисунка и привязку камеры к кончику. Повторите скан.";
@@ -1727,9 +1762,14 @@
     }
     if (active && g.control && g.index < g.stops.length) {
       // контрольные касания: цель -- из маршрута обхода (у скана нет цели в карте)
-      title = (g.verify ? "Независимое касание " : "Контрольное касание ") + (g.index + 1) + " из " + g.stops.length;
+      title = (g.extension === "touch" ? "Угол UCS "+g.corner_ids[g.index]+" · касание " :
+        g.verify ? "Независимое касание " : "Контрольное касание ") + (g.index + 1) + " из " + g.stops.length;
       t = g.stops[g.index][1];
       targetOk = !!raw && Math.hypot(t[0]-raw[0], t[1]-raw[1]) <= .2 && Math.abs(raw[2]) <= 6 && lv.turn <= .1;
+    }
+    if (scan && p.scan && p.scan.outside_ucs && !g && !p.error) {
+      title = "Скан за границами UCS";
+      hint = "Рисунок выходит за текущую UCS. Обход нужен только для примерки. Перед стартом проверьте свободную область за углами UCS. " + hint;
     }
     walkUi(p, raw, free, targetOk);
     if (active && g.phase === "wait") {
@@ -1742,7 +1782,7 @@
     if (scan && !g && p.error && p.scan && p.scan.can_control)
       hint = "Проверьте причину ниже. Можно повторить обход без повторного скана или начать заново.";
     if (g && !active) {
-      title = "Маршрут рассчитан";
+      title = g.extension ? "Маршрут за границами UCS" : "Маршрут рассчитан";
       hint = "Проверьте направление +Z и свободный проход всей руки. Кинематика проверяется перед каждым переходом.";
     }
     if (active && g.phase !== "wait") {

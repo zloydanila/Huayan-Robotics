@@ -78,7 +78,13 @@
 #sf-fit-delta { font-size:17px; }
 #sf-fit p { margin:4px 0; overflow-wrap:anywhere; }
 #sf-fit-counts, #sf-fit-limit { font-size:13px; color:#c3cfda; }
-#sf-fit-apply { width:100%; margin-top:6px; }
+#sf-new-key { --swatch:#77c7ff; }
+#sf-frame-key { --swatch:#ffda8b; }
+#sf-extension { border-top:1px solid #476579; padding-top:8px; margin:9px 0; }
+#sf-extension-title { color:#91d5ff; }
+#sf-extension-details { white-space:pre-line; font-size:14px; }
+#sf-extension-note { font-size:13px; color:#bcd3e6; }
+#sf-fit-apply, #sf-extend, #sf-expand { width:100%; margin-top:6px; white-space:normal; }
 #sf-quality { margin:12px 0; padding:10px; border:1px solid #617387; border-radius:6px; background:#283545; }
 #sf-coverage { display:block; white-space:pre-line; }
 #sf-quality p { margin:4px 0; }

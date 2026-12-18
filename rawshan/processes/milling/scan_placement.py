@@ -23,7 +23,8 @@ def _hits(mask, support):
     return np.rint(np.fft.irfft2(spectrum, s=mask.shape, axes=(0, 1))[:h, :w]).astype(int)
 
 
-def suggest(xs, ys, surface, off, kerb, counts, conflict, support, path, zero, corners):
+def suggest(xs, ys, surface, off, kerb, counts, conflict, support, path, zero, corners, *,
+            fixed_delta=None, scout=False):
     """Ближайший перенос без поворота. Нет надёжных данных — максимум примерка.
 
     support включает ВСЕ опоры билинейной интерполяции реза, в том числе у
@@ -57,6 +58,19 @@ def suggest(xs, ys, surface, off, kerb, counts, conflict, support, path, zero, c
                 inside &= test
     total = result["total"]
     possible = (dist > 0) & (hits == 0) & (coverage >= MIN_PREVIEW * total)
+    # При досъёмке координаты уже показаны оператору. Нельзя незаметно
+    # подменить их соседним вариантом, даже если его теперь видно лучше.
+    threshold = MIN_PREVIEW
+    if fixed_delta is not None:
+        selected = (dx == fixed_delta[0]) & (dy == fixed_delta[1])
+        threshold = .70 if scout else MIN_PREVIEW
+        possible = selected & (hits == 0) & (coverage >= threshold * total)
+    elif scout and not possible.any():
+        # Только разведка с опорой на уже видимую часть рисунка. Допускаем
+        # пропуски на дальних сторонах, но не известный фон или кромку.
+        threshold = .70
+        possible = (~inside & (dx >= 0) & (dy >= 0) & (dist > 0) &
+                    (hits == 0) & (coverage >= threshold * total))
     if not total or not possible.any():
         return dict(result, reason="На снятом участке нет места для всего рисунка с отступом от кромки. "
                     "Проверьте размер заготовки, привязку камеры и снимите область с запасом.")
@@ -71,7 +85,7 @@ def suggest(xs, ys, surface, off, kerb, counts, conflict, support, path, zero, c
     j, i = np.unravel_index(np.argmin(np.where(choices, dist, np.inf)), choices.shape)
     rows, cols = np.nonzero(support)
     where = (j + rows, i + cols)
-    if (off | kerb)[where].any() or usable[where].sum() < MIN_PREVIEW * total:
+    if (off | kerb)[where].any() or usable[where].sum() < threshold * total:
         return dict(result, reason="Кромка не подтверждена. Снимите заготовку повторно.")
     delta = [float(dx[j, i]), float(dy[j, i])]
     target = [round(a + b, 10) for a, b in zip(zero[:2], delta)]

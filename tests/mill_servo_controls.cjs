@@ -18,7 +18,8 @@ nodes.lift.value = "10";
 const m = {mode:"servo", program:"part.nc", ucs:[0,0,0], zero:[0,0,0],
   check:{program:"part.nc", digest:"abc", worst:"ok", counts:{bad:0,warn:0}, marks:[]}};
 const state = {status:"ready", machine:m}, sent = [], prompts = [];
-let clickHandler;
+let clickHandler, allow = true;
+const starts = [];
 const fills = [];
 const canvas = {clearRect:noop, fillText:noop, beginPath:noop, arc:noop, stroke:noop,
   fillRect() { fills.push(this.fillStyle); }};
@@ -26,12 +27,13 @@ nodes["sf-canvas"].getContext = () => canvas;
 const document = {getElementById:id => nodes[id], querySelectorAll:() => [], querySelector:() => ({}),
   addEventListener(name,fn) { if (name === "click") clickHandler = fn; },
   createElement:() => ({}), head:{appendChild:noop}, body:{classList:{toggle:noop}}};
-const window = {addEventListener:noop, crypto:{getRandomValues:a => a}, MillPrep:() => ({render:noop,quality:noop,outline:noop}),
-  confirm(text) { prompts.push(text); return true; }};
+const window = {addEventListener:noop, crypto:{getRandomValues:a => a}, MillPrep:() => ({render:noop,quality:noop,outline:noop,canStartExtension:()=>true}),
+  confirm(text) { prompts.push(text); return allow; }};
 let poll;
 const ctx = {window, document, console, AbortController, setTimeout:fn => fn(), clearTimeout:noop,
   setInterval(fn) { if (fn.name === "poll") poll = fn; },
   async fetch(url, opt) {
+    if (url.includes("/cmd/surface_")) starts.push([url,JSON.parse(opt.body)]);
     if (url === "/mill/api/cmd/run") sent.push(JSON.parse(opt.body));
     const data = url === "/mill/api/state" ? state : url === "/mill/api/programs" ? [] :
       {ok:true, name:"part.nc", digest:"abc", stats:{moves:1}};
@@ -55,7 +57,7 @@ async function click(id) {
   await poll();
   assert.equal(calc.value, "standard");
   assert.equal(nodes["build-warning"].hidden, false);
-  m.build = {version:"S18.2",revision:"edcb2478",servo_stride:10};
+  m.build = {version:"S18.3",revision:"edcb2478",servo_stride:10};
   m.check.timing = {ik_calls:48,ik_s:1,model:{verified:48,calls:480,full:false}};
   await poll();
   assert.equal(nodes["build-warning"].hidden, true);
@@ -126,5 +128,26 @@ async function click(id) {
   await poll();
   assert.equal(nodes["sf-edge-key"].hidden, true);
   assert.match(nodes["sf-info"].textContent, /Кадры расходятся/);
+  m.surface.rev = 777;
+  nodes["walk-height"].value = "70";
+  for (const extension of ["survey","rescan","touch"]) {
+    const touch = extension === "touch";
+    m.surface.guide = {extension,control:touch,scan:!touch,rescan:extension==="rescan",
+      clearance:20,corner_ids:[4,3],start:[1,2,3],active:false,index:0,
+      stops:touch ? [["contact",[35,35,0]],["contact",[15,35,0]]] : [["frame",[25,33,150]]]};
+    const count = starts.length;
+    await poll();
+    assert.equal(nodes["walk-start"].disabled,false);
+    allow = false;
+    nodes["walk-start"].onclick();
+    assert.match(prompts.at(-1),/за границами UCS/);
+    if (touch) assert.match(prompts.at(-1), /4 → 3/);
+    assert.equal(starts.length,count);
+    allow = true;
+    nodes["walk-start"].onclick();
+    await settle();
+    assert.equal(starts.length,count+1);
+    assert.deepEqual(starts.at(-1),["/mill/api/cmd/surface_extend_start",{rev:777,owner:1}]);
+  }
   console.log("ServoEsJ and scan panel OK");
 })().catch(err => {console.error(err); process.exitCode = 1;});
