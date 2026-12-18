@@ -35,7 +35,7 @@ from rawshan.processes.milling import stream as S
 from rawshan.processes.milling import twist as T
 from rawshan.processes.milling.surface import MAX_Z, Survey
 from rawshan.processes.milling.guided import Guide
-from rawshan.processes.milling import scan_map as SM, scan_extension
+from rawshan.processes.milling import scan_map as SM, scan_extension, scan_reuse
 from rawshan.processes.milling.setup_walk import MAX_TOUCH_DEG, SetupGuide, orient, setup_axes
 from rawshan.processes.milling import ucs as U, wrist
 from rawshan.hw.arm import elfin_kinematics as KIN
@@ -207,7 +207,7 @@ class Machine:
         self.ucs_name = ""
         self.zero = [0.0, 0.0, 0.0]       # ноль программы в UCS
         self.program = ""
-        self.build = dict(version="S18.3", revision=None, servo_stride=SV.IK_EVERY,
+        self.build = dict(version="S18.4", revision=None, servo_stride=SV.IK_EVERY,
                           check_stride=CHECK_VERIFY_EVERY)
         self.last_servo_error = None
         self.j6_live = None
@@ -930,6 +930,8 @@ class Machine:
         if self.survey.mode != "scan" or not 20 <= float(clearance) <= 80:
             raise RuntimeError("Для досъёмки нужен скан Ferret и переход 20–80 мм")
         self.guide = SM.ScanGuide(self, clearance, rescan=True)
+        if self.guide.reuse:
+            self.survey.reuse.update(reason="", clearance=float(clearance))
 
     def surface_verify(self, clearance, count):
         if self.survey.mode != "scan" or type(count) is not int or count not in (1, 2, 3):
@@ -1083,7 +1085,63 @@ class Machine:
         self.fixed_rpy, self.part_axes, self.axes_rev = trial.fixed_rpy, trial.part_axes, trial.axes_rev
         self.zero, self.survey = trial.zero, trial.survey
         self.msg(f"UCS расширена. Ноль X {x:.3f}, Y {y:.3f} мм, смещение Z сохранено. "
-                 "Заново снимите карту Z и проверьте весь путь")
+                 "Пересчитываю исходные кадры. Движение не запускается")
+        self._reuse_scan(s, pose)
+
+    def _reuse_scan(self, source, pose):
+        """Пересчёт без доступа к камере и руке. Публикация только в управляющем потоке."""
+        blank = self.survey
+        blank.reuse = dict(frames=0, added=0, reason="", pending=True)
+        cancel, result = threading.Event(), Future()
+
+        def worker():
+            try:
+                result.set_result(scan_reuse.rebuild(blank, source, pose, cancel))
+            except Exception as exc:
+                result.set_exception(exc)
+
+        thread = threading.Thread(target=worker, daemon=True, name="mill-ferret-reproject")
+        self.scanning = pose, cancel, result
+        self._scan_deadline = time.monotonic() + 60
+        self._capture_thread = thread
+        thread.start()
+
+    def _plan_reuse(self):
+        s = self.survey
+        if s.quality["can_rescan"]:
+            try:
+                self.surface_rescan(s.reuse["clearance"])
+            except RuntimeError as exc:
+                s.reuse["reason"] = str(exc)
+                self.msg(f"Досъёмка не подготовлена. {exc}", "warn")
+
+    def _reuse_tick(self, pose, cancel, result):
+        blank = self.survey
+        try:
+            if (self.stop_requested() or cancel.is_set() or not self.arm.is_motion_done()
+                    or math.dist(pose[:3], self.pose[:3]) > .1 or U.axis_angle_deg(pose, self.pose) > .1):
+                raise RuntimeError("Поза изменилась во время пересчёта")
+            if time.monotonic() > self._scan_deadline:
+                raise RuntimeError("Истекло время пересчёта кадров")
+            if not result.done():
+                return
+            new = result.result()
+            new.require_return(self, self._working_pose())
+            if self.stop_requested() or self._parse()[1] != new.digest:
+                raise RuntimeError("Пересчёт отменён или программа изменилась")
+        except Exception as exc:
+            cancel.set()
+            self.surface_notice = f"Кадры не перенесены. {exc}. Снимите новый скан"
+            blank.reuse = dict(frames=0, added=0, reason=self.surface_notice)
+            self.msg(self.surface_notice, "warn")
+        else:
+            self.survey = new
+            self.msg(f"В новой UCS пересчитано кадров Ferret — {new.views}. " +
+                     (new.error or "Проверьте карту Z перед применением"), "warn" if new.error else "info")
+        self.scanning = None
+        self.surface_rev += 1
+        if self.survey is not blank:
+            self._plan_reuse()
 
     def surface_shift(self, x=None, y=None):
         """Подтвердить только предложенную пару. Чтение состояния руки, без команд движения."""
@@ -1123,6 +1181,10 @@ class Machine:
         if self.survey.candidate is None:
             raise RuntimeError(self.survey.error or "Сначала закончите измерения")
         self._working_pose()
+        if getattr(self.survey, "reuse", None):
+            self.survey.require_calibration()
+            if not np.array_equal(self.survey.tip, SM.tip_flange()):
+                raise RuntimeError("Вылет инструмента изменился. Начните новый скан")
         if self.zero[2] != 0 and reset_z != 1:
             raise RuntimeError("Подтвердите ноль Z по карте. Ноль XY останется прежним")
         self.zero = [*self.zero[:2], 0.]
@@ -1195,6 +1257,8 @@ class Machine:
 
     def _scan_tick(self):
         pose, cancel, result = self.scanning
+        if getattr(self.survey, "reuse", None) and self.survey.reuse.get("pending"):
+            return self._reuse_tick(pose, cancel, result)
         try:
             C.require_orientation(self.pose, pose[3:6])
             if (self.stop_requested() or not self.arm.is_motion_done() or
@@ -1684,7 +1748,7 @@ class Machine:
         if self._walk_ovr:
             self._walk_ovr = False
             self._ovr_pending = self._speed_pct     # применится, когда рука встанет (как после потока)
-        if not self.scanning and not (self.guide and isinstance(self.guide, SM.ScanGuide)):
+        if not self.scanning and not self.guiding:
             from rawshan.processes.milling import surface_camera
             if surface_camera.session_open() or surface_camera._session["keep"]:
                 surface_camera.session_end()
@@ -1752,6 +1816,9 @@ class Machine:
             self.scanning = None
             self.surface_rev += 1
             self.surface_notice = "Съёмка отменена"
+            if getattr(self.survey, "reuse", None) and self.survey.reuse.get("pending"):
+                self.survey.reuse = None
+                self.surface_notice = "Пересчёт отменён. Карта не применена"
         if isinstance(self.survey, SM.ScanSurvey) and self.survey.extension_pending is not None:
             self.survey.abort_scan("Расширение отменено. Исходная UCS сохранена")
             self.surface_rev += 1

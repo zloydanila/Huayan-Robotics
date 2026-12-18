@@ -1,5 +1,6 @@
 """Расширение UCS после примерки. Виртуальная стена, контроллер и Ferret."""
 from copy import deepcopy
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -10,16 +11,24 @@ from test_milling_scan_placement import place
 from rawshan.processes.milling import surface_camera, ucs as U
 
 
-class FlatShot(fixture.FakeShot):
-    def _project(self, u, v, d):
-        xyz = super()._project(u, v, d)
-        xyz[:, 2] = 0.
-        return xyz
+def camera_calibration():
+    # Камера на 100 мм позади фланца, оптическая ось совпадает с осью фрезы.
+    he = np.eye(4)
+    he[2, 3] = -100.
+    return he, np.eye(4)
+
+
+def flat_shot(ucs, pose, width=60, height=80):
+    """Фланец на +150 мм, плоскость на глубине 250 мм, один пиксель на мм.
+    На стене горизонталь сенсора направлена вдоль −Y детали, поле 80×60 мм.
+    """
+    intr = SimpleNamespace(width=width, height=height, fx=250., fy=250., cx=width/2, cy=height/2)
+    transform = surface_camera.transform_for(ucs, pose, camera_calibration())
+    return surface_camera.Shot(np.full((height, width), 250., np.float32), intr, transform, b"")
 
 
 def capture(ucs, pose, cancel):
-    x, y, _ = U.to_ucs(ucs, pose[:3])
-    return FlatShot(x, y)
+    return flat_shot(ucs, pose)
 
 
 class ExtensionTest(unittest.TestCase):
@@ -27,7 +36,7 @@ class ExtensionTest(unittest.TestCase):
         self.t = t = fixture.ScanTest()
         self.addCleanup(t.doCleanups)
         t.setUp()
-        self.enterContext(patch("rawshan.calib.to_base.calibration", return_value=np.eye(4)))
+        self.enterContext(patch("rawshan.calib.to_base.calibration", return_value=camera_calibration()))
         self.capture = self.enterContext(patch.object(surface_camera, "capture", side_effect=capture))
         self.m = m = t.m
         t.go_start()
@@ -36,12 +45,12 @@ class ExtensionTest(unittest.TestCase):
         m.ucs_save("original")
         self.before = deepcopy(self.coordinates())
         self.s = s = m.survey
-        s.camera_calibration = np.eye(4)
-        s.start_pose = list(m._scan_pose())
-        s.return_pose = s.start_pose[:]
-        s.poses = [s.start_pose[:], s.start_pose[:]]
-        s.shots = [FlatShot(50, 40), FlatShot(50, 40)]
-        s.fp = (np.array([10., 10.]), np.array([90., 70.]))
+        # В тестах отдельных отказов place() подставляет заданные матрицы высот.
+        # Для переноса всегда остаются исходные кадры с действительной геометрией.
+        pose = list(m._scan_pose())
+        for _ in range(2):
+            s.add_shot(flat_shot(s.ucs, pose), pose)
+        s.return_pose = pose
 
     def coordinates(self):
         m = self.m
@@ -108,6 +117,7 @@ class ExtensionTest(unittest.TestCase):
         rev = m.surface_rev
         m.check, m.resume_at, m._confirm = dict(digest=s.digest), 9, object()
         t.cmd("expand", x=0., y=10.)
+        self.assertTrue(t.t.ticks(lambda: m.scanning is None, 10))
         self.assertEqual(t.arm.moves, moves)
         self.assertEqual(m.points[:2], self.before["points"][:2])
         self.assertEqual(m.point_poses[:2], self.before["poses"][:2])
@@ -124,7 +134,14 @@ class ExtensionTest(unittest.TestCase):
         self.assertAlmostEqual(corners[2][2], 0., delta=.001)
         np.testing.assert_allclose(m.twist.p4, corners[3], atol=1e-6)
         self.assertEqual(m.surface_method, "scan")
-        self.assertEqual(m.survey.views, 0)
+        self.assertEqual(m.survey.views, s.views)
+        self.assertEqual(m.survey.reuse["frames"], s.views)
+        self.assertEqual(self.capture.call_count, len(extra))
+        for shot, pose in zip(m.survey.shots, s.poses):
+            transform = surface_camera.transform_for(m.ucs, pose, camera_calibration())
+            np.testing.assert_allclose(shot.R, transform[:3, :3], atol=1e-10)
+            np.testing.assert_allclose(shot.t, transform[:3, 3], atol=1e-10)
+        self.assertFalse(np.allclose(m.survey.shots[0].R, s.shots[0].R))
         self.assertIsNone(m.survey.grid)
         self.assertIsNone(m.survey.candidate)
         self.assertEqual((m.check, m.resume_at, m._confirm), (None, None, None))
@@ -139,6 +156,7 @@ class ExtensionTest(unittest.TestCase):
         self.assertEqual({p["n"] for p in self.stage("touch")["targets"]}, {2, 4})
         self.touches()
         t.cmd("expand", x=10., y=0.)
+        self.assertTrue(t.t.ticks(lambda: self.m.scanning is None, 10))
         self.capture.assert_not_called()
         for i in (0, 2):
             self.assertEqual(self.m.points[i], self.before["points"][i])
@@ -175,7 +193,9 @@ class ExtensionTest(unittest.TestCase):
         for x, y in ((1., 10.), (0., 9.), (False, 10.)):
             with self.assertRaises(RuntimeError):
                 t.cmd("expand", x=x, y=y)
-        with patch("rawshan.calib.to_base.calibration", return_value=np.eye(4) * 2):
+        changed = camera_calibration()
+        changed[0][0, 3] += .2
+        with patch("rawshan.calib.to_base.calibration", return_value=changed):
             with self.assertRaises(RuntimeError):
                 t.cmd("expand", x=0., y=10.)
         self.assertEqual(self.coordinates(), self.before)
@@ -198,13 +218,14 @@ class ExtensionTest(unittest.TestCase):
         t = self.t
         place(self.s, lambda x, y: y <= 0, wide=True, omit=lambda x, y: y > 90)
 
-        class Edge(FlatShot):
-            def _project(self, u, v, d):
-                xyz = super()._project(u, v, d)
-                xyz[xyz[:, 1] > 92, 2] = -9.
-                return xyz
+        def edge(ucs, pose, cancel):
+            shot = flat_shot(ucs, pose)
+            v, u = np.indices(shot.depth.shape)
+            xyz = shot._project(u, v, shot.depth)
+            shot.depth[xyz[..., 1] > 92] += 9.
+            return shot
 
-        self.capture.side_effect = lambda ucs, pose, cancel: Edge(*U.to_ucs(ucs, pose[:3])[:2])
+        self.capture.side_effect = edge
         self.begin()
         t.pump_guide()
         self.assertTrue(self.capture.called)
@@ -259,11 +280,17 @@ class ExtensionTest(unittest.TestCase):
         self.assertEqual({q["n"] for q in self.stage("touch")["targets"]}, {2, 3, 4})
         self.touches()
         t.cmd("expand", x=5., y=10.)
+        self.assertTrue(t.t.ticks(lambda: m.scanning is None, 10))
         self.assertEqual(m.points[0], self.before["points"][0])
         self.assertEqual(m.zero, self.before["zero"])
         np.testing.assert_allclose(m.twist.p4, (108., 93., 0.), atol=1e-6)
         self.assertFalse(m.survey.outside_ucs)
-        self.assertEqual(m.survey.views, 0)
+        self.assertEqual(m.survey.views, s.views)
+        self.assertEqual(m.survey.reuse["frames"], s.views)
+        self.assertEqual(m.survey.reuse["added"], 0)
+        self.assertEqual(m.survey.reuse["reason"], "")
+        self.assertEqual(self.capture.call_count, s.views)
+        self.assertIsNotNone(m.survey.candidate, m.survey.error)
         self.assertIsNone(m.survey.grid)
 
     def test_stop_after_final_retract_invalidates_pending_confirmation(self):

@@ -27,7 +27,7 @@ from rawshan.core.paths import DATA_DIR, calib_file
 from rawshan.motion.arm_route import route_check
 from rawshan.processes.milling import check as C, ucs as U
 from rawshan.processes.milling import guided as G, scan_quality as Q, scan_placement as placement
-from rawshan.processes.milling import scan_extension
+from rawshan.processes.milling import scan_extension, scan_reuse
 from rawshan.processes.milling.guided import Guide, legs
 from rawshan.processes.milling.surface import Grid
 
@@ -522,6 +522,9 @@ class ScanSurvey:
         self.outside_ucs = False
         self.extension_rounds = 0
         self.extension_pending = None
+        self.reuse = self.reuse_dock = None
+        self.reuse_clearance = 20.
+        self.flat_id = scan_reuse.flat_id(FLAT_FILE)
         self.previous_weak = None
         self.verification = self._verify_block = None
         self.conflicts = np.zeros_like(self.band)
@@ -561,12 +564,27 @@ class ScanSurvey:
         if self.grid is not None or self.candidate is not None:
             raise RuntimeError("Карта уже посчитана. Для нового скана нажмите «Начать заново»")
         from rawshan.calib.to_base import calibration
-        first = not self.shots
-        if first:
+        if not self.shots:
+            self.reuse = None
             self.camera_calibration = calibration()
-        elif not np.array_equal(self.camera_calibration, calibration()):
-            raise RuntimeError("Привязка камеры изменилась. Начните новый скан")
-        if first:
+        if self.reuse and shot.blocked:
+            raise RuntimeError(shot.blocked)
+        self.require_calibration()
+        self.project_shot(shot, pose)
+        if self.reuse:
+            self.reuse["added"] += 1
+        self._save(shot, pose)
+        self._merge()
+
+    def require_calibration(self):
+        from rawshan.calib.to_base import calibration
+        if (not np.array_equal(self.camera_calibration, calibration())
+                or self.flat_id != scan_reuse.flat_id(FLAT_FILE)):
+            raise RuntimeError("Привязка камеры или поправка глубины изменилась. Начните новый скан")
+
+    def project_shot(self, shot, pose):
+        """Пересчитать узлы по сырым пикселям. Запись и сшивка выполняются вызывающей стороной."""
+        if not self.shots:
             good = float(np.count_nonzero(shot.depth)) / shot.depth.size
             fp = footprint(shot)
             if shot.blocked or fp is None or good < MIN_DEPTH:
@@ -584,20 +602,29 @@ class ScanSurvey:
         # Одна проекция на снимок. В модель Z, план и сшивку идёт прежнее окно.
         wide = (np.full((len(self._wide_y), len(self._wide_x)), np.nan) if shot.blocked else
                 sample_heights(shot, self._wide_x, self._wide_y, self.offset))
-        self._wide.append(wide)
         pad = placement.PAD
         H = wide[pad:-pad, pad:-pad]
+        if self.reuse and not np.isfinite(H).any():
+            raise RuntimeError("В дополнительном кадре нет измерений на карте")
+        self._wide.append(wide)
         self.shots.append(shot)
         self.poses.append(list(pose))
         self.H.append(H)
-        self._save(shot, pose)
-        self._merge()
 
     def _save(self, shot, pose):
         try:
             if self.folder is None:
                 self.folder = os.path.join(OUT, time.strftime("%Y%m%d_%H%M%S") + "_mill")
-                os.makedirs(self.folder, exist_ok=True)
+                if self.reuse:
+                    # Оставляем исходные кадры на месте в их собственной UCS.
+                    import tempfile
+                    os.makedirs(OUT, exist_ok=True)
+                    self.folder = tempfile.mkdtemp(prefix=os.path.basename(self.folder) + "_reuse_", dir=OUT)
+                    with open(os.path.join(self.folder, "reuse.json"), "w", encoding="utf-8") as f:
+                        json.dump(dict(source=self.reuse["source"], frames=self.reuse["original"],
+                                       ucs=self.ucs, zero=self.zero, digest=self.digest), f)
+                else:
+                    os.makedirs(self.folder, exist_ok=True)
             d = os.path.join(self.folder, f"shot_{len(self.shots) - 1:02d}")
             os.makedirs(d, exist_ok=True)
             np.savez_compressed(os.path.join(d, "depth.npz"), depth=np.round(shot.depth * 20).astype(np.uint16))
@@ -740,14 +767,13 @@ class ScanSurvey:
 
     def require_return(self, m, pose, *, expected=None):
         """Повтор и смена XY относятся только к текущей серии после возврата."""
-        from rawshan.calib.to_base import calibration
         if (self.return_pose is None or self.views != len(self.H) or self.views < 2 or
                 len(self.poses) != self.views or self._verify_block):
             raise RuntimeError("Нет завершённого скана после возврата")
         if (not np.array_equal(self.ucs, m.ucs) or not np.array_equal(self.cut_rpy, m.fixed_rpy)
-                or not np.array_equal(self.zero, m.zero) or not np.array_equal(self.tip, tip_flange())
-                or not np.array_equal(self.camera_calibration, calibration())):
+                or not np.array_equal(self.zero, m.zero) or not np.array_equal(self.tip, tip_flange())):
             raise RuntimeError("Настройки UCS, ноль или привязка изменились. Начните новый скан")
+        self.require_calibration()
         if expected is None:
             expected = self.return_pose
         if (math.dist(pose[:3], expected[:3]) > G.POSE_TOL or U.axis_angle_deg(pose, expected) > .1):
@@ -897,6 +923,8 @@ class ScanSurvey:
                 raise RuntimeError(q["edge_error"])
             material = q["material_edge"]
             if material and material["blocked"]:
+                if self.reuse:
+                    raise RuntimeError("В новой UCS рез попал на фон или кромку. Проверьте деталь и привязку камеры")
                 try:
                     q["placement"] = self._placement(dz)
                 except RuntimeError as err:
@@ -913,6 +941,8 @@ class ScanSurvey:
             if self.outside_ucs:
                 q["placement"] = self._placement(dz, fixed_delta=(0., 0.))
                 raise RuntimeError("Рез выходит за углы UCS. Скан только для примерки. " + q["placement"]["reason"])
+            if self.reuse:
+                scan_reuse.plan(self)
             share = float(self.conflicts.sum()) / max(1, int(self.band.sum()))
             cluster = conflict_cluster(self.conflicts) if self.conflicts.any() else 0
             if self.conflicts.any() and share <= CONFLICT_SHARE and cluster < CONFLICT_CLUSTER:
@@ -1090,7 +1120,8 @@ class ScanSurvey:
                                                           quality=dict(self.quality, eligible_verify=(
                                                               self.grid is None and self.quality["eligible_verify"])),
                                                           verification=self.verification,
-                                                          outside_ucs=self.outside_ucs, first=self.start_pose is not None))
+                                                          outside_ucs=self.outside_ucs, first=self.start_pose is not None,
+                                                          reuse=dict(self.reuse) if self.reuse else None))
 
 
 def look_point(m, pose):
@@ -1451,6 +1482,7 @@ class ExtensionGuide(ControlGuide):
         measured = tuple(zip(self.corner_ids, self.touches))
         trial = m._expanded_frame(measured)
         s.extension_pending = (measured, tuple(pose))
+        s.reuse_clearance = self.clearance
         s.error = "Новые углы измерены. Сверьте результат и подтвердите расширение UCS."
         ext.update(status="confirm", reason=s.error, tilt_deg=round(trial.tool_to_part_deg, 3),
                    z4_mm=round(trial.twist.z4, 3))
@@ -1475,6 +1507,7 @@ class ScanGuide(Guide):
         if s is None or s.mode != "scan":
             raise RuntimeError("Сначала выберите скан камерой")
         self.rescan = rescan
+        self.reuse = bool(rescan and s.reuse and s.reuse["frames"])
         self.extension = "rescan" if extension else ("survey" if s.outside_ucs else None)
         self.retake = None
         if extension:
@@ -1493,23 +1526,36 @@ class ScanGuide(Guide):
         self.failed = ""
         if self.rescan:
             self._require_rescan(m, pose)
-            if not extension and s.quality["conflict"]:
+            if not extension and not self.reuse and s.quality["conflict"]:
                 self.retake = (s.views, [p["frame"] for p in s.quality["extra"]],
                                s.conflicts.copy(), s.quality["stitch"]["peak_mm"])
             # При автонаклоне возврат предшествующего прохода — в исходную позу,
             # НЕ в наклонённую позу кадра 0. Повторяем только проверенный наклон.
             at = s.start_pose
-            self.auto = U.axis_angle_deg(pose, at) > .05 or math.dist(pose[:3], at[:3]) > .5
-            back = list(U.to_ucs(m.ucs, at[:3]))
-            stops = []
+            # После касаний мы у нового угла, часто всего на +20 мм.
+            # На высоту скана выходим с рабочей ориентацией. Наклон повторяем
+            # только из прежней позы возврата камеры, а не с последнего угла.
+            dock = s.reuse_dock if self.reuse else pose
+            home_xyz = U.to_ucs(m.ucs, pose[:3])
+            dock_xyz = U.to_ucs(m.ucs, dock[:3])
+            self.auto = U.axis_angle_deg(dock, at) > .05 or math.dist(dock[:3], at[:3]) > .5
+            back = U.to_ucs(m.ucs, at[:3])
+            stops = scan_reuse.transfer(home_xyz, dock_xyz, self.clearance) if self.reuse else []
             if self.auto:
-                self.poses[0] = list(at)
+                self.poses[len(stops)] = list(at)
                 stops.append(("tilt", back))
             stops.extend(self._frames(m, at))
             if self.auto:
-                stops.extend([("back", back), ("home", list(U.to_ucs(m.ucs, pose[:3])))])
+                stops.append(("back", back))
+                if self.reuse:
+                    self.poses[len(stops)] = list(dock)
+                    stops.append(("dock", dock_xyz))
+                else:
+                    stops.append(("home", home_xyz))
             else:
-                stops.append(("back", list(U.to_ucs(m.ucs, pose[:3]))))
+                stops.append(("back", dock_xyz))
+            if self.reuse:
+                stops.extend(scan_reuse.transfer(dock_xyz, home_xyz, self.clearance))
         elif s.views:
             if s.views != 1 or s.error or s.return_pose is not None:
                 raise RuntimeError("Используйте досъёмку пропусков или начните новый скан")
@@ -1544,6 +1590,12 @@ class ScanGuide(Guide):
             raise RuntimeError("Нет готового плана досъёмки после возврата")
         s.require_return(m, pose)
         self._require_clearance(m, pose, s.start_pose)
+        if self.reuse:
+            C.require_orientation(pose, s.cut_rpy)
+            C.require_orientation(s.reuse_dock, s.cut_rpy)
+            self._require_clearance(m, s.reuse_dock)
+            if not s.quality["extra"] or len(s.quality["extra"]) > EXTRA_MAX:
+                raise RuntimeError("Нет готового маршрута дозамера после расширения")
 
     @staticmethod
     def _require_clearance(m, *poses):
@@ -1564,6 +1616,8 @@ class ScanGuide(Guide):
                 continue
             good.append((kind, xyz))
             seed = q
+        if self.reuse and bad:
+            raise RuntimeError("Не все дополнительные ракурсы достижимы. Обход отменён")
         if self.extension and bad:
             raise RuntimeError("Часть ракурсов расширения недостижима. Проверьте положение руки")
         if self.retake and bad:
@@ -1584,6 +1638,8 @@ class ScanGuide(Guide):
     def snapshot(self):
         d = super().snapshot()
         d.update(scan=True, unreachable=self.unreachable, auto_tilt=self.auto, rescan=self.rescan)
+        if self.reuse:
+            d["reuse"] = True
         if self.extension:
             d["extension"] = self.extension
         return d
@@ -1625,6 +1681,8 @@ class ScanGuide(Guide):
         pose = self._stationary(m)
         if kind == "tilt":
             self._move_pose(m, pose, self.poses[self.index], kind, f"Наклон камеры на {U.axis_angle_deg(self.home, self.poses[self.index]):.0f}°")
+        elif kind == "dock":
+            self._move_pose(m, pose, self.poses[self.index], kind, "Возврат к рабочей ориентации над деталью")
         elif kind == "home":
             self._move_pose(m, pose, self.home, kind, "Возврат в исходную позу")
         elif kind == "frame0":
@@ -1696,7 +1754,7 @@ class ScanGuide(Guide):
                 s.extension_rounds += 1
                 s.quality.pop("placement", None)
             else:
-                s.previous_weak = None if self.retake else s.quality["weak"]
+                s.previous_weak = None if self.retake else s.quality.get("demand", s.quality["weak"])
                 s.extra_rounds += 1
             s.error, s.return_pose = "", None
             s.quality.update(state="collecting", can_rescan=False, note="", round=s.extra_rounds)
@@ -1726,15 +1784,20 @@ class ScanGuide(Guide):
             m.surface_notice = s.error
             m.msg("Досъёмка UCS. " + s.error, "warn")
             return
-        if self.retake:
+        if self.reuse or self.retake:
             try:
-                s._replace_views(*self.retake)
+                if self.reuse:
+                    s.require_return(m, s.return_pose, expected=self.home)
+                else:
+                    s._replace_views(*self.retake)
             except RuntimeError as exc:
                 s.abort_scan(f"{exc}. Начните новый скан")
                 m.surface_notice = s.error
                 m.msg("Скан: " + s.error, "warn")
                 return
         s.solve()
+        if self.reuse:
+            m._plan_reuse()
         if s.error:
             m.surface_notice = s.error
             m.msg("Скан: " + s.error, "warn")
@@ -1755,7 +1818,7 @@ class ScanGuide(Guide):
             raise RuntimeError("Истекло время этапа обхода")
 
     def tick(self, m):
-        if self.phase == "moving" and self.kind in ("tilt", "home", "turn"):
+        if self.phase == "moving" and self.kind in ("tilt", "home", "turn", "dock"):
             self._basic(m)
             if time.monotonic() - self.sent < G.SETTLE or not m.arm.is_motion_done():
                 return

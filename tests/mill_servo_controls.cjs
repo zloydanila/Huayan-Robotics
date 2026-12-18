@@ -27,7 +27,7 @@ nodes["sf-canvas"].getContext = () => canvas;
 const document = {getElementById:id => nodes[id], querySelectorAll:() => [], querySelector:() => ({}),
   addEventListener(name,fn) { if (name === "click") clickHandler = fn; },
   createElement:() => ({}), head:{appendChild:noop}, body:{classList:{toggle:noop}}};
-const window = {addEventListener:noop, crypto:{getRandomValues:a => a}, MillPrep:() => ({render:noop,quality:noop,outline:noop,canStartExtension:()=>true}),
+const window = {addEventListener:noop, crypto:{getRandomValues:a => a}, MillPrep:() => ({render:noop,quality:noop,outline:noop,canStartExtension:()=>true,canStartReuse:p=>!!p.scan.quality.can_rescan}),
   confirm(text) { prompts.push(text); return allow; }};
 let poll;
 const ctx = {window, document, console, AbortController, setTimeout:fn => fn(), clearTimeout:noop,
@@ -57,7 +57,7 @@ async function click(id) {
   await poll();
   assert.equal(calc.value, "standard");
   assert.equal(nodes["build-warning"].hidden, false);
-  m.build = {version:"S18.3",revision:"edcb2478",servo_stride:10};
+  m.build = {version:"S18.4",revision:"edcb2478",servo_stride:10};
   m.check.timing = {ik_calls:48,ik_s:1,model:{verified:48,calls:480,full:false}};
   await poll();
   assert.equal(nodes["build-warning"].hidden, true);
@@ -149,5 +149,61 @@ async function click(id) {
     assert.equal(starts.length,count+1);
     assert.deepEqual(starts.at(-1),["/mill/api/cmd/surface_extend_start",{rev:777,owner:1}]);
   }
+  const p = m.surface, count = starts.length;
+  delete p.guide;
+  p.rev++;
+  p.scanning = true;
+  p.views = 0;
+  p.scan.reuse = {frames:0,added:0,reason:"",pending:true};
+  await poll();
+  assert.match(nodes["sf-title"].textContent,/Пересчитываю снятые кадры в новой UCS/);
+  assert.match(nodes["sf-info"].textContent,/камера не запускается/);
+  assert.ok(nodes["sf-apply"].hidden && nodes["sf-scan"].hidden);
+  assert.match(nodes["jog-note"].textContent,/Пересчёт кадров/);
+  assert.equal(starts.length,count);
+  p.scanning = false;
+  p.views = 11;
+  p.scan.reuse = {frames:11,added:0,reason:"",clearance:36};
+  const q = p.scan.quality;
+  q.can_rescan = true;
+  q.extra = [{x:2,y:3}];
+  p.guide = {scan:true,rescan:true,reuse:true,clearance:36,start:[0,0,36],active:false,index:0,
+    stops:["lift","across","tilt","frame","dock","lower"].map(k=>[k,[2,3,150]])};
+  await poll();
+  assert.equal(starts.length,count);
+  assert.equal(nodes["walk-start"].disabled,false);
+  assert.match(nodes["sf-title"].textContent,/Досъёмка после расширения/);
+  assert.equal(nodes["sf-reuse-key"].hidden,false);
+  assert.ok(fills.includes("#91d5ff"));
+  assert.match(nodes["walk-list"].innerHTML,/Отход Z\+.*Переход.*Наклон.*Кадр.*Возврат.*Спуск Z/);
+  assert.doesNotMatch(nodes["walk-list"].innerHTML,/undefined/);
+  assert.match(nodes["walk-summary"].textContent,/кадры — 1.*36 мм.*вручную/);
+  assert.match(nodes["walk-start"].textContent,/Запустить досъёмку/);
+  q.can_rescan = false;
+  await poll();
+  assert.ok(nodes["walk-start"].disabled);
+  q.can_rescan = true;
+  await poll();
+  allow = false;
+  nodes["walk-start"].onclick();
+  assert.match(prompts.at(-1),/кадров в плане — 1.*маршрут, высоту.*Шпиндель выключен/is);
+  assert.equal(starts.length,count);
+  allow = true;
+  nodes["walk-start"].onclick();
+  await settle();
+  assert.equal(starts.length,count+1);
+  assert.deepEqual(starts.at(-1),["/mill/api/cmd/surface_start",{rev:778,owner:1}]);
+  delete p.guide;
+  p.views++;
+  p.scan.reuse.added = 1;
+  p.error = "";
+  p.applicable = true;
+  q.can_rescan = false;
+  await poll();
+  assert.ok(!nodes["sf-apply"].hidden);
+  assert.equal(nodes["sf-title"].textContent,"Карта Z пересчитана");
+  assert.ok(nodes["sf-reuse-key"].hidden);
+  assert.ok(nodes["walk-preview"].hidden);
+  assert.equal(starts.length,count+1); // no automatic surface_apply
   console.log("ServoEsJ and scan panel OK");
 })().catch(err => {console.error(err); process.exitCode = 1;});

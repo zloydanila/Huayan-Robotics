@@ -20,7 +20,7 @@
 
 [Карта проекта и README подсистем](docs/README.md) · [Состояние и результаты](docs/status.md)
 
-[Запуск на ПК и три цикла проверки](docs/pc_start.md) · [Расширение UCS по Ferret](docs/milling_rescan.md#расширение-ucs-по-ferret) · [Герб А4 от скана до ServoEsJ в mill-integration](docs/milling_integration.md)
+[Запуск на ПК и три цикла проверки](docs/pc_start.md) · [Пересчёт кадров после расширения UCS](docs/milling_rescan.md#повторное-использование-кадров) · [Расширение UCS по Ferret](docs/milling_rescan.md#расширение-ucs-по-ferret) · [Герб А4 от скана до ServoEsJ в mill-integration](docs/milling_integration.md)
 
 [Подготовка фрезеровки без оборудования](docs/milling_prep.md) · [Оптимизация G-code](docs/milling_optimize.md) · [Распознавание заготовки](docs/milling_stock.md) · [Досъёмка и контроль Z](docs/milling_rescan.md)
 

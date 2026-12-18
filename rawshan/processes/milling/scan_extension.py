@@ -82,7 +82,7 @@ def _required(s, placement, corners, targets):
     return x, y, mask, need
 
 
-def _centers(s, x, y, mask, missing, corners):
+def centers(s, x, y, mask, missing, corners):
     if s.fp is None or getattr(s, "extension_rounds", 0) >= MAX_ROUNDS:
         raise ValueError("Досъёмка недоступна или исчерпаны две попытки. Проверьте привязку и переснимите")
     fp = np.asarray(s.fp, float)
@@ -104,9 +104,8 @@ def _centers(s, x, y, mask, missing, corners):
     left = missing.astype(int) * (1 + (mask == "0").astype(int))
     extra = []
     for _ in range(2):
-        for a, b in Q.cover(x, y, left > 0, known, size, limits, previous, MAX_EXTRA - len(extra)):
-            if np.min(np.linalg.norm(np.asarray(previous) - (a, b), axis=1)) < 3.:
-                continue
+        for a, b in Q.cover(x, y, left > 0, known, size, limits, previous,
+                            MAX_EXTRA - len(extra), distinct=True):
             extra.append(dict(x=a, y=b))
             previous.append((a, b))
             left -= (abs(x-a) <= .45*size[0]) & (abs(y[:, None]-b) <= .45*size[1])
@@ -129,7 +128,7 @@ def propose(s, placement):
         x, y, mask, need = _required(s, placement, corners, targets)
         missing = need & (mask != "1")
         if missing.any():
-            extra = _centers(s, x, y, mask, missing, corners)
+            extra = centers(s, x, y, mask, missing, corners)
             return dict(plan, status="rescan", targets=targets, extra=extra,
                         reason=f"Нужно уточнить {int(missing.sum())} узлов. Дополнительных кадров — {len(extra)}")
         return dict(plan, status="touch", targets=targets,

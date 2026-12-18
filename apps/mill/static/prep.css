@@ -85,6 +85,13 @@
 #sf-extension-details { white-space:pre-line; font-size:14px; }
 #sf-extension-note { font-size:13px; color:#bcd3e6; }
 #sf-fit-apply, #sf-extend, #sf-expand { width:100%; margin-top:6px; white-space:normal; }
+#sf-reuse { margin:8px 0; padding:10px; background:#1b2a39; border:1px solid #476579; border-radius:7px; }
+#sf-reuse-title { font-size:14px; color:#bcd3e6; }
+#sf-reuse-counts { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-top:8px;
+  font-size:12px; color:#bdcede; font-variant-numeric:tabular-nums; }
+#sf-reuse-counts b { display:block; font-size:20px; color:#73f5d2; }
+#sf-reuse-counts #sf-planned { color:#91d5ff; }
+#sf-reuse-reason { margin-top:8px; color:#ffca81; overflow-wrap:anywhere; }
 #sf-quality { margin:12px 0; padding:10px; border:1px solid #617387; border-radius:6px; background:#283545; }
 #sf-coverage { display:block; white-space:pre-line; }
 #sf-quality p { margin:4px 0; }

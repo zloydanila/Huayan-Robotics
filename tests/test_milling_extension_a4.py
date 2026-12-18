@@ -8,19 +8,9 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 import test_milling_scan as fixture
+from test_milling_scan_extension import camera_calibration, flat_shot
 from apps.mill.server import create_app
 from rawshan.processes.milling import check, programs, surface_camera, ucs as U
-
-
-class WideShot(fixture.FakeShot):
-    """Плоская мишень, видимая под фланцем, изображение 240 × 200 мм."""
-    def __init__(self, x, y):
-        super().__init__(x, y)
-        self.depth = np.full((200, 240), 250., np.float32)
-        self.intr.width, self.intr.height, self.intr.cx, self.intr.cy = 240, 200, 120., 100.
-
-    def _project(self, u, v, d):
-        return np.c_[self.cx + u - 120., self.cy + v - 100., np.zeros_like(d)]
 
 
 class ExtensionA4Test(unittest.TestCase):
@@ -43,10 +33,18 @@ class ExtensionA4Test(unittest.TestCase):
         t = fixture.ScanTest()
         self.addCleanup(t.doCleanups)
         t.setUp()
-        self.enterContext(patch("rawshan.calib.to_base.calibration", return_value=np.eye(4)))
+        self.enterContext(patch("rawshan.calib.to_base.calibration", return_value=camera_calibration()))
+
         def shoot(ucs, pose, cancel):
-            return WideShot(*U.to_ucs(ucs, pose[:3])[:2])
-        self.enterContext(patch.object(surface_camera, "capture", side_effect=shoot))
+            shot = flat_shot(ucs, pose, width=240, height=200)
+            # Два независимых ориентира обнаружат плоскую или зеркальную карту.
+            v, u = np.indices(shot.depth.shape)
+            x, y, _ = np.moveaxis(shot._project(u, v, shot.depth), -1, 0)
+            for a, b, dz in ((65., 95., .4), (140., 205., -.3)):
+                shot.depth -= dz * np.exp(-((x-a)**2 + (y-b)**2) / 400.)
+            return shot
+
+        capture = self.enterContext(patch.object(surface_camera, "capture", side_effect=shoot))
         m = t.m
         for n, xy in enumerate([(0, 0), (208, 0), (0, 230), (208, 230)], 1):
             t.t.touch(n, [50 + xy[0], xy[1], 0])
@@ -62,20 +60,16 @@ class ExtensionA4Test(unittest.TestCase):
         t.cmd("mode", mode="scan")
         self.assertTrue(m.survey.outside_ucs)
 
-        def scan(extended):
-            t.arm.p[:] = (*U.from_ucs(m.ucs, [104, 147, 150]), *m.fixed_rpy)
-            m.tick()
-            t.cmd("scan")
-            self.assertTrue(t.t.ticks(lambda: m.scanning is None, 3))
-            t.cmd("plan", clearance=20)
-            if extended:
-                self.assertEqual(m.guide.snapshot()["extension"], "survey")
-                with self.assertRaises(RuntimeError):
-                    t.cmd("start", owner=t.owner)
-            t.cmd("extend_start" if extended else "start", owner=t.owner)
-            t.pump_guide()
-
-        scan(True)
+        t.arm.p[:] = (*U.from_ucs(m.ucs, [104, 147, 150]), *m.fixed_rpy)
+        m.tick()
+        t.cmd("scan")
+        self.assertTrue(t.t.ticks(lambda: m.scanning is None, 3))
+        t.cmd("plan", clearance=20)
+        self.assertEqual(m.guide.snapshot()["extension"], "survey")
+        with self.assertRaises(RuntimeError):
+            t.cmd("start", owner=t.owner)
+        t.cmd("extend_start", owner=t.owner)
+        t.pump_guide()
         s = m.survey
         self.assertIsNone(s.candidate)
         self.assertEqual(s.quality["placement"]["delta"], [0., 0.])
@@ -101,16 +95,37 @@ class ExtensionA4Test(unittest.TestCase):
         self.assertEqual(m.points, before)
         self.assertEqual(ext["status"], "confirm", t.t.last())
         json.dumps(s.snapshot(), allow_nan=False)
+        frames, moves = capture.call_count, list(t.arm.moves)
+        self.assertEqual(frames, s.views)
+        old_files = {p: p.stat().st_mtime_ns for p in Path(s.folder).rglob("*") if p.is_file()}
+        self.assertEqual(sum(f.name == "depth.npz" for f in old_files), frames)
         t.cmd("expand", x=0, y=0)
+        self.assertTrue(t.t.ticks(lambda: m.scanning is None, 10))
         self.assertFalse(m.survey.outside_ucs)
         self.assertEqual(m.points[:2], before[:2])
         self.assertEqual(m.points[2:], [[50., 295., 0.], [258., 295., 0.]])
         self.assertEqual(m.zero, [0., 0., 0.])
         m._check_cut_area(m._parse()[0])
-        self.assertEqual(m.survey.views, 0)
-        scan(False)
+        self.assertEqual(capture.call_count, frames)
+        self.assertEqual(t.arm.moves, moves)
+        self.assertEqual({p: p.stat().st_mtime_ns for p in old_files}, old_files)
+        self.assertIsNone(m.guide)
+        self.assertEqual(m.survey.views, frames)
+        reused = m.survey.reuse
+        self.assertEqual(reused["frames"], frames)
+        self.assertEqual(reused["added"], 0)
+        self.assertEqual(reused["reason"], "")
+        self.assertEqual(reused["original"], list(range(frames)))
+        self.assertEqual(reused["source"], s.quality["scan_id"])
+        self.assertEqual(m.survey.snapshot()["scan"]["reuse"], m.survey.reuse)
         self.assertIsNotNone(m.survey.candidate, m.survey.error)
+        self.assertEqual(m.survey.quality["measured"], m.survey.quality["path_nodes"])
+        self.assertEqual(m.survey.quality["conflict"], 0)
+        self.assertAlmostEqual(m.survey.candidate(65., 95.), .4, delta=.02)
+        self.assertAlmostEqual(m.survey.candidate(140., 205.), -.3, delta=.02)
         self.assertIsNone(m.survey.grid)
+        with self.assertRaisesRegex(RuntimeError, "карту Z"):
+            m.start_check()
         t.cmd("apply")
         self.assertIsNotNone(m.survey.grid)
         self.assertIsNone(m.check)

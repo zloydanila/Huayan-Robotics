@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rawshan · Фрезеровщик</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/mill/static/mill.css?v=s18-3">
-<link rel="stylesheet" href="/mill/static/prep.css?v=s18-3">
+<link rel="stylesheet" href="/mill/static/mill.css?v=s18-4">
+<link rel="stylesheet" href="/mill/static/prep.css?v=s18-4">
 </head>
 <body class="rs-ui">
 
@@ -301,6 +301,7 @@
                 <canvas id="sf-canvas" width="720" height="440" aria-label="Высота в осях детали"></canvas>
                 <div class="sf-scale"><span id="sf-low"></span><i></i><span id="sf-high"></span></div>
                 <div id="sf-edge-key" class="rs-muted" hidden>Фиолетовый — ниже плоскости · жёлтый — у кромки · красный и розовый — эти узлы нужны для расчёта Z</div>
+                <div id="sf-reuse-key" class="rs-muted" hidden>К1, К2… — центры дополнительных кадров. В таблице — позиции фланца.</div>
                 <div id="sf-readout" class="rs-muted">Высоты от плоскости UCS в мм · серый — нет данных</div>
               </div>
               <div id="walk-list" hidden></div>
@@ -314,6 +315,15 @@
                   <button class="rs-b" id="walk-calc">Рассчитать обход</button></div>
                 <div class="rs-muted">Расчёт без движения. Перед запуском сверьте позиции в таблице.</div>
               </div>
+              <section id="sf-reuse" hidden aria-labelledby="sf-reuse-title">
+                <strong id="sf-reuse-title">Кадры Ferret после расширения UCS</strong>
+                <div id="sf-reuse-counts">
+                  <span>Перенесено<b id="sf-reused"></b></span>
+                  <span>Доснято<b id="sf-added"></b></span>
+                  <span>В плане<b id="sf-planned"></b></span>
+                </div>
+                <div id="sf-reuse-reason" role="status" hidden></div>
+              </section>
               <div id="sf-info"></div>
               <section id="sf-fit" hidden aria-labelledby="sf-fit-title">
                 <strong id="sf-fit-title"></strong>
@@ -501,7 +511,7 @@
 </div>
 
 <iframe title="Снятие материала в 3D" id="material-frame" hidden style="position:fixed;inset:auto 0 0;width:100%;border:0;z-index:8;height:calc(100% - 54px)"></iframe>
-<script src="/mill/static/prep.js?v=s18-3"></script>
-<script src="/mill/static/mill.js?v=s18-3"></script>
+<script src="/mill/static/prep.js?v=s18-4"></script>
+<script src="/mill/static/mill.js?v=s18-4"></script>
 </body>
 </html>

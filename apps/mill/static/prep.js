@@ -288,7 +288,8 @@ window.MillPrep = function (actions) {
     if (!ext || ext.status !== g.extension) return false;
     if (ext.status === "rescan") return g.scan && g.rescan &&
       g.stops.filter(t=>t[0]==="frame").length === ext.extra.length;
-    return ext.status === "touch" && g.control && g.clearance === 20 && Array.isArray(g.corner_ids) &&
+    return ext.status === "touch" && g.control && Number.isFinite(g.clearance) &&
+      g.clearance >= 20 && g.clearance <= 80 && Array.isArray(g.corner_ids) &&
       g.stops.length === ext.targets.length && g.corner_ids.length === g.stops.length &&
       g.corner_ids.every((n,i)=>n===ext.targets[i].n && g.stops[i][0] === "contact" &&
         ext.targets[i].xy.every((v,k)=>v === g.stops[i][1][k]));
@@ -418,10 +419,14 @@ window.MillPrep = function (actions) {
         if (confirm && !window.confirm("Применить расширенные границы UCS?\n"+points+tilt+
             "\nПлоскость может измениться по новым касаниям.\n"+delta+
             "\nНоль программы  "+xy(fit.target)+" · Z остаётся "+fmt(fit.zero[2],3)+" мм.\n"+
-            "Робот не двинется. Снимите новую карту Z и повторите проверку пути.")) return;
+            "Заготовка не сдвинулась, крепления камеры и фрезы не менялись? При изменениях отмените и начните заново.\n"+
+            "Робот не двинется. Система пересчитает кадры в новой UCS и при необходимости предложит досъёмку. "+
+            "Примените проверенную карту Z вручную и повторите проверку пути.")) return;
+        const height = $("walk-height");
+        if (touch && (!height.reportValidity() || !(+height.value >= 20 && +height.value <= 80))) return;
         action.disabled = true;
         if (confirm) send("surface_expand", {rev,x:fit.target[0],y:fit.target[1]});
-        else send("surface_extend", {rev,clearance:20});
+        else send("surface_extend", {rev,clearance:touch ? +height.value : 20});
       };
       return;
     }
@@ -439,7 +444,29 @@ window.MillPrep = function (actions) {
     };
   }
 
+  function canStartReuse(p, zero) {
+    const g = p.guide, scan = p.scan, q = scan && scan.quality;
+    return !!(g && g.reuse && g.rescan && g.scan && !g.extension && !g.active &&
+      scan && scan.reuse && scan.reuse.frames > 0 && !scan.reuse.reason && !scan.reuse.pending &&
+      q && q.can_rescan && Array.isArray(q.extra) && q.extra.length > 0 &&
+      q.extra.every(f=>f && validXY([f.x,f.y])) &&
+      Array.isArray(g.stops) && g.stops.filter(t=>t[0]==="frame").length === q.extra.length &&
+      !p.scanning && !p.ready && !p.applicable && fullPreview(p, zero));
+  }
+
+  function reuseSummary(p) {
+    const reuse = p.scan && p.scan.reuse, g = p.guide;
+    $("sf-reuse").hidden = !reuse || !!reuse.pending;
+    if ($("sf-reuse").hidden) return;
+    note("sf-reused", reuse.frames);
+    note("sf-added", reuse.added);
+    note("sf-planned", g && g.reuse ? g.stops.filter(t=>t[0]==="frame").length : 0);
+    $("sf-reuse-reason").hidden = !reuse.reason;
+    note("sf-reuse-reason", reuse.reason || "");
+  }
+
   function quality(p, free, zero) {
+    reuseSummary(p);
     placement(p, free, zero);
     const scan = p.scan, q = scan && scan.quality, v = scan && scan.verification;
     $("sf-quality").hidden = !q || !p.views || !!(p.guide && p.guide.active);
@@ -461,8 +488,9 @@ window.MillPrep = function (actions) {
       (Number(st.peak_mm.toFixed(3)) <= st.limit_mm ? "чуть больше "+fmt(st.limit_mm,2) : fmt(st.peak_mm,3))+
       " мм при допуске "+fmt(st.limit_mm,2)+
       " мм. Кадры "+worst.frames.join(" и ")+", X "+fmt(worst.x)+" Y "+fmt(worst.y)+" мм");
-    if (q.scan_id) warnings.push("Скан "+q.scan_id);
-    $("sf-rescan").textContent = q.conflict ? "Рассчитать повтор ракурсов" : "Рассчитать досъёмку";
+    if (scan.reuse && scan.reuse.source) warnings.push("Исходный скан "+scan.reuse.source);
+    if (q.scan_id) warnings.push((scan.reuse ? "Досъёмка " : "Скан ")+q.scan_id);
+    $("sf-rescan").textContent = q.conflict && !scan.reuse ? "Рассчитать повтор ракурсов" : "Рассчитать досъёмку";
     if (q.edge_missing) warnings.push("вне опоры у кромки "+q.edge_missing);
     note("sf-quality-note", warnings.join(" · ")+(q.note && q.note !== p.error ? ". "+q.note : "")+
       (q.extra.length ? ". Дополнительных кадров "+q.extra.length : "")+
@@ -543,5 +571,5 @@ window.MillPrep = function (actions) {
     }
     if (!observation && s.offline) note("stock-note","В автономном режиме можно распознать модель А4 и примерить открытый рисунок.");
   }
-  return {render,quality,outline,canStartExtension};
+  return {render,quality,outline,canStartExtension,canStartReuse};
 };

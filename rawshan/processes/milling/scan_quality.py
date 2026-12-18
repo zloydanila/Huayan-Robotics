@@ -174,7 +174,7 @@ def zones(mask, xs, ys, limit=12):
     return out[:limit]
 
 
-def cover(xs, ys, missing, known, size, bounds, previous, limit):
+def cover(xs, ys, missing, known, size, bounds, previous, limit, *, distinct=False):
     """Жадный выбор центров по выигрышу на маске. Предсказание не заменяет измерения."""
     if not missing.any() or limit <= 0:
         return []
@@ -197,6 +197,8 @@ def cover(xs, ys, missing, known, size, bounds, previous, limit):
     old = np.zeros_like(viable)
     for x, y in previous:
         old |= (cx - x)**2 + (cy[:, None] - y)**2 < 9
+    if distinct:
+        viable &= ~old
     here = previous[-1]
     result = []
     for _ in range(limit):
@@ -215,5 +217,7 @@ def cover(xs, ys, missing, known, size, bounds, previous, limit):
         j, i = np.unravel_index(distance.argmin(), distance.shape)
         here = float(cx[i]), float(cy[j])
         result.append(here)
+        if distinct:
+            viable &= (cx - here[0])**2 + (cy[:, None] - here[1])**2 >= 9
         missing[bottom[j, 0]:top[j, 0], left[i]:right[i]] = False
     return result
