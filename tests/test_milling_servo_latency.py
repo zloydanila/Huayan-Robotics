@@ -102,10 +102,22 @@ class ServoLatency(unittest.TestCase):
         self.assertNotIn("20 мс", error["reason"])
 
     def test_10_ms_stops_before_short_approach(self):
-        self.assert_rejected_before_approach(10)
+        # Контроллер в каждой точке (как до 2026-12-18): 10 мс не успевает.
+        with patch.object(servo, "IK_EVERY", 1):
+            self.assert_rejected_before_approach(10)
 
     def test_20_ms_still_too_fast(self):
-        self.assert_rejected_before_approach(20)
+        with patch.object(servo, "IK_EVERY", 1):
+            self.assert_rejected_before_approach(20)
+
+    def test_10_ms_keeps_up_with_sampled_controller_ik(self):
+        """2026-12-18: модель E10-L в каждой точке, контроллер -- раз в IK_EVERY: те же задержки, 10 мс успевает."""
+        counts = self.play(10)
+        self.assertIsNone(self.m.last_servo_error, self.messages[-2:])
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(len(self.arm.starts), 3)
+        self.assertEqual(self.arm.count, sum(counts))
+        self.assertFalse(any("в каждой точке" in t for t in self.messages))
 
     def test_40_ms_keeps_up_through_long_cut(self):
         counts = self.play(40)
@@ -113,3 +125,18 @@ class ServoLatency(unittest.TestCase):
         self.assertEqual(len(self.prompts), 1)
         self.assertEqual(len(self.arm.starts), 3)
         self.assertEqual(self.arm.count, sum(counts))
+
+    def test_jumping_correction_falls_back_to_controller_every_point(self):
+        real = self.arm.inverse_kin
+        n = [0]
+
+        def jumpy(*a, **k):
+            q = real(*a, **k)
+            n[0] += 1
+            if q is None or n[0] < 3:
+                return q
+            return (q[0] + (.1 if n[0] % 2 else 0.), *q[1:])           # поправка скачет на 0,1°
+        self.arm.inverse_kin = jumpy
+        self.play(40)
+        self.assertTrue(any("в каждой точке" in t for t in self.messages), self.messages[-3:])
+

@@ -77,3 +77,32 @@ class Tolerance(unittest.TestCase):
         s.solve()
         self.assertGreaterEqual(s.quality["conflict"], 6)
         self.assertIsNone(s.candidate)
+
+
+class MaterialEdge(unittest.TestCase):
+    def test_edge_found_with_kerb_band(self):
+        xs, ys = np.arange(0, 100.1, 5.), np.arange(0, 80.1, 5.)
+        X, Y = np.meshgrid(xs, ys)
+        Z = 0.002 * X - 0.001 * Y
+        Z[Y < 12] -= 8.0                                               # за краем листа пол на 8 мм ниже
+        off, kerb = SM.material_edge(Z, xs, ys)
+        self.assertTrue(off[Y < 12].all() and not off[Y >= 12].any())
+        self.assertTrue(kerb[(Y >= 12) & (Y < 17)].all())             # 5 мм у кромки
+        self.assertFalse(kerb[Y >= 20].any())
+        flat = 0.002 * X
+        self.assertFalse(SM.material_edge(flat, xs, ys)[0].any())
+
+    def test_edge_beside_the_path_passes_path_over_edge_refused(self):
+        s = survey()
+        for h in s.H:
+            h[:2, :] -= 8.0                                            # обрыв в запасе под нижним краем программы
+        s.solve()
+        self.assertEqual(s.quality["conflict"], 0)
+        self.assertFalse(s.off_path.any())
+        self.assertNotIn("край материала", s.error)
+        s = survey()
+        for h in s.H:
+            h[:SM.EXT + 3, :] -= 8.0                                   # край заходит на рисунок (G1 по Y=0)
+        s.solve()
+        self.assertIsNone(s.candidate)
+        self.assertIn("заходит за край материала", s.error)

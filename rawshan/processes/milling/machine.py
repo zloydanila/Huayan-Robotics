@@ -1766,6 +1766,8 @@ class Machine:
         if not sv.get("k_raw"):
             sv["filter"] = SV.JointFilter()
             sv["last_wire"] = None
+            sv["d_prev"] = None
+            sv["ik_full"] = False
             sv["k_raw"] = 0
             self._working_pose()
             S.verify_target(arm, dict(to=ch["poses"][0], approach="начало участка ServoEsJ"))
@@ -1778,11 +1780,7 @@ class Machine:
         tcp = self._tcp()
         filt = sv["filter"]
         want = min(n, want + filt.half)
-        while sv["k_raw"] < want and time.monotonic() < t_end:
-            if self.stop_requested():
-                return
-            k = sv["k_raw"]
-            q = arm.inverse_kin(tuple(float(v) for v in ch["poses"][k]), sv["seed"], tcp)
+        def accept(k, q, q_nom):
             line = s["cmds"][min(int(ch["cmd"][k]), len(s["cmds"]) - 1)]["line"]
             if q is None:
                 raise RuntimeError(f"поток: точка вне досягаемости руки (строка {line})")
@@ -1807,8 +1805,7 @@ class Machine:
                 j = int(np.argmax(rate / sv["jump"]))
                 raise RuntimeError(f"поток: сустав J{j + 1} -- {rate[j]:.0f} °/с между точками (строка {line}): "
                                    "рядом сингулярность или смена решения -- не еду")
-            q_nom = None
-            if filt.ok:
+            if q_nom is None and filt.ok:
                 try:
                     q_nom = KIN.ik(tuple(float(v) for v in ch["poses"][k]), q, tcp, limits=self.limits)
                 except Exception:                         # noqa: BLE001 -- без фильтра, как раньше
@@ -1819,6 +1816,26 @@ class Machine:
                 self.msg(f"Поток: фильтр углов выключен ({filt.reason}) -- углы контроллера как есть", "warn")
             sv["seed"] = list(q)
             sv["k_raw"] += 1
+            if q_nom is not None and filt.ok:
+                sv["d_prev"] = np.subtract(q, q_nom)
+
+        while sv["k_raw"] < want and time.monotonic() < t_end:
+            if self.stop_requested():
+                return
+            k = sv["k_raw"]
+            block = None
+            if k > 0 and not sv.get("ik_full") and filt.ok and sv.get("d_prev") is not None:
+                block = self._servo_sampled(ch, k, min(n - 1, k + SV.IK_EVERY - 1), tcp, sv)
+                if block is None and not sv.get("ik_full"):
+                    sv["ik_full"] = True
+                    self.msg("Поток: поправка контроллера к модели скачет -- дальше IK контроллера в каждой точке "
+                             "(медленнее)", "warn")
+            if block is not None:
+                for i, (q, q_nom) in enumerate(block):
+                    accept(k + i, q, q_nom)
+                continue
+            q = arm.inverse_kin(tuple(float(v) for v in ch["poses"][k]), sv["seed"], tcp)
+            accept(k, q, None)
         ready = filt.take(final=sv["k_raw"] >= n)
         # Check the final angles at the precision actually sent by servo_esj_points.
         for index, values in enumerate(ready, sv["k_ik"]):
@@ -1833,6 +1850,32 @@ class Machine:
             sv["last_wire"] = wire
         sv["joints"].extend(ready)
         sv["k_ik"] += len(ready)
+
+    def _servo_sampled(self, ch, k0, k1, tcp, sv):
+        """Точки k0..k1: углы -- модель E10-L, поправка контроллера (контроллер минус модель) замерена в k1 и
+        линейно от прежней. 2026-12-18: на Windows IK контроллера ~20 мс -- поток 47 точек/с при нужных 100.
+        -> [(углы, модель)] или None (модель не решила или поправка скачет больше IK_SAMPLE_JUMP_DEG)."""
+        seed = list(sv["seed"])
+        nom = []
+        for k in range(k0, k1 + 1):
+            try:
+                q = KIN.ik(tuple(float(v) for v in ch["poses"][k]), seed, tcp, limits=self.limits)
+            except Exception:                              # noqa: BLE001 -- модель не справилась
+                q = None
+            if q is None:
+                return None
+            nom.append(np.asarray(q, float))
+            seed = list(q)
+        qc = self.arm.inverse_kin(tuple(float(v) for v in ch["poses"][k1]), list(nom[-1] + sv["d_prev"]), tcp)
+        if qc is None or len(qc) != 6 or not np.isfinite(qc).all():
+            return None
+        d0, d1 = np.asarray(sv["d_prev"], float), np.asarray(qc, float) - nom[-1]
+        if np.abs(d1 - d0).max() > SV.IK_SAMPLE_JUMP_DEG:
+            return None
+        m = len(nom)
+        sv["ik_ctrl"] = sv.get("ik_ctrl", 0) + 1
+        return [(tuple(float(v) for v in q + d0 + (d1 - d0) * (i + 1) / m), tuple(float(v) for v in q))
+                for i, q in enumerate(nom)]
 
     def _servo_tick(self, s: dict) -> bool:
         """Поток (servo.py): суставы -- IK контроллера на AHEAD_S вперёд, пачками в ServoEsJ; кусок за куском,

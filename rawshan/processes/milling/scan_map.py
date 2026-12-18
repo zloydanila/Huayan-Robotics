@@ -34,6 +34,8 @@ TIP_FILE = calib_file("milling_camera_tip.json")
 FLAT_FILE = calib_file("ferret_depth_flat.json")   # поправка глубины Ferret по кадру (experiments/milling/ferret_flat.py)
 CONFLICT_SHARE = 0.02      # спорных узлов у реза больше этой доли -- карта не принимается ...
 CONFLICT_CLUSTER = 6       # ... или столько спорных узлов подряд (пятно); одиночные -- медиана кадров
+EDGE_DROP_MM = 3.0         # узел ниже плоскости материала больше чем на столько -- вне материала (край заготовки)
+EDGE_BAND_MM = 5.0         # полоса у кромки: кадры видят ступеньку по-разному -- не спорные, высота -- с материала
 ROBUST_SPREAD = True       # разброс узла без одного самого далёкого кадра (при 3 и больше кадрах)
 OUT = os.path.join(DATA_DIR, "milling", "surface_scan")
 STEP = 5.0                 # шаг карты, мм
@@ -210,6 +212,47 @@ def robust_spread(stack, med):
         second = srt[-2] if len(stack) >= 2 else top
         out = np.where(n >= 3, 2 * second, np.nanmax(stack, axis=0) - np.nanmin(stack, axis=0))
     return np.where(n >= 2, out, 0.0)
+
+
+def _dilate(mask, k):
+    out = mask.copy()
+    for _ in range(k):
+        grown = out.copy()
+        grown[1:, :] |= out[:-1, :]
+        grown[:-1, :] |= out[1:, :]
+        grown[:, 1:] |= out[:, :-1]
+        grown[:, :-1] |= out[:, 1:]
+        out = grown
+    return out
+
+
+def material_edge(Z, xs, ys, drop=EDGE_DROP_MM, band_mm=EDGE_BAND_MM):
+    """Край заготовки на карте (2026-12-18: рисунок у края листа, за краем пол на 8 мм ниже -- кадры видят
+    ступеньку по-разному, карта блокировалась). Плоскость материала -- устойчивая подгонка по узлам; ниже неё
+    больше drop -- вне материала; узлы в пределах band_mm от них -- кромка. -> (вне материала, кромка)."""
+    Z = np.asarray(Z, float)
+    ok = np.isfinite(Z)
+    none = np.zeros_like(ok)
+    if ok.sum() < 10:
+        return none, none
+    X, Y = np.meshgrid(xs, ys)
+    # Начало -- медианный уровень (материала больше, чем пола за краем), а не плоскость по всем узлам:
+    # та наклоняется на ступеньку и край не находится.
+    r = np.where(ok, Z - np.median(Z[ok]), 0.0)
+    use = ok & (np.abs(r) < max(drop / 2, 1.0))
+    for _ in range(4):
+        A = np.c_[np.ones(int(use.sum())), X[use], Y[use]]
+        c = np.linalg.lstsq(A, Z[use], rcond=None)[0]
+        r = np.where(ok, Z - (c[0] + c[1] * X + c[2] * Y), 0.0)
+        new = ok & (np.abs(r) < max(drop / 2, 1.0))
+        if new.sum() < 10 or (new == use).all():
+            break
+        use = new
+    off = ok & (r < -drop)
+    if not off.any():
+        return none, none
+    step = min(abs(xs[1] - xs[0]), abs(ys[1] - ys[0]))
+    return off, _dilate(off, int(math.ceil(band_mm / step))) & ~off
 
 
 def conflict_cluster(mask):
@@ -457,6 +500,7 @@ class ScanSurvey:
         self.previous_weak = None
         self.verification = self._verify_block = None
         self.conflicts = np.zeros_like(self.band)
+        self.off_material = self.kerb = self.off_path = self.kerb_path = np.zeros_like(self.band)
         self.quality = self._progress(self.band & ~self.edge)
         self.start_pose = self.fp = None
         self.grid = self.candidate = self.viewer_grid = None
@@ -552,15 +596,33 @@ class ScanSurvey:
             self.spread = self._crop(robust_spread(stack, Z) if ROBUST_SPREAD else
                                      np.nanmax(stack, axis=0) - np.nanmin(stack, axis=0))
         self.merged = despeckle(Z)
+        off, kerb = material_edge(self.merged, self.xe, self.ye)
+        # Вне материала и у кромки -- без высоты: заполнится со стороны материала (fill), не медианой ступеньки.
+        self.merged = np.where(off | kerb, np.nan, self.merged)
+        self.off_material, self.kerb = self._crop(off), self._crop(kerb)
+        cut = self._path_nodes()
+        self.off_path = cut & self.off_material
+        self.kerb_path = cut & self.kerb
         crop = self._crop(self.merged)
         self.observations = self._crop(np.isfinite(stack).sum(axis=0))
         self.observations[~np.isfinite(crop)] = 0
-        self.holes = self.band & ~self.edge & (self.observations == 0)
-        self.conflicts = self.band & (self.spread > NODE_CONFLICT)
+        self.holes = self.band & ~self.edge & (self.observations == 0) & ~self.off_material & ~self.kerb
+        self.conflicts = self.band & (self.spread > NODE_CONFLICT) & ~self.off_material & ~self.kerb
         self.quality = self._progress(self.holes)
         self.missing = int(np.isnan(crop).sum())
         self.preview = [[round(float(v), 3) if np.isfinite(v) else None for v in row] for row in crop]
         return dz
+
+    def _path_nodes(self):
+        """Узлы карты (без запаса), ближайшие к точкам реза."""
+        mask = np.zeros((len(self.y), len(self.x)), bool)
+        if self.path is None or not len(self.path):
+            return mask
+        dx, dy = self.x[1] - self.x[0], self.y[1] - self.y[0]
+        i = np.clip(np.rint((self.path[:, 0] - self.x[0]) / dx).astype(int), 0, len(self.x) - 1)
+        j = np.clip(np.rint((self.path[:, 1] - self.y[0]) / dy).astype(int), 0, len(self.y) - 1)
+        mask[j, i] = True
+        return mask
 
     def _crop(self, Z):
         return Z[EXT:EXT + len(self.y), EXT:EXT + len(self.x)]
@@ -717,6 +779,15 @@ class ScanSurvey:
                                    "камеры (hand-eye) и что рука стояла неподвижно")
             seam_error = check_overlaps(active, dz, self.pairs)
             report["p90_max_mm"] = seam_error
+            if self.off_path.any():
+                j, i = np.argwhere(self.off_path).mean(axis=0)
+                raise RuntimeError(f"Рисунок заходит за край материала: {int(self.off_path.sum())} узлов траектории "
+                                   f"ниже материала больше чем на {EDGE_DROP_MM:g} мм, около X {self.x[0] + i * (self.x[1] - self.x[0]):.0f}, "
+                                   f"Y {self.y[0] + j * (self.y[1] - self.y[0]):.0f} мм. Сдвиньте ноль рисунка на материал "
+                                   "или выберите «Точный»")
+            if self.kerb_path.any():
+                notes.append(f"У кромки материала {int(self.kerb_path.sum())} узлов траектории: высота взята с "
+                             f"материала (до {EDGE_BAND_MM:g} мм от края). Проверьте там касанием")
             share = float(self.conflicts.sum()) / max(1, int(self.band.sum()))
             cluster = conflict_cluster(self.conflicts) if self.conflicts.any() else 0
             if self.conflicts.any() and share <= CONFLICT_SHARE and cluster < CONFLICT_CLUSTER:
