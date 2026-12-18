@@ -196,17 +196,24 @@ def _preview(depth, ir):
     return jpeg.tobytes()
 
 
+import os
 import threading
 
 REWARM_S = 0.5      # камера уже открыта (скан): только сбросить кадры, снятые на ходу
+# Держать камеру открытой весь скан -- только не на Windows. 2026-12-18: на Windows (WMF UVC) Ferret за минуту
+# непрерывного потока отваливалась («setXu failed», «Device is deactivated»), и остановка потока роняла весь
+# сервер вместе со связью с рукой. Там -- как раньше: открыть, снять, закрыть на каждый кадр.
+# RAWSHAN_FERRET_KEEP=1 / 0 -- принудительно.
+KEEP_OPEN = {"1": True, "0": False}.get(os.environ.get("RAWSHAN_FERRET_KEEP", ""), os.name != "nt")
 _session = dict(keep=False, ctx=None, cam=None)
 _session_lock = threading.Lock()
 
 
 def session_begin():
-    """Скан: камера остаётся открытой между кадрами (открытие + прогрев 3 с -- на первом кадре)."""
+    """Скан: камера остаётся открытой между кадрами (открытие + прогрев 3 с -- на первом кадре). На Windows --
+    нет (KEEP_OPEN)."""
     with _session_lock:
-        _session["keep"] = True
+        _session["keep"] = KEEP_OPEN
 
 
 def session_end():

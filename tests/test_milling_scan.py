@@ -456,3 +456,24 @@ class CameraSessionTest(unittest.TestCase):
             self.assertEqual(len(closed), 1)
             surface_camera.capture(None, None, cancel, raw=True)       # вне скана -- открыл и закрыл
             self.assertEqual((len(opened), len(closed)), (2, 2))
+
+    def test_windows_opens_per_frame(self):
+        opened, closed = [], []
+
+        class Ctx:
+            def __exit__(self, *a):
+                closed.append(1)
+        cam = SimpleNamespace(intrinsics=SimpleNamespace(width=4, height=2, fx=1., fy=1., cx=2., cy=1.))
+        d = np.full((2, 4), 250.0, np.float32)
+        cancel = SimpleNamespace(is_set=lambda: False)
+        with patch.object(surface_camera, "KEEP_OPEN", False), \
+                patch.object(surface_camera, "_open_camera", side_effect=lambda: (opened.append(1), (Ctx(), cam))[1]), \
+                patch.object(surface_camera, "average", return_value=(d, d)), \
+                patch.object(surface_camera, "_preview", return_value=b""), \
+                patch.dict("sys.modules", {"pyorbbecsdk": SimpleNamespace(),
+                                           "rawshan.hw.camera.ferret_camera": SimpleNamespace()}):
+            surface_camera.session_begin()
+            for _ in range(3):
+                surface_camera.capture(None, None, cancel, raw=True)
+            surface_camera.session_end()
+        self.assertEqual((len(opened), len(closed)), (3, 3))     # как до 2026-12-15: кадр -- открыть и закрыть

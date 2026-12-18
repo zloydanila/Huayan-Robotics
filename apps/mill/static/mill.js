@@ -1016,6 +1016,14 @@
     }
   };
   $("setup-review").onclick = function () { setTab(setupDone.size ? "surface" : "mill"); };
+  $("setup-ucs-save").onclick = function () {
+    // Двоеточие в имени UCS нельзя -- время через дефис.
+    var d = new Date(), two = function (v) { return ("0" + v).slice(-2); };
+    var nm = $("setup-ucs-name").value.trim() ||
+      "авто " + two(d.getDate()) + "." + two(d.getMonth() + 1) + " " + two(d.getHours()) + "-" + two(d.getMinutes());
+    send("ucs_save", { ucs: nm });
+    $("setup-ucs-name").value = "";
+  };
 
   function setupDrawing(a, count) {
     var w = a.extent[0], h = a.extent[1], turn = a.turn/90;
@@ -1109,6 +1117,9 @@
     $("setup-start").hidden = active || !match;
     $("setup-start").disabled = !free || !!issue || !match;
     $("setup-review").hidden = !done;
+    $("setup-save-row").hidden = !done;
+    $("setup-ucs-save").disabled = !m.ucs;
+    $("setup-ucs-save").textContent = done && m.ucs_name ? "Сохранено: «" + m.ucs_name + "» · ещё раз" : "Сохранить UCS";
     $("setup-review").textContent = size ? "Проверить карту Z →" : "К проверке пути →";
     $("setup-alert").textContent = p.notice || (!active && !done && issue) || "";
     $("setup-title").textContent = active ? (count === total ? "Завершаю обход" :
