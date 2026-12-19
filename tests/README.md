@@ -1,5 +1,9 @@
 # tests/ — автотесты без робота и камеры
 
+`python -B -m unittest discover -s tests -p 'test_milling_servo_air.py'` проверяет
+[пример ServoEsJ 10 мс](../examples/milling/README.md#servoesj-10-мс-в-воздухе),
+подачу при погружении и совпадение углов в двух режимах расчёта.
+
 Регрессии S18.5 по итогам ревью S18.4 запускаются из корня проекта в окружении Python 3.12.
 
 ```sh
