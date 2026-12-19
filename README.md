@@ -18,7 +18,7 @@
 
 </div>
 
-[Карта проекта и README подсистем](docs/README.md) · [Состояние и результаты](docs/status.md)
+[Проверка фрезеровщика S18.5 на Windows](docs/milling_s185.md) · [Карта проекта и README подсистем](docs/README.md) · [Состояние и результаты](docs/status.md)
 
 [Запуск на ПК и три цикла проверки](docs/pc_start.md) · [Пересчёт кадров после расширения UCS](docs/milling_rescan.md#повторное-использование-кадров) · [Расширение UCS по Ferret](docs/milling_rescan.md#расширение-ucs-по-ferret) · [Герб А4 от скана до ServoEsJ в mill-integration](docs/milling_integration.md)
 

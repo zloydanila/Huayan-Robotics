@@ -49,6 +49,9 @@ def rebuild(blank, source, pose, cancel):
     s.reuse_dock = list(source.return_pose)
     s.return_pose = list(pose)
     original = []
+    # Источники остаются на диске в прежней UCS. Абсолютные пути не идут в snapshot.
+    retained = getattr(source, "trace_reuse", ())
+    audit = []
     for i, (shot, at) in enumerate(zip(source.shots, source.poses)):
         if cancel.is_set():
             raise RuntimeError("Пересчёт отменён")
@@ -57,10 +60,15 @@ def rebuild(blank, source, pose, cancel):
         frame = reproject(shot, at, s.camera_calibration, source.ucs, s.ucs)
         s.project_shot(frame, at)
         original.append(i)
+        folder, index = retained[i][:2] if i < len(retained) else (source.folder, i)
+        transform = np.eye(4)
+        transform[:3, :3], transform[:3, 3] = frame.R, frame.t
+        audit.append((folder, index, transform.tolist()))
     if s.views < 2 or cancel.is_set():
         raise RuntimeError("Недостаточно исходных кадров для переноса")
     s.reuse = dict(frames=s.views, added=0, reason="", source=source.quality.get("scan_id"),
                    original=original, clearance=source.reuse_clearance)
+    s.trace_reuse = tuple(audit)
     s.solve()
     return s
 

@@ -14,7 +14,7 @@ Markdown-файлами рабочей копии. Затем читай тол�
 
 | Задача | С чего начать | Где править |
 |---|---|---|
-| Запуск на ПК и порядок проверки | [Ярлыки и циклы](docs/pc_start.md) | `apps/launch.py`, `apps/launch.cmd`, `apps/launch.sh`, `tests/test_launch.py` |
+| Запуск на ПК и порядок проверки | [Ярлыки и циклы](docs/pc_start.md) · [Приёмка S18.5](docs/milling_s185.md) | `apps/launch.py`, `apps/launch.cmd`, `apps/launch.sh`, `tests/test_launch.py` |
 | Что готово, что проверить дальше | [Состояние и результаты](docs/status.md) | [Журнал решений](PROJECT_LOG.md), искать по теме |
 | Архитектура, данные, новый процесс | [Дерево и правила слоёв](docs/architecture.md) | `rawshan/core/paths.py`, `rawshan/processes/registry.py` |
 | Панель станции, API | [Веб-панель](apps/web/README.md) | `apps/web/`, `rawshan/station/service.py` |

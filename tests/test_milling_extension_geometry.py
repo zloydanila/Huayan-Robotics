@@ -24,6 +24,11 @@ def measured():
     return s, fit
 
 
+def flat_plan(s, fit):
+    grid = fit["grid"]
+    return E.propose(s, fit, np.zeros((len(grid["y"]), len(grid["x"]))))
+
+
 def mark(fit, x, y, code):
     grid = fit["grid"]
     i, j = grid["x"].index(x), grid["y"].index(y)
@@ -39,7 +44,7 @@ class GeometryTest(unittest.TestCase):
             s, fit = measured()
             fit["delta"] = delta
             original = copy.deepcopy((s.corners, fit))
-            out = E.propose(s, fit)
+            out = flat_plan(s, fit)
             self.assertEqual(out["status"], "touch")
             self.assertEqual([t["n"] for t in out["targets"]], ids)
             self.assertTrue(all(set(t) == {"n", "xy"} and len(t["xy"]) == 2 for t in out["targets"]))
@@ -51,7 +56,7 @@ class GeometryTest(unittest.TestCase):
         s, fit = measured()
         s.corners[2][1] = s.corners[3][1] = 65.
         fit["delta"] = [0., 0.]
-        out = E.propose(s, fit)
+        out = flat_plan(s, fit)
         self.assertEqual(out["status"], "touch")
         self.assertEqual(out["targets"][0], dict(n=4, xy=[100., 83.]))
 
@@ -68,26 +73,26 @@ class GeometryTest(unittest.TestCase):
         for change in ([-5, 10], [10, -5], [0, 0], [100, 0], [0, 60], [0, 1.5]):
             s, fit = measured()
             fit["delta"] = change
-            out = E.propose(s, fit)
+            out = flat_plan(s, fit)
             self.assertEqual((out["status"], out["targets"], out["extra"]), ("blocked", [], []))
         for bad in (None, [5, 80, 0], [float("inf"), 80, 0]):
             s, fit = measured()
             s.corners[3] = bad
-            self.assertEqual(E.propose(s, fit)["status"], "blocked")
+            self.assertEqual(flat_plan(s, fit)["status"], "blocked")
 
     def test_edges_in_added_strip_cut_or_near_contacts_forbid_touch(self):
         for x,y in ((50,85), (100,30), (-5,95)):
             for code in ("2","3"):
                 s, fit = measured()
                 mark(fit, x, y, code)
-                self.assertEqual(E.propose(s, fit)["status"], "blocked")
+                self.assertEqual(flat_plan(s, fit)["status"], "blocked")
 
     def test_empty_needs_two_distinct_views_weak_needs_one(self):
         for code, count in (("0",2), ("4",1)):
             s, fit = measured()
             mark(fit, 50, 85, code)
             s.poses = [[50,85,150,0,0,0]]
-            out = E.propose(s, fit)
+            out = flat_plan(s, fit)
             self.assertEqual(out["status"], "rescan")
             self.assertEqual(len(out["extra"]), count)
             seen = np.array([[t["x"], t["y"]] for t in out["extra"]])
@@ -107,4 +112,4 @@ class GeometryTest(unittest.TestCase):
                 s.fp[1] = s.fp[0] + 1
             else:
                 fit["grid"]["mask"] = [row.replace("1", "4") for row in fit["grid"]["mask"]]
-            self.assertEqual(E.propose(s, fit)["status"], "blocked")
+            self.assertEqual(flat_plan(s, fit)["status"], "blocked")

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rawshan · 3D-симулятор фрезеровки</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="material.css?v=4">
+<link rel="stylesheet" href="material.css?v=5">
 </head>
 <body>
 <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute"><defs>
@@ -46,8 +46,10 @@
     <div id="joints" title="Углы выбранной модельной ветви. Для проверки пределов используйте проверку пути." aria-label="Углы модели в градусах"></div>
    </div>
    <div id="viewport">
-    <div id="scene"></div>
-    <div id="tipMark" hidden></div>
+    <div class="stockStage">
+      <div id="scene"></div>
+      <div id="tipMark" hidden></div>
+    </div>
     <div class="sceneHead">
      <div class="views group">
       <button id="oblique" class="selected"><svg><use href="#i-cube"/></svg>3D</button>

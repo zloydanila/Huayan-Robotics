@@ -2,6 +2,7 @@
 import numpy as np
 
 from rawshan.processes.milling import scan_quality as Q, ucs as U
+from rawshan.processes.milling.surface import MAX_Z
 
 
 MARGIN = 3.0          # запас за габаритом рисунка, как у автоматической UCS
@@ -114,7 +115,14 @@ def centers(s, x, y, mask, missing, corners):
     raise ValueError("Не удалось закрыть всю область с перекрытием за восемь кадров. Измените исходную позу")
 
 
-def propose(s, placement):
+def check_approach_heights(heights):
+    """Проверка относительно действующей UCS до коррекции по касаниям."""
+    if np.any(np.abs(heights) > MAX_Z):
+        raise ValueError(f"До подгонки к касаниям перепад от UCS больше {MAX_Z:g} мм. "
+                         "Автоподвод запрещён. Проверьте деталь и привязку камеры")
+
+
+def propose(s, placement, heights):
     """Результат не меняет ни контур, ни ноль. Окончательные границы требуют касаний."""
     plan = dict(status="blocked", reason="", targets=[], extra=[], bounds=[])
     if not placement or placement.get("status") != "preview" or placement.get("inside_ucs") is not False:
@@ -126,6 +134,13 @@ def propose(s, placement):
         plan["bounds"] = box.ravel().tolist()
         corners, targets = extend_corners(s.corners, plan["bounds"])
         x, y, mask, need = _required(s, placement, corners, targets)
+        # Маска качества описывает согласие кадров. Даже два согласованных
+        # наблюдения могут оказаться выше остановки перед касанием.
+        z = np.asarray(heights, float)
+        if z.shape != need.shape or not np.isfinite(z[need & (mask == "1")]).all():
+            raise ValueError("Нет надёжных высот для автоматического подвода")
+        inside = Q.interior(corners, *np.meshgrid(x, y), -1e-6)
+        check_approach_heights(z[need | (inside & (z > 0))])
         missing = need & (mask != "1")
         if missing.any():
             extra = centers(s, x, y, mask, missing, corners)

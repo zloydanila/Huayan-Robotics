@@ -18,6 +18,7 @@
 import json
 import math
 import os
+import tempfile
 import time
 import warnings
 
@@ -524,6 +525,9 @@ class ScanSurvey:
         self.extension_pending = None
         self.reuse = self.reuse_dock = None
         self.reuse_clearance = 20.
+        # Привязка участвует уже в расчёте позы наклона до кадра 0.
+        from rawshan.calib.to_base import calibration
+        self.camera_calibration = calibration()
         self.flat_id = scan_reuse.flat_id(FLAT_FILE)
         self.previous_weak = None
         self.verification = self._verify_block = None
@@ -563,10 +567,8 @@ class ScanSurvey:
     def add_shot(self, shot, pose):
         if self.grid is not None or self.candidate is not None:
             raise RuntimeError("Карта уже посчитана. Для нового скана нажмите «Начать заново»")
-        from rawshan.calib.to_base import calibration
         if not self.shots:
             self.reuse = None
-            self.camera_calibration = calibration()
         if self.reuse and shot.blocked:
             raise RuntimeError(shot.blocked)
         self.require_calibration()
@@ -581,6 +583,12 @@ class ScanSurvey:
         if (not np.array_equal(self.camera_calibration, calibration())
                 or self.flat_id != scan_reuse.flat_id(FLAT_FILE)):
             raise RuntimeError("Привязка камеры или поправка глубины изменилась. Начните новый скан")
+
+    def require_setup(self):
+        """Привязки могут измениться между съёмкой, применением и запуском."""
+        self.require_calibration()
+        if not np.array_equal(self.tip, tip_flange()):
+            raise RuntimeError("Вылет инструмента изменился. Начните новый скан")
 
     def project_shot(self, shot, pose):
         """Пересчитать узлы по сырым пикселям. Запись и сшивка выполняются вызывающей стороной."""
@@ -614,19 +622,24 @@ class ScanSurvey:
     def _save(self, shot, pose):
         try:
             if self.folder is None:
-                self.folder = os.path.join(OUT, time.strftime("%Y%m%d_%H%M%S") + "_mill")
+                name = time.strftime("%Y%m%d_%H%M%S") + "_mill"
+                os.makedirs(OUT, exist_ok=True)
                 if self.reuse:
                     # Оставляем исходные кадры на месте в их собственной UCS.
-                    import tempfile
-                    os.makedirs(OUT, exist_ok=True)
-                    self.folder = tempfile.mkdtemp(prefix=os.path.basename(self.folder) + "_reuse_", dir=OUT)
+                    self.folder = tempfile.mkdtemp(prefix=name + "_reuse_", dir=OUT)
                     with open(os.path.join(self.folder, "reuse.json"), "w", encoding="utf-8") as f:
                         json.dump(dict(source=self.reuse["source"], frames=self.reuse["original"],
                                        ucs=self.ucs, zero=self.zero, digest=self.digest), f)
                 else:
-                    os.makedirs(self.folder, exist_ok=True)
+                    path = os.path.join(OUT, name)
+                    try:
+                        os.mkdir(path)
+                    except FileExistsError:
+                        # Повторный запуск в ту же секунду не должен подменять архив.
+                        path = tempfile.mkdtemp(prefix=name + "_", dir=OUT)
+                    self.folder = path
             d = os.path.join(self.folder, f"shot_{len(self.shots) - 1:02d}")
-            os.makedirs(d, exist_ok=True)
+            os.mkdir(d)
             np.savez_compressed(os.path.join(d, "depth.npz"), depth=np.round(shot.depth * 20).astype(np.uint16))
             k = shot.intr
             T = np.eye(4)
@@ -700,7 +713,7 @@ class ScanSurvey:
                                 spread > NODE_CONFLICT, self.cut_support, self.path, self.zero, self.corners,
                                 fixed_delta=fixed_delta, scout=wide and self.fp is not None)
         if fit["status"] == "preview" and fit["corners"] and not fit["inside_ucs"]:
-            fit["extension"] = scan_extension.propose(self, fit)
+            fit["extension"] = scan_extension.propose(self, fit, z)
             fit["reason"] = f"Рисунку не хватает {fit['outside_mm']:g} мм в текущей UCS."
         return fit
 
@@ -970,6 +983,11 @@ class ScanSurvey:
                 advice = ("Рассчитайте досъёмку, не меняя положения руки и детали" if q["extra"] else
                           "Нет подходящих ракурсов или улучшения. Начните новый скан либо выберите «Точный»")
                 raise RuntimeError(f"В полосе реза {q['weak']} узлов без опоры. " + advice)
+            # Не позволять плоскости поправки скрыть превышение до подвода.
+            try:
+                scan_extension.check_approach_heights(self._crop(Z))
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
             self.support = support_map(self, dz)
             self.quality.update(can_control=True)
             points = [(n, c) for n, c in enumerate(self.corners, 1) if c is not None]
@@ -1713,7 +1731,7 @@ class ScanGuide(Guide):
 
     def _after_scan(self, m):
         kind = self.stops[self.index][0]
-        reason = m.surface_notice or m.survey.error
+        reason = m.capture_error or m.survey.error
         if reason:
             if kind == "frame0":
                 self._fail(m, reason)
@@ -1745,8 +1763,7 @@ class ScanGuide(Guide):
                 raise RuntimeError("Набор кадров изменился. Рассчитайте досъёмку заново")
         if self.extension == "survey":
             self._require_clearance(m, pose)
-            if not np.array_equal(m.survey.tip, tip_flange()):
-                raise RuntimeError("Изменилась привязка фрезы. Начните новый скан")
+            m.survey.require_setup()
         surface_camera.session_begin()            # камера открыта весь скан; закроет machine после обхода
         if self.rescan:
             s = m.survey
@@ -1802,6 +1819,7 @@ class ScanGuide(Guide):
             m.surface_notice = s.error
             m.msg("Скан: " + s.error, "warn")
         else:
+            m.surface_notice = ""
             r = s.result
             m.msg(f"Скан готов: кадров {s.views}, покрыто {r['cover']}% карты, наклон к касаниям {r['tilt']}°" +
                   (f", проверка по касаниям до {r['loo']:.2f} мм" if r["loo"] is not None else "") +

@@ -424,8 +424,8 @@ class Guide:
             raise RuntimeError("Истекло время этапа обхода")
         if self.phase == "scan":
             if not m.scanning:
-                if m.surface_notice or m.survey.error:
-                    raise RuntimeError(m.surface_notice or m.survey.error)
+                if m.capture_error or m.survey.error:
+                    raise RuntimeError(m.capture_error or m.survey.error)
                 self.index += 1
                 self._advance(m)
             return

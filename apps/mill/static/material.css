@@ -39,6 +39,8 @@ main{flex:1}
 #viewport:before,#robotViewport:before{content:"";position:absolute;inset:0;pointer-events:none}
 #viewport:before{background:radial-gradient(#9db3c729 .85px,transparent 1px) 50% 50%/22px 22px;mask-image:linear-gradient(to bottom,transparent,#000 22%,#000 85%,transparent)}
 #robotScene,#scene,#scene canvas,#robotScene canvas{display:block;position:absolute;inset:0;width:100%;height:100%;outline:none;touch-action:none}
+.stockStage{position:absolute;inset:0}
+#viewport:has(.legend:not([hidden])) .stockStage{top:24px;bottom:96px}
 #scene canvas{filter:drop-shadow(6px 19px 17px #0008)}
 #robotViewport:after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,#07111961,transparent 18%,transparent 71%,#091119bb 94%);pointer-events:none}
 .sceneHead{position:absolute;left:20px;right:20px;top:17px;justify-content:space-between;align-items:flex-start;z-index:2;pointer-events:none;gap:4px}
@@ -181,6 +183,7 @@ aside input,aside select{background:#0d151c;width:100%;padding:0 9px}
  #coords{bottom:23px;left:10px}
  #scale{bottom:23px;right:10px;font-size:10px}
  .legend{bottom:26px}
+ #viewport:has(.legend:not([hidden])) .stockStage{top:16px;bottom:58px}
  .legend:not([hidden])~#coords,.legend:not([hidden])~#scale{display:none}
  .live{gap:6px;height:41px;justify-content:space-between}
  .datum{display:block;padding:0 0 0 6px}

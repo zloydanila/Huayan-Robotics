@@ -192,6 +192,7 @@ class Machine:
         self.guide = self.survey = self.scanning = None
         self._capture_thread = None
         self._scan_deadline = 0.
+        self.capture_error = ""
         self.surface_method = "fast"
         self.surface_rev = time.time_ns() // 1000
         self.axes_rev = self.surface_rev  # guards manual commands from a stale browser
@@ -207,7 +208,7 @@ class Machine:
         self.ucs_name = ""
         self.zero = [0.0, 0.0, 0.0]       # ноль программы в UCS
         self.program = ""
-        self.build = dict(version="S18.4", revision=None, servo_stride=SV.IK_EVERY,
+        self.build = dict(version="S18.5", revision=None, servo_stride=SV.IK_EVERY,
                           check_stride=CHECK_VERIFY_EVERY)
         self.last_servo_error = None
         self.j6_live = None
@@ -253,7 +254,8 @@ class Machine:
             state = self.snapshot()
             folder = getattr(self.survey, "folder", None)
             self.trace = telemetry.Trace(self.trace_root, self.job["t0"], state, self.job,
-                                         folder, self.recent_messages())
+                                         folder, self.recent_messages(),
+                                         reuse=getattr(self.survey, "trace_reuse", None))
         except Exception as exc:
             self.trace_error = str(exc) or "Журнал недоступен"
 
@@ -953,6 +955,8 @@ class Machine:
             raise RuntimeError("Подтвердите точку 1 на вкладке настройки UCS")
         if getattr(self.guide, "extension", None):
             raise RuntimeError("Для выезда за UCS подтвердите маршрут расширения")
+        if isinstance(self.survey, SM.ScanSurvey):
+            self.survey.require_setup()
         self.guide.start_motion(self, owner)
 
     def surface_extend_start(self, owner=None):
@@ -1077,7 +1081,8 @@ class Machine:
             raise RuntimeError("Подтвердите именно предложенный ноль XY и новые углы")
         measured, pose = s.extension_pending
         trial = self._expanded_frame(measured)
-        s.require_return(self, self._working_pose(), expected=pose)
+        current = self._working_pose()
+        s.require_return(self, current, expected=pose)
         if self.stop_requested():
             raise RuntimeError("Запрошен СТОП")
         self.points, self.point_poses, self.touch_seq = trial.points, trial.point_poses, trial.touch_seq
@@ -1086,7 +1091,8 @@ class Machine:
         self.zero, self.survey = trial.zero, trial.survey
         self.msg(f"UCS расширена. Ноль X {x:.3f}, Y {y:.3f} мм, смещение Z сохранено. "
                  "Пересчитываю исходные кадры. Движение не запускается")
-        self._reuse_scan(s, pose)
+        # Сравниваем дрейф во время пересчёта с позой в момент подтверждения.
+        self._reuse_scan(s, current)
 
     def _reuse_scan(self, source, pose):
         """Пересчёт без доступа к камере и руке. Публикация только в управляющем потоке."""
@@ -1181,10 +1187,8 @@ class Machine:
         if self.survey.candidate is None:
             raise RuntimeError(self.survey.error or "Сначала закончите измерения")
         self._working_pose()
-        if getattr(self.survey, "reuse", None):
-            self.survey.require_calibration()
-            if not np.array_equal(self.survey.tip, SM.tip_flange()):
-                raise RuntimeError("Вылет инструмента изменился. Начните новый скан")
+        if isinstance(self.survey, SM.ScanSurvey):
+            self.survey.require_setup()
         if self.zero[2] != 0 and reset_z != 1:
             raise RuntimeError("Подтвердите ноль Z по карте. Ноль XY останется прежним")
         self.zero = [*self.zero[:2], 0.]
@@ -1216,6 +1220,7 @@ class Machine:
             self._capture_thread.join(timeout=.01)
             if self._capture_thread.is_alive():
                 raise RuntimeError("Предыдущая съёмка Ferret ещё завершается. Дождитесь освобождения камеры")
+        self.capture_error = ""
         if survey.mode == "scan":
             self._scan_capture(survey)
             return
@@ -1292,7 +1297,7 @@ class Machine:
                 self.survey.shot_origin = U.to_ucs(self.ucs, pose[:3])
         except RuntimeError as exc:
             cancel.set()
-            self.surface_notice = str(exc)
+            self.capture_error = self.surface_notice = str(exc)
             self.msg(self.surface_notice, "warn")
         self.scanning = None
         self.surface_rev += 1
@@ -1314,6 +1319,7 @@ class Machine:
             raise RuntimeError("Карта уже посчитана. Для нового скана нажмите «Начать заново»")
         if survey.views and not self.guiding:
             raise RuntimeError("Кадр 0 уже снят. Рассчитайте обход или начните заново")
+        survey.require_setup()
         pose, ucs = tuple(self._scan_pose()), list(self.ucs)
         cancel, result = threading.Event(), Future()
 
@@ -1336,6 +1342,8 @@ class Machine:
             raise RuntimeError("На вкладке «Поверхность» завершите и примените карту Z")
         if digest is not None and digest != self.survey.digest:
             raise RuntimeError("Программа изменилась. Соберите карту Z заново")
+        if isinstance(self.survey, SM.ScanSurvey):
+            self.survey.require_setup()
         return self.survey.grid
 
     def ucs_save(self, ucs=""):
@@ -2162,27 +2170,32 @@ class Machine:
         # Push or status reads. Do not feed a long chunk until it runs dry.
         stats = sv.get("ik_stats") or {}
         calls = stats.get("full_calls", 0)
-        if (sv.get("prepared") is not None and n - sv["k_ik"] > prefill and calls >= 8
+        # A fallback may begin between Init and Start. Wait for the same eight
+        # replies (or the entire chunk) before trusting the rate at either gate.
+        running = sv["started"] is not None
+        remaining = n - sv["k_ik"]
+        measuring = "full_calls" in stats and calls < 8 and remaining > 0
+        needs_rate = remaining > (prefill if running else 0)
+        # A fully buffered approach cannot prove sustained capacity for the cut.
+        if not running and not remaining and n >= SV.BATCH:
+            needs_rate = any(len(c["poses"]) > SV.prefill_points(dt) for c in sv["chunks"][sv["ci"]+1:])
+        if (sv.get("prepared") is not None and needs_rate and calls >= 8
                 and sv["full_ms"] >= calls * dt * 1000):
             rate = calls * 1000 / sv["full_ms"]
+            why = "Дозагрузка остановлена" if running else "Участок не запущен." + SV.rate_hint(rate, dt)
             raise RuntimeError(f"После перехода на полный расчёт ServoEsJ контроллер выдаёт {rate:.1f} "
-                               f"ответов/с при необходимых более {1/dt:g}. {stats['reason']}. "
-                               "Дозагрузка остановлена")
+                               f"ответов/с при необходимых более {1/dt:g}. {stats['reason']}. {why}")
         if sv.get("prepared") is None:
-            if sv["k_ik"] < prefill:
+            if sv["k_ik"] < prefill or measuring:
                 return False
             # A long chunk needs sustained IK while the controller consumes one point per dt.
             elapsed = now - sv["calc_start"]
             sv["ik_per_s"] = round(sv["k_ik"] / elapsed, 1) if elapsed > 0 else None
             self._record("ik_ready", chunk=sv["ci"], ik=self._servo_stats(sv), ik_per_s=sv["ik_per_s"])
-            # A fully buffered approach used to mask a controller too slow for
-            # the cut. Use that measurement before Init, never start to benchmark.
-            later_stream = (sv["k_ik"] >= SV.BATCH and any(
-                len(c["poses"]) > SV.prefill_points(dt) for c in sv["chunks"][sv["ci"]+1:]))
             rate = sv["k_ik"] / elapsed if elapsed > 0 else math.inf
             if calls >= 8 and sv["full_ms"] > 0:
                 rate = min(rate, calls * 1000 / sv["full_ms"])
-            if (sv["k_ik"] < n or later_stream) and rate <= 1/dt:
+            if needs_rate and rate <= 1/dt:
                 why = " Для следующих участков не хватит скорости." if sv["k_ik"] == n else ""
                 stats = self._servo_stats(sv)
                 if stats and stats["reason"]:
@@ -2192,7 +2205,6 @@ class Machine:
             sv["operation"] = "InitServoEsJ"
             arm.servo_prepare()
             sv["prepared"] = now = time.monotonic()
-        running = sv["started"] is not None
         sv["operation"] = "running" if running else "prefill"
         if not running and now - sv["prepared"] > 5.0:
             raise RuntimeError("ServoEsJ: за 5 с буфер не подготовлен")
@@ -2274,7 +2286,7 @@ class Machine:
                     # Never retry this packet or infer an accurate resume line after a late response.
                     raise RuntimeError("Поздний ответ PushServoEsJ. Непрерывность потока не подтверждена")
         if not running:
-            if sv["k_push"] < prefill or self.stop_requested():
+            if sv["k_push"] < prefill or measuring or self.stop_requested():
                 return False
             sv["operation"] = "verify"
             # Verify the last preloaded batch as well, even for one-packet segments.
