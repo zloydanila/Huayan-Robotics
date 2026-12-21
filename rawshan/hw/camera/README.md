@@ -5,6 +5,8 @@
 Обработка кадров для [карты Z](../../../docs/milling_surface.md) находится в
 `rawshan/processes/milling/surface_camera.py`, для [деталей](../../../docs/object_scan.md) в `rawshan/scan/object/`.
 
+[Мастер ChArUco](../../../docs/ferret_recalibration.md#автообход-на-столе-в-s189) открывает цвет и глубину с `require_single=True`. При нескольких устройствах SDK выбор первой камеры запрещён. Режим съёмки карты Z остаётся прежним.
+
 Захват и обработка облака точек с камеры **Creality CR-Scan Ferret** (Orbbec Gemini 215),
 патченной под Windows Orbbec SDK v2. Исходники SDK/патча — `../../../vendor/orbbec-sdk/`
 (полный форкнутый репозиторий, для справки — как именно работает PID-патч/vendor XU

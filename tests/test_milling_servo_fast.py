@@ -277,6 +277,7 @@ class FastServo(unittest.TestCase):
 
         loop = SimpleNamespace(machine=m, _running=True, _stopping=threading.Event(), status="ready",
                                _jog_until=0, _orient_fix=False, stock=SimpleNamespace(busy=False),
+                               calib=service.calibration.Wizard(),
                                _watchdog=lambda: watchdog.append(clock.now), _handle_commands=handle,
                                _disconnect=lambda: None)
         pauses, pending = [], []

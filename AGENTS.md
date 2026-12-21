@@ -14,7 +14,7 @@ Markdown-файлами рабочей копии. Затем читай тол�
 
 | Задача | С чего начать | Где править |
 |---|---|---|
-| Запуск на ПК и порядок проверки | [Ярлыки и циклы](docs/pc_start.md) · [Приёмка S18.5](docs/milling_s185.md) | `apps/launch.py`, `apps/launch.cmd`, `apps/launch.sh`, `tests/test_launch.py` |
+| Запуск на ПК и порядок проверки | [Ярлыки и циклы](docs/pc_start.md) · [Приёмка S18.9](docs/milling_s185.md) | `apps/launch.py`, `apps/launch.cmd`, `apps/launch.sh`, `tests/test_launch.py` |
 | Что готово, что проверить дальше | [Состояние и результаты](docs/status.md) | [Журнал решений](PROJECT_LOG.md), искать по теме |
 | Архитектура, данные, новый процесс | [Дерево и правила слоёв](docs/architecture.md) | `rawshan/core/paths.py`, `rawshan/processes/registry.py` |
 | Панель станции, API | [Веб-панель](apps/web/README.md) | `apps/web/`, `rawshan/station/service.py` |
@@ -22,6 +22,7 @@ Markdown-файлами рабочей копии. Затем читай тол�
 | Скан детали, стол, качество сетки | [Скан объекта](docs/object_scan.md) | `rawshan/scan/object/` |
 | Объединение подготовки и лаборатории, полный цикл А4 | [Прогоны, ограничения и команды](docs/milling_integration.md) | `experiments/milling/{scan_cycle_sim,servo_cycle_sim}.py`, `tests/test_milling_integration.py` |
 | Подготовка фрезеровки, Ferret и проверка Z | [Панель без оборудования и карта кода](docs/milling_prep.md) · [G-code](docs/milling_optimize.md) · [Контур](docs/milling_stock.md) · [Досъёмка](docs/milling_rescan.md) | `apps/mill/static/prep.js`, `apps/mill/stock_capture.py`, `rawshan/processes/milling/{optimize,stock,scan_quality,scan_map}.py` |
+| Автокалибровка камеры на столе | Obsidian «Калибровки» → [Автообход ChArUco](docs/ferret_recalibration.md#автообход-на-столе-в-s189) | `apps/mill/calibration.py`, `apps/mill/static/calibration.*`, `rawshan/calib/auto_{board,capture}.py`, `tests/test_mill_auto_calibration.py` |
 | Фрезеровка, UCS, G-code | [Оси и подвоз](docs/milling_surface.md#подвоз-к-углам-программы) · [Проверка Z](rawshan/processes/milling/README.md#рабочая-глубина-и-быстрые-ходы) · [Квадрат на модели](examples/milling/README.md) | `apps/mill/` (8100), `rawshan/processes/milling/` |
 | ServoEsJ 10 мс, задержки IK и прежние ветки | В Obsidian «ServoEsJ и герб А4» → [Сравнение в панели](docs/milling_servo10.md#сравнение-в-панели) | `apps/mill/service.py`, `machine.py` → `servo_fast_pending`, `experiments/milling/servo10_lab.py`, `tests/test_milling_servo_fast.py`, `tests/mill_servo_controls.cjs` |
 | Журналы, подбор ServoEsJ, адаптивные касания, сравнение А4 | [Результаты и команды](docs/milling_lab.md) | `rawshan/processes/milling/{telemetry,tuning,scan_map}.py`, `rawshan/station/journal.py`, `experiments/milling/trace_report.py`, `tests/test_milling_lab.py` |

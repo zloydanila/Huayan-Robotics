@@ -61,7 +61,7 @@ class FerretCamera:
     def __init__(self, depth_width=1280, depth_height=800, depth_fps=30,
                  color_width=1280, color_height=800, color_fps=30,
                  ir_width=1280, ir_height=800, ir_fps=30, enable_imu=True,
-                 depth_precision=None, surface_only=False):
+                 depth_precision=None, surface_only=False, require_single=False):
         """surface_only=True selects a common 1280x800 Y16/Y8 profile.
         It omits color and IMU and read() can return partial DepthIRFrame data.
 
@@ -78,6 +78,8 @@ class FerretCamera:
         dev_list = self.ctx.query_devices()
         if dev_list.get_count() == 0:
             raise RuntimeError("No Ferret/Orbbec device found")
+        if require_single and dev_list.get_count() != 1:
+            raise RuntimeError("Для калибровки нужна ровно одна Ferret")
         self.device = dev_list.get_device_by_index(0)
         self.info = self.device.get_device_info()
 

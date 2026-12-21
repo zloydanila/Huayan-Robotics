@@ -208,7 +208,7 @@ class Machine:
         self.ucs_name = ""
         self.zero = [0.0, 0.0, 0.0]       # ноль программы в UCS
         self.program = ""
-        self.build = dict(version="S18.8", revision=None, servo_stride=SV.IK_EVERY,
+        self.build = dict(version="S18.9", revision=None, servo_stride=SV.IK_EVERY,
                           check_stride=CHECK_VERIFY_EVERY)
         self.last_servo_error = None
         self.j6_live = None

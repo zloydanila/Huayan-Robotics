@@ -6,7 +6,12 @@
   var POLL_MS = 250, HEARTBEAT_MS = 500, JOG_REPEAT_MS = 100;
   var C = { green: "#4cc192", red: "#ff4066", orange: "#e6a23c" };
   var state = {}, lastRendered = 0, owner = window.crypto.getRandomValues(new Uint32Array(1))[0] || 1;
+  function calibrationVisible() {
+    return tab === "calibration" && !document.hidden && Date.now()-lastRendered < 1200 &&
+      (!window.frameElement || window.frameElement.getClientRects().length > 0);
+  }
   function walkVisible() {
+    if (calibration && calibration.supervising()) return calibrationVisible();
     var g = ((state.machine || {}).surface || {}).guide;
     var visible = g && g.setup ? tab === "ucs" && setupAuto : tab === "surface";
     return visible && !document.hidden && Date.now()-lastRendered < 1200 &&
@@ -14,7 +19,7 @@
   }
   function stopWalk() {
     var p = (state.machine || {}).surface;
-    if (p && p.guide && p.guide.active && walkMine)
+    if ((calibration && calibration.supervising()) || (p && p.guide && p.guide.active && walkMine))
       fetch(API + "/cmd/stop", {method:"POST", keepalive:true})["catch"](function () {});
   }
   var view = null, viewLoading = null, shown = "", marksKey = "", runLine = 0;
@@ -68,7 +73,7 @@
       cmdError("Нет актуального состояния робота. Дождитесь восстановления связи.");
       return;
     }
-    var single = ["surface_extend", "surface_extend_start", "surface_expand", "surface_shift", "run", "check", "ucs_goto", "resume", "pause", "ucs_point", "stock_capture", "surface_next", "surface_step", "surface_start", "surface_setup_start"].indexOf(cmd) >= 0;
+    var single = cmd.indexOf("calib_") === 0 || ["surface_extend", "surface_extend_start", "surface_expand", "surface_shift", "run", "check", "ucs_goto", "resume", "pause", "ucs_point", "stock_capture", "surface_next", "surface_step", "surface_start", "surface_setup_start"].indexOf(cmd) >= 0;
     if (single && pending[cmd]) return;
     args = args || {};
     var m = state.machine || {};
@@ -590,12 +595,18 @@
     $("jog-box").hidden = $("speed-box").hidden = walking;
     $("walk-control").hidden = !walking;
     var stockBusy = !!(s.stock && s.stock.busy);
-    var busy = walking || !!run || !!(m.surface && m.surface.scanning) || stockBusy, free = ready && !busy;
-    if (tab === "prep" && (walking || run)) {
+    var calibrating = !!(s.calibration && s.calibration.busy);
+    if (calibration) calibration.render(s, walking || !!run || !!chk || !!s.jogging ||
+      !!(m.surface && m.surface.scanning) || stockBusy || opening);
+    var busy = calibrating || walking || !!run || !!(m.surface && m.surface.scanning) || stockBusy, free = ready && !busy;
+    if ((tab === "prep" || tab === "calibration") && (walking || run)) {
       setTab(walking ? (m.surface.guide.setup ? "ucs" : "surface") : "mill");
       return;
     }
     document.querySelectorAll('[data-tab="prep"]').forEach(function(b){ b.disabled = busy; });
+    document.querySelectorAll('[data-tab="calibration"]').forEach(function(b){
+      b.disabled = !!run || walking || !!chk || stockBusy || !!(m.surface && m.surface.scanning);
+    });
     prep.render(s, preview, busy || !!chk || opening);
     renderLab(s, m, free && !chk && !s.jogging);
     // шапка
@@ -604,7 +615,7 @@
     tag($("conn"), st[0], st[1]);
     if (s.offline) tag($("conn"), "hd", "Автономно");
     var build = m.build;
-    $("build-warning").hidden = !s.machine || !!(build && build.version === "S18.8");
+    $("build-warning").hidden = !s.machine || !!(build && build.version === "S18.9");
     var id = build ? build.version + (build.revision ? " · " + build.revision : "") : "версия неизвестна";
     $("mill-build").textContent = "Сервер " + id + (build ? " · E10-L, шаг сверки до " + build.servo_stride : "");
     $("host").title = id;
@@ -614,6 +625,7 @@
     var rt = $("runtag");
     if (run) { rt.style.display = ""; rt.className = "rs-tag " + (run.paused ? "warn" : "ok");
       rt.textContent = run.paused ? "пауза" : (run.what === "tilt" || run.what === "align") ? "поворот фрезы" : run.what === "goto" ? "подвоз к точке" : (run.lift ? "прогон в воздухе" : "работа"); }
+    else if (calibrating) { rt.style.display = ""; rt.className = "rs-tag warn"; rt.textContent = "Калибровка Ferret"; }
     else if (walking) {
       rt.style.display = ""; rt.className = "rs-tag hd";
       rt.textContent = m.surface.guide.setup && !m.surface.guide.setup.grid ? "обход UCS" : "обход Z";
@@ -826,8 +838,9 @@
   var tab = "mill", wz = 1, wzTake = 0, wzTakeKey = "", wzComputed = "";
   try {
     tab = localStorage.getItem("mill.tab");
-    if (tab !== "surface" && tab !== "ucs" && tab !== "prep") tab = "mill";
+    if (tab !== "surface" && tab !== "ucs" && tab !== "prep" && tab !== "calibration") tab = "mill";
     if (location.hash === "#prep") tab = "prep";
+    if (location.hash === "#calibration") tab = "calibration";
     wz = Math.max(1, Math.min(5, +localStorage.getItem("mill.wz") || 1));
   } catch (e) { /* ничего */ }
   function wzMove(d) { setWz(wz + d); }
@@ -837,6 +850,7 @@
     if (t === "ucs" && t !== tab) contactJog();
     tab = t; save("mill.tab", t);
     document.body.classList.toggle("tab-ucs", t === "ucs");
+    document.body.classList.toggle("tab-calibration", t === "calibration");
     document.body.classList.toggle("tab-prep", t === "prep");
     document.body.classList.toggle("tab-surface", t === "surface");
     $("tabs").querySelectorAll("button").forEach(function (b) { b.classList.toggle("on", b.getAttribute("data-tab") === t); });
@@ -1899,6 +1913,8 @@
   }
 
   if (tab === "ucs") contactJog();
+  var calibration = window.MillCalibration && window.MillCalibration(send, owner, calibrationVisible);
+  document.body.classList.toggle("tab-calibration", tab === "calibration");
   var prep = window.MillPrep({api:api, send:send, open:openSaved, list:loadList, setTab:setTab});
   document.body.classList.toggle("tab-prep", tab === "prep");
   document.body.classList.toggle("tab-surface", tab === "surface");

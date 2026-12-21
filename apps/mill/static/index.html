@@ -5,14 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rawshan · Фрезеровщик</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/mill/static/mill.css?v=s18-8">
-<link rel="stylesheet" href="/mill/static/prep.css?v=s18-8">
+<link rel="stylesheet" href="/mill/static/mill.css?v=s18-9">
+<link rel="stylesheet" href="/mill/static/prep.css?v=s18-9">
+<link rel="stylesheet" href="/mill/static/calibration.css?v=s18-9">
 </head>
 <body class="rs-ui">
 
 <div class="rs-top">
   <span class="t">Rawshan · Фрезеровщик</span>
-  <span class="rs-tabs" id="tabs"><button data-tab="mill" class="on">Фрезеровка</button><button data-tab="prep">Подготовка</button><button data-tab="ucs">Настройка UCS</button><button data-tab="surface">Поверхность Z</button></span>
+  <span class="rs-tabs" id="tabs"><button data-tab="mill" class="on">Фрезеровка</button><button data-tab="prep">Подготовка</button><button data-tab="ucs">Настройка UCS</button><button data-tab="surface">Поверхность Z</button><button data-tab="calibration">Калибровка Ferret</button></span>
   <span class="rs-tag hd" id="conn">—</span>
   <span class="rs-tag hd" id="runtag" style="display:none"></span>
   <span class="sp"></span>
@@ -25,6 +26,57 @@
 <div role="alert" id="cmd-error" class="rs-err" hidden></div>
 <div role="status" id="j6-notice" hidden></div>
 <div class="rs-body">
+  <main id="col-calibration">
+    <header><div><h1>Калибровка Ferret</h1><p>Горизонтальный стол · ChArUco 12 × 9 · клетка 15 мм · маркер 11 мм</p></div>
+      <span id="ca-phase"></span></header>
+    <div class="ca-pair">
+      <section>
+        <h2>Камера <small id="ca-source">Последний снимок</small></h2>
+        <div class="ca-frame">
+          <img id="ca-photo" alt="Мишень в кадре камеры" hidden>
+          <div id="ca-guide"><div class="ca-board"></div><b>Центр доски под камерой</b>
+            <p>Вид сверху · 245–280 мм</p></div>
+        </div>
+        <div id="ca-metrics"></div>
+        <h2>Ракурсы <small id="ca-count">0 / 20</small></h2>
+        <div id="ca-dots"></div>
+        <p>16 для расчёта · 4 с бирюзовой рамкой для независимой проверки</p>
+        <details id="ca-details" hidden><summary>Показать все перемещения фланца</summary>
+          <p>От старта в осях базы, мм. Наклон указан относительно начальной ориентации.</p>
+          <table><thead><tr><th>№</th><th>ΔX</th><th>ΔY</th><th>ΔZ</th><th>Угол</th></tr></thead><tbody id="ca-table"></tbody></table>
+        </details>
+      </section>
+      <section class="ca-action">
+        <h2 id="ca-title">Подготовьте доску</h2>
+        <p id="ca-status" role="status"></p>
+        <div class="rs-bar"><i id="ca-progress"></i></div>
+        <div id="ca-before">
+          <ol><li>Закрепите доску на свободном столе, горизонтальном относительно базы робота. Заблокируйте запуск шпинделя и проверьте крепление Ferret.</li>
+          <li>Наведите камеру перпендикулярно на центр. Доска должна целиком попадать в кадр. Закройте Creality Scan.</li>
+          <li>Укажите расстояние от центра фланца до самой дальней точки оснастки с запасом. Учтите фрезу, камеру и кронштейн.</li></ol>
+          <label>Радиус оснастки, мм <input id="ca-radius" class="rs-inp" type="number" min="150" max="400" placeholder="150–400"></label>
+          <button id="ca-plan" class="rs-b primary" disabled>Снять доску и проверить путь</button>
+          <p>Без движения. Нужна исходная привязка этой камеры. Если крепление явно изменилось, начните с ручной калибровки.</p>
+        </div>
+        <div id="ca-summary" hidden></div>
+        <div id="ca-preview" hidden>
+          <label>Измеренный зазор, мм <input id="ca-gap" class="rs-inp" type="number" min="30" max="400"></label>
+          <p>От самой низкой точки оснастки до плоскости доски в начальной позе. Не заходите в зону руки для замера при включённых приводах.</p>
+          <label class="ca-check"><input id="ca-clear" type="checkbox">Я проверил размеры, неподвижность доски и крепления. Шпиндель отключён, вся зона движения руки и кабелей свободна, ограждения и защита действуют.</label>
+          <button id="ca-start" class="rs-b primary" disabled>Начать автообход · 20 ракурсов</button>
+        </div>
+        <p id="ca-important" hidden>Оставьте эту вкладку открытой. Следующий переход выполняется автоматически. При ошибке автоматического возврата нет.</p>
+        <div id="ca-report" hidden></div>
+        <div id="ca-review" hidden>
+          <label class="ca-check"><input id="ca-write" type="checkbox">Заменить обе привязки с резервной копией. Текущая UCS, карта Z и привязка кончика перестанут действовать.</label>
+          <button id="ca-save" class="rs-b success" disabled>Сохранить калибровку</button>
+        </div>
+        <button id="ca-cancel" class="rs-b" hidden>Отменить без записи</button>
+        <button class="rs-b danger" id="ca-stop" hidden>СТОП обхода</button>
+        <p id="ca-history"></p><p id="ca-last" role="alert"></p>
+      </section>
+    </div>
+  </main>
   <main id="col-prep" aria-label="Подготовка фрезеровки">
     <header class="prep-head">
       <div><h1>Подготовка детали</h1><p id="prep-program">Выберите программу для сравнения маршрутов и примерки рисунка</p></div>
@@ -511,7 +563,8 @@
 </div>
 
 <iframe title="Снятие материала в 3D" id="material-frame" hidden style="position:fixed;inset:auto 0 0;width:100%;border:0;z-index:8;height:calc(100% - 54px)"></iframe>
-<script src="/mill/static/prep.js?v=s18-8"></script>
-<script src="/mill/static/mill.js?v=s18-8"></script>
+<script src="/mill/static/prep.js?v=s18-9"></script>
+<script src="/mill/static/calibration.js?v=s18-9"></script>
+<script src="/mill/static/mill.js?v=s18-9"></script>
 </body>
 </html>

@@ -1,5 +1,8 @@
 # tests/ — автотесты без робота и камеры
 
+[Автообход S18.9](../docs/ferret_recalibration.md#автообход-на-столе-в-s189) проверяют
+`python -B -m unittest discover -s tests -p 'test_mill_auto_calibration.py' -v` и `node tests/mill_calibration.cjs`. Модель E10-L, синтетическая глубина, распознавание ChArUco, независимые ракурсы, контроль зазора, потеря связи и подмена команд проверяются без оборудования. Рабочая пара калибровок не записывается.
+
 [Привязку Ferret и сшивку S18.8](../docs/ferret_recalibration.md) проверяет
 `python -B -m unittest discover -s tests -p 'test_milling_camera_calibration.py' -v`.
 Проверяются отказы записи, устаревший кончик, исключение поз, чтение контроллера,

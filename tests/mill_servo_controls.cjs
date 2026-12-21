@@ -69,11 +69,14 @@ async function click(id) {
   m.build = {version:"S18.7",revision:"5531a044",servo_stride:10};
   await poll();
   assert.equal(nodes["build-warning"].hidden, false);
-  m.build = {version:"S18.8",revision:"a1b2c3d4",servo_stride:10};
+  m.build = {version:"S18.8",revision:"1c8613ed",servo_stride:10};
+  await poll();
+  assert.equal(nodes["build-warning"].hidden, false);
+  m.build = {version:"S18.9",revision:"a1b2c3d4",servo_stride:10};
   m.check.timing = {ik_calls:48,ik_s:1,model:{verified:48,calls:480,full:false}};
   await poll();
   assert.equal(nodes["build-warning"].hidden, true);
-  assert.match(nodes["mill-build"].textContent, /S18\.8.*a1b2c3d4.*E10-L/);
+  assert.match(nodes["mill-build"].textContent, /S18\.9.*a1b2c3d4.*E10-L/);
   assert.match(nodes["check-res"].innerHTML, /48.0 запросов.*сверено 48 из 480/);
   assert.doesNotMatch(nodes["check-res"].innerHTML, /четвертью подачи/);
   assert.equal((await click("b-air")).servo_fast, undefined);

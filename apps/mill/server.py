@@ -26,6 +26,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles  # noqa: E402
  
 from apps.web.server import _SKIP_HEADERS, CONTROLLER_HOST, _RevalidatedStatic, FORWARD_PORTS, start_forwarders  # noqa: E402
+from apps.mill import calibration  # noqa: E402
 from apps.mill.service import JOG_DIRS, JOG_SPEED, JOG_STEP, SERVICE_COMMANDS, MillService  # noqa: E402
 from rawshan.processes.milling import programs as P, servo  # noqa: E402
 from rawshan.processes.milling.machine import COMMANDS  # noqa: E402
@@ -60,7 +61,7 @@ def command_args(name, body):
                     all(isinstance(q, list) and len(q) == 2 and
                         all(type(a) is int and 0 <= a < 16384 for a in q) for q in v)):
                 args[k] = v
-        elif k in ("marks", "servo_fast"):
+        elif k in ("marks", "servo_fast", "confirm"):
             if type(v) is bool:
                 args[k] = v
         elif k == "dir":
@@ -138,6 +139,13 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True, *, offlin
         return JSONResponse(dict(request.app.state.svc.snapshot(), offline=offline), headers=NO_STORE,
                             media_type="application/json; charset=utf-8")
 
+    @app.get("/mill/api/calibration/{rev}.jpg")
+    async def calibration_image(rev: int):
+        image = app.state.svc.calib.image
+        if not image or image[0] != rev:
+            return Response(status_code=404)
+        return Response(image[1], media_type="image/jpeg", headers=NO_STORE)
+
     @app.get("/mill/api/stock/{rev}.jpg")
     async def stock_image(rev: int):
         image = app.state.svc.stock.image
@@ -212,6 +220,13 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True, *, offlin
             if type(axes_rev) is not int or not 0 < axes_rev < 2**53:
                 return _err("Нужны актуальные оси детали. Обновите страницу")
         args = command_args(name, body)
+        if name in calibration.COMMANDS:
+            if set(body) != set(args):
+                return _err("Неизвестные параметры калибровки")
+            try:
+                calibration.validate(name, args)
+            except ValueError as exc:
+                return _err(str(exc))
         if name == "part_frame" and (set(body) != ALL_COMMANDS[name] or set(args) != ALL_COMMANDS[name]
                 or args["kind"] not in ("table", "level", "wall", "ucs") or type(args["turn"]) is not int
                 or args["turn"] not in (0, 90, 180, 270) or (args["kind"] == "ucs" and args["turn"])):

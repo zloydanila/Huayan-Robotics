@@ -13,6 +13,7 @@ import time
 
 import numpy as np
 
+from apps.mill import calibration
 from apps.mill.stock_capture import StockCapture
 
 from rawshan.core import paths
@@ -43,7 +44,8 @@ SERVICE_COMMANDS = {"tune": {"period_ms"}, "use_tuning": {"period_ms", "profile"
                     "jog_stop": set()}
 # Два одинаковых запроса, пока первый ещё в очереди/обработке, не являются
 # подтверждением дальнего хода. К «держать» это не относится: там идёт поток.
-SINGLE_COMMANDS = {"run", "check", "ucs_goto", "resume", "pause", "ucs_point", "stock_capture", "surface_shift",
+SERVICE_COMMANDS.update(calibration.COMMANDS)
+SINGLE_COMMANDS = {*calibration.COMMANDS, "run", "check", "ucs_goto", "resume", "pause", "ucs_point", "stock_capture", "surface_shift",
                    "surface_extend", "surface_expand", "surface_extend_start"}
 
 
@@ -73,6 +75,7 @@ class MillService:
         self.machine.trace_root = os.path.join(paths.MILLING_DIR, "telemetry")
         self.machine.recent_messages = lambda: list(self.messages)
         self.stock = StockCapture()
+        self.calib = calibration.Wizard()
         self._cmds = queue.Queue()
         self._generation = 0
         self._command_lock = threading.Lock()
@@ -99,6 +102,9 @@ class MillService:
                 self._generation += 1
             if self._stopping.is_set() and name not in ("stop", "disconnect", "jog_stop"):
                 return False
+            if (self.calib.busy and name not in calibration.COMMANDS
+                    and name not in ("stop", "disconnect", "jog_stop")):
+                return False
             if name in SINGLE_COMMANDS:
                 key = (self._generation, name)
                 if key in self._pending:
@@ -119,6 +125,8 @@ class MillService:
 
     def heartbeat(self, owner=None):
         self._last_heartbeat = time.monotonic()
+        if hasattr(self, "calib"):
+            self.calib.heartbeat(owner)
         guide = self.machine.guide
         if guide:
             guide.heartbeat(owner)
@@ -149,15 +157,21 @@ class MillService:
             if self.status == "ready" and not self._stopping.is_set():
                 try:
                     self._watchdog()
-                    self.machine.tick(jogging=bool(self._jog_until or self._orient_fix))
-                except ElfinError as e:
-                    self.msg(f"Ошибка робота: {e}", "error")
-                    self._stop_after_error("ошибка робота")
-                except Exception as e:          # поток не должен умирать молча
-                    log.exception("tick failed")
-                    self.msg(f"Внутренняя ошибка: {e}", "error")
-                    if self.machine.guiding or self.machine.job is not None:   # программа не идёт дальше на сломанном такте
-                        self._stop_after_error("внутренняя ошибка")
+                    if self.calib.active:
+                        self.calib.tick(self.machine)
+                    else:
+                        self.machine.tick(jogging=bool(self._jog_until or self._orient_fix))
+                except Exception as exc:
+                    if self.calib.active:
+                        self._stop_after_error(f"Калибровка Ferret. {exc}")
+                    elif isinstance(exc, ElfinError):
+                        self.msg(f"Ошибка робота: {exc}", "error")
+                        self._stop_after_error("ошибка робота")
+                    else:
+                        log.exception("tick failed")
+                        self.msg(f"Внутренняя ошибка: {exc}", "error")
+                        if self.machine.guiding or self.machine.job is not None:
+                            self._stop_after_error("внутренняя ошибка")
             if self.stock.busy:
                 self.stock.poll(self.machine)
             self._update_snapshot()
@@ -170,6 +184,7 @@ class MillService:
         self._disconnect()
 
     def _stop_after_error(self, reason):
+        self.calib.abort(reason)
         try:
             self.machine.abort(reason)
         except Exception as e:
@@ -249,7 +264,10 @@ class MillService:
                     raise RuntimeError("Отпустите джойстик и дождитесь полной остановки перед сменой осей")
                 if self.stock.busy and name not in ("stop", "disconnect", "jog_stop"):
                     raise RuntimeError("Дождитесь распознавания заготовки или нажмите СТОП")
+                if self.calib.busy and name not in (*calibration.COMMANDS, "stop", "disconnect", "jog_stop"):
+                    raise RuntimeError("Дождитесь завершения калибровки или нажмите СТОП")
                 if name == "stop":
+                    self.calib.abort("Получен СТОП. Автопродолжения нет")
                     self.stock.cancel()
                     self._jog_until = 0.0
                     self._orient_fix = False
@@ -258,6 +276,11 @@ class MillService:
                     self._connect()
                 elif name == "disconnect":
                     self._disconnect()
+                elif name in calibration.COMMANDS:
+                    if self.status != "ready" or self._jog_until or self._orient_fix or self._stopping.is_set():
+                        raise RuntimeError("Нужно подключение и полная остановка руки")
+                    self.calib.command(self.machine, name, kw)
+                    self.msg("Ferret. " + self.calib.label)
                 elif name == "stock_capture":
                     if self._jog_until or self._orient_fix or self._stopping.is_set():
                         raise RuntimeError("Дождитесь полной остановки руки")
@@ -478,6 +501,7 @@ class MillService:
             self._disconnect(keep_status=True)
 
     def _disconnect(self, keep_status=False):
+        self.calib.abort("Контроллер отключён. Автопродолжения нет")
         self.stock.cancel()
         if self.arm is not None:
             try:
@@ -509,6 +533,7 @@ class MillService:
 
     def _update_snapshot(self):
         snap = dict(tuning=self._current_trial(), status=self.status, host=self.host, messages=list(self.messages)[-30:],
-                    jogging=bool(self._jog_until), machine=self.machine.snapshot(), stock=self.stock.status)
+                    jogging=bool(self._jog_until), machine=self.machine.snapshot(), stock=self.stock.status,
+                    calibration=self.calib.snapshot())
         with self._lock:
             self._snapshot = snap
