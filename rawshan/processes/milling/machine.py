@@ -208,7 +208,7 @@ class Machine:
         self.ucs_name = ""
         self.zero = [0.0, 0.0, 0.0]       # ноль программы в UCS
         self.program = ""
-        self.build = dict(version="S18.6", revision=None, servo_stride=SV.IK_EVERY,
+        self.build = dict(version="S18.7", revision=None, servo_stride=SV.IK_EVERY,
                           check_stride=CHECK_VERIFY_EVERY)
         self.last_servo_error = None
         self.j6_live = None
@@ -1274,27 +1274,37 @@ class Machine:
             if not result.done():
                 return
             if self.survey.mode == "scan":
-                self._scan_pose()
+                latest = self._scan_pose()
+                C.require_orientation(latest, pose[3:6])
+                if math.dist(pose[:3], latest[:3]) > .1:
+                    raise RuntimeError("Рука сместилась во время съёмки")
             else:
                 self._working_pose()
             try:
-                shot, fallback = result.result()
+                payload = result.result()
             except Exception as exc:
                 raise RuntimeError(f"Ferret. {exc}") from exc
             if self.survey.mode == "scan":
-                self.survey.add_shot(shot, list(pose))
+                source, draft = payload
+                if (source is not self.survey or cancel.is_set() or self.stop_requested()
+                        or (self.guiding and not self.guide.alive())):
+                    raise RuntimeError("Скан остановлен. Кадр отброшен")
+                self.survey.accept_draft(draft)
+                shot = draft.shots[-1]
                 if shot.blocked:
                     self.msg(f"Скан: кадр {self.survey.views - 1} без глубины ({shot.blocked}) -- пропущен", "warn")
-            elif self.survey.views:
-                self.survey.add_view(shot)
             else:
-                if fallback:
-                    self.survey.mark_mode = True
-                self.surface_notice = shot.blocked or fallback
-                if self.surface_notice:
-                    self.msg(self.surface_notice, "warn")
-                self.survey.shot = shot
-                self.survey.shot_origin = U.to_ucs(self.ucs, pose[:3])
+                shot, fallback = payload
+                if self.survey.views:
+                    self.survey.add_view(shot)
+                else:
+                    if fallback:
+                        self.survey.mark_mode = True
+                    self.surface_notice = shot.blocked or fallback
+                    if self.surface_notice:
+                        self.msg(self.surface_notice, "warn")
+                    self.survey.shot = shot
+                    self.survey.shot_origin = U.to_ucs(self.ucs, pose[:3])
         except RuntimeError as exc:
             cancel.set()
             self.capture_error = self.surface_notice = str(exc)
@@ -1323,9 +1333,18 @@ class Machine:
         pose, ucs = tuple(self._scan_pose()), list(self.ucs)
         cancel, result = threading.Event(), Future()
 
+        # Project, archive and merge away from the controller loop. A late
+        # result cannot change the live survey or send a movement.
+        draft = survey.capture_draft()
+
         def worker():
             try:
-                result.set_result((surface_camera.capture(ucs, pose, cancel), ""))
+                shot = surface_camera.capture(ucs, pose, cancel)
+                if cancel.is_set():
+                    return
+                draft.add_shot(shot, list(pose), cancel=cancel)
+                if not cancel.is_set():
+                    result.set_result((survey, draft))
             except Exception as exc:
                 result.set_exception(exc)
 
@@ -1832,7 +1851,11 @@ class Machine:
             self.surface_rev += 1
         if self.guide:
             if isinstance(self.guide, (SM.ScanGuide, SM.ExtensionGuide)) and self.guide.active and self.survey.views:
-                self.survey.abort_scan()
+                detail = reason or "Получена команда СТОП"
+                self.survey.abort_scan("Обход прерван. " + detail)
+                self.survey.quality["interrupted"] = dict(
+                    phase=self.guide.phase, label=self.guide.label, reason=detail,
+                    heartbeat_age_s=round(time.monotonic() - self.guide.last_seen, 3))
             self.guide = None
             self.surface_rev += 1
             self.surface_notice = reason or "Обход отменён. Для продолжения пересчитайте маршрут"

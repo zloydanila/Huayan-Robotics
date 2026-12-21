@@ -15,6 +15,7 @@
 кронштейна: calib/milling_camera_tip.json, кончик во фланце, находится один раз кликом по метке
 (experiments/milling/surface_scan_try.py --click). Z всегда берётся по касаниям текущей UCS.
 """
+from copy import copy
 import json
 import math
 import os
@@ -566,7 +567,26 @@ class ScanSurvey:
 
     # --- съёмка ---
 
-    def add_shot(self, shot, pose):
+    def capture_draft(self):
+        """Private append-only lists. Published arrays of earlier shots are read-only here."""
+        draft = copy(self)
+        for field in ("shots", "poses", "H", "_wide"):
+            setattr(draft, field, list(getattr(self, field)))
+        draft.reuse = copy(self.reuse)
+        return draft
+
+    def accept_draft(self, draft):
+        """Only the machine tick may publish the completed projection."""
+        if (draft.views != self.views + 1 or draft.digest != self.digest or
+                self.grid is not None or self.candidate is not None or self._verify_block):
+            raise RuntimeError("Состояние карты изменилось. Кадр отброшен")
+        self.require_setup()
+        for field in ("shots", "poses", "H", "_wide", "reuse", "fp", "start_pose", "folder",
+                      "pairs", "spread", "merged", "off_material", "kerb", "off_path", "kerb_path",
+                      "observations", "holes", "conflicts", "quality", "missing", "preview"):
+            setattr(self, field, getattr(draft, field))
+
+    def add_shot(self, shot, pose, *, cancel=None):
         if self.grid is not None or self.candidate is not None:
             raise RuntimeError("Карта уже посчитана. Для нового скана нажмите «Начать заново»")
         if not self.shots:
@@ -575,6 +595,8 @@ class ScanSurvey:
             raise RuntimeError(shot.blocked)
         self.require_calibration()
         self.project_shot(shot, pose)
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("Съёмка отменена")
         if self.reuse:
             self.reuse["added"] += 1
         self._save(shot, pose)
@@ -1843,8 +1865,7 @@ class ScanGuide(Guide):
                   ". Проверьте карту и примените")
 
     def _basic(self, m):
-        if m.stop_requested() or not self.alive():
-            raise RuntimeError("Обход прерван. Потеряна связь со страницей или нажат СТОП")
+        self._require_link(m)
         state = m.arm.read_state()
         if (state.error or state.emergency_stop or getattr(state, "light_curtain_tripped", False)
                 or getattr(state, "paused", False) or not getattr(state, "enabled", True)):

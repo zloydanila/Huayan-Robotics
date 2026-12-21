@@ -604,7 +604,7 @@
     tag($("conn"), st[0], st[1]);
     if (s.offline) tag($("conn"), "hd", "Автономно");
     var build = m.build;
-    $("build-warning").hidden = !s.machine || !!(build && build.version === "S18.6");
+    $("build-warning").hidden = !s.machine || !!(build && build.version === "S18.7");
     var id = build ? build.version + (build.revision ? " · " + build.revision : "") : "версия неизвестна";
     $("mill-build").textContent = "Сервер " + id + (build ? " · E10-L, шаг сверки до " + build.servo_stride : "");
     $("host").title = id;
@@ -1769,13 +1769,17 @@
       title = p.views ? "Осталось узлов — " + p.missing : "Первый кадр Ferret";
       hint = p.views ? "Сместите камеру к серой зоне. Оставьте в кадре минимум три уже измеренных узла." :
         "В кадре нужна контрастная метка на месте одного из касаний UCS, немного в стороне от кромки. Для «По 3 меткам» все три метки UCS должны быть видны одновременно.";
+    } else if (quality && p.error && quality.interrupted) {
+      title = "Обход прерван";
+      hint = "Этап «" + quality.interrupted.label + "». Карта не применяется. " +
+        "Проверьте причину остановки ниже и положение руки. Автоматического продолжения нет.";
     } else if (quality && p.error && quality.placement && quality.placement.extension) {
       var stage = quality.placement.extension.status;
       title = stage === "confirm" ? "Сверьте новые углы" : stage === "blocked" ?
         "Расширение недоступно" : "Рисунок выходит за UCS";
       hint = stage === "blocked" ? "Проверьте причину в карточке примерки. Карта Z отклонена." :
         "Оставьте руку и деталь на месте. Сверьте предложенный контур с заготовкой. До подтверждения действуют прежние углы UCS.";
-    } else if (quality && p.error && quality.edge_error) {
+    } else if (quality && p.error && p.error === quality.edge_error) {
       title = "Не удалось отделить деталь от фона";
       hint = "Сверьте границы детали, ноль рисунка и привязку камеры к кончику. Повторите скан.";
     } else if (quality && p.error && ((edge && edge.blocked) || /заходит за край материала/.test(p.error))) {
@@ -1854,7 +1858,8 @@
     $("sf-title").textContent = title;
     $("sf-info").textContent = hint;
     setHtml($("sf-progress"), bar(100*found/total));
-    $("sf-warning").textContent = p.notice || (!active && !g && p.error) || (!g && frame === 0 && !p.scanning ?
+    $("sf-warning").textContent = (quality && quality.interrupted && quality.interrupted.reason) ||
+      p.notice || (!active && !g && p.error) || (!g && frame === 0 && !p.scanning ?
       "Джойстик в осях базы. Цель и смещения указаны в осях детали." : "");
     var sr = scan && p.scan && p.scan.touches ? p.scan : null;
     $("sf-errors").textContent = sr ? "Наклон к касаниям "+fx(sr.tilt,2)+"°, сдвиг Z "+fx(sr.shift,2)+" мм, покрыто "+fx(sr.cover,1)+"%\n" +

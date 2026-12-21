@@ -150,6 +150,17 @@ class Guide:
     def alive(self):
         return time.monotonic() - self.last_seen < HEARTBEAT
 
+    def link_error(self):
+        age = time.monotonic() - self.last_seen
+        return (f"Потеряна связь со страницей обхода. Нет сигнала от вкладки {age:.2f} с "
+                f"(предел {HEARTBEAT:g} с). Этап «{self.label}»")
+
+    def _require_link(self, m):
+        if m.stop_requested():
+            raise RuntimeError("Получена команда СТОП")
+        if not self.alive():
+            raise RuntimeError(self.link_error())
+
     def _stationary(self, m):
         pose = m._working_pose()
         C.require_orientation(pose, self.rpy)
@@ -394,8 +405,7 @@ class Guide:
 
     def tick(self, m):
         now = time.monotonic()
-        if m.stop_requested() or not self.alive():
-            raise RuntimeError("Обход прерван. Потеряна связь со страницей или нажат СТОП")
+        self._require_link(m)
         state = m.arm.read_state()
         if (state.error or state.emergency_stop or getattr(state, "light_curtain_tripped", False)
                 or getattr(state, "paused", False) or not getattr(state, "enabled", True)):

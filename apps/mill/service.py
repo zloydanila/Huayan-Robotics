@@ -498,7 +498,7 @@ class MillService:
 
     def _watchdog(self):
         if self.machine.guiding and not self.machine.guide.alive():
-            self.machine.stop("Потеряна связь со страницей обхода")
+            self.machine.stop(self.machine.guide.link_error())
         if self.machine.job is not None and time.monotonic() - self._last_heartbeat > HEARTBEAT_TIMEOUT_S:
             self._stop_after_error("страница пропала (нет связи с браузером)")
         if self._jog_until and time.monotonic() > self._jog_until:

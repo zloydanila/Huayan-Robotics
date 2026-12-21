@@ -256,6 +256,11 @@ def capture(ucs, pose, cancel, *, raw=False):
             transform = transform_for(ucs, pose, calibration())
         except (RuntimeError, ValueError, OSError, KeyError, TypeError, ImportError) as exc:
             raise CalibrationError(str(exc)) from exc
+    # A native SDK call (including close) can stall the entire interpreter.
+    # The child only captures a raw frame. Only the parent knows the arm pose.
+    if not raw and os.name == "nt" and not KEEP_OPEN:
+        from rawshan.processes.milling.scan_worker import isolated
+        return isolated(cancel, transform)
     try:
         import pyorbbecsdk  # noqa: F401
         import rawshan.hw.camera.ferret_camera  # noqa: F401

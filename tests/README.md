@@ -1,5 +1,11 @@
 # tests/ — автотесты без робота и камеры
 
+[Обрыв обхода S18.7](../docs/milling_surface.md#скан-камерой) проверяет
+`python -B -m unittest discover -s tests -p 'test_milling_scan_worker.py' -v`.
+Тесты запускают дочерний Python с заменой SDK, проверяют отмену, таймаут,
+повреждение кадра, движение во время съёмки, долгую обработку и пропуск сигнала
+владельца. Приоритет причины остановки проверяет `node tests/mill_servo_controls.cjs`.
+
 `python -B -m unittest discover -s tests -p 'test_milling_servo_air.py'` проверяет
 [пример ServoEsJ 10 мс](../examples/milling/README.md#servoesj-10-мс-в-воздухе),
 подачу при погружении и совпадение углов в двух режимах расчёта.
