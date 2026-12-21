@@ -604,7 +604,7 @@
     tag($("conn"), st[0], st[1]);
     if (s.offline) tag($("conn"), "hd", "Автономно");
     var build = m.build;
-    $("build-warning").hidden = !s.machine || !!(build && build.version === "S18.5");
+    $("build-warning").hidden = !s.machine || !!(build && build.version === "S18.6");
     var id = build ? build.version + (build.revision ? " · " + build.revision : "") : "версия неизвестна";
     $("mill-build").textContent = "Сервер " + id + (build ? " · E10-L, шаг сверки до " + build.servo_stride : "");
     $("host").title = id;

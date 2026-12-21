@@ -471,7 +471,11 @@ window.MillPrep = function (actions) {
     const scan = p.scan, q = scan && scan.quality, v = scan && scan.verification;
     $("sf-quality").hidden = !q || !p.views || !!(p.guide && p.guide.active);
     if ($("sf-quality").hidden) return;
-    const consistent = q.consistent == null ? "" : "\nБез расхождений "+fmt(q.consistent_coverage,2)+"% · "+q.consistent+" из "+q.path_nodes;
+    const compared = Math.max(0, q.measured - q.single);
+    const consistent = q.consistent == null ? "" :
+      q.stitch && q.stitch.connected === false ? "\nНет общего перекрытия для сшивки" :
+      !compared ? "\nНет повторных измерений в полосе реза" :
+      "\nПовторно измерено "+compared+" из "+q.path_nodes+" · без расхождений "+Math.max(0, q.consistent - q.single);
     note("sf-coverage", "Полоса реза с данными · "+fmt(q.coverage,2)+"% · "+q.measured+" из "+q.path_nodes+consistent,
       q.weak || q.conflict || q.edge_error || (q.material_edge && q.material_edge.blocked) ? "problem" : "");
     const warnings = ["По одному кадру "+q.single, "без опоры "+q.weak, "расхождений "+q.conflict];

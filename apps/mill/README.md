@@ -1,6 +1,6 @@
 # Отдельный фрезеровщик
 
-[Запуск и сверка S18.5](../../docs/pc_start.md#проверка-s185).
+[Запуск и сверка S18.6](../../docs/pc_start.md#проверка-s185).
 `MillService` фиксирует ревизию один раз при старте. В `machine.build` видны
 версия, ревизия при доступности Git, шаги сверки G-code и ServoEsJ. Сравните
 `machine.check.timing.model` и `machine.last_servo_error.ik` при отказе.

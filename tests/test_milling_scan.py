@@ -68,6 +68,34 @@ class PureTest(unittest.TestCase):
         _, bad, _ = SM.fill(z, x, y, path)
         self.assertGreater(bad, 0)
 
+    def test_small_crown_with_off_target_start(self):
+        from rawshan.processes.milling.gcode import parse
+        prog = parse(BIG.replace("X100", "X35.145").replace("Y80", "Y32.399"))
+        corners = [[x, y, 0.] for y in (0., 35.41) for x in (0., 38.11)]
+        s = SM.ScanSurvey(prog, "crown", [0.]*3, corners, [0.]*6, [0.]*3, np.zeros(3))
+        s.fp = (np.array([-190., -40.]), np.array([-10., 80.]))
+        s.start_pose = [-100., 20., 150., 0., 0., 0.]
+        blank = np.full((len(s.ye), len(s.xe)), np.nan)
+        s.H = [blank]
+        s._merge()
+        stops = s.plan_stops()
+        self.assertEqual(len(stops), 2)
+        first, last = (np.array(p) for _, p in stops)
+        np.testing.assert_allclose(last, [35.145/2, 32.399/2, 150.])
+        self.assertAlmostEqual(np.linalg.norm(first - last), 8.)
+        self.assertAlmostEqual(np.linalg.norm(first - s.start_pose[:3]) + 8.,
+                               np.linalg.norm(last - s.start_pose[:3]))
+        s.H.append(np.zeros_like(blank))
+        s.solve()
+        self.assertIn("не связаны", s.error)
+        self.assertIsNone(s.candidate)
+        self.assertEqual(s.quality["stitch"]["frame_nodes"], [0, 72])
+        s.H.append(np.full_like(blank, .1))
+        s.solve()
+        self.assertTrue(s.quality["stitch"]["connected"])
+        self.assertEqual(s.quality["single"], 0)
+        self.assertIsNotNone(s.candidate, s.error)
+
     def test_plan_skips_frames_without_path(self):
         path = np.array([[x, 10.0] for x in np.linspace(0, 200, 50)])
         fp = (np.array([0., 0.]), np.array([80., 60.]))

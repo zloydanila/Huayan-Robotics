@@ -362,7 +362,9 @@ def cut_path(prog, zero):
 def check_overlaps(H, dz, pairs):
     """Кадры без общей опоры нельзя сдвигать по Z независимо."""
     if not Q.connected(H, pairs):
-        raise RuntimeError("Кадры не связаны. Нет общего перекрытия для сшивки на детали. Переснимите скан")
+        counts = ", ".join(f"№{i}: {int(np.isfinite(h).sum())}" for i, h in enumerate(H))
+        raise RuntimeError("Кадры не связаны. Для перекрытия нужны минимум 5 общих узлов. "
+                           f"Узлов по кадрам с полями ({counts}). Проверьте, видит ли камера рисунок в начале скана")
     worst = 0.
     for i, j, _, _ in pairs:
         both = np.isfinite(H[i]) & np.isfinite(H[j])
@@ -894,6 +896,17 @@ class ScanSurvey:
             low, high = np.minimum(lo + half, (lo+hi)/2), np.maximum(hi - half, (lo+hi)/2)
             centers.extend(Q.cover(self.x, self.y, missing, None, 2*half, (low, high),
                                    centers, MAX_FRAMES + 1 - len(centers)))
+        # On a small job frame 0 can see the table beside the drawing.
+        # Add a stop ON the already planned segment, never beyond the centre.
+        # Keep both working footprints over the entire drawing.
+        if (len(centers) == 1 and len(self.H) == 1 and
+                np.count_nonzero(self.observations[self.band]) < 5 and
+                np.all(hi - lo <= 2 * half)):
+            target = np.asarray(centers[0])
+            toward_start = c0 - target
+            distance = float(np.linalg.norm(toward_start))
+            if distance >= 10.0:
+                centers.insert(0, tuple(target + toward_start * (min(8., MARGIN) / distance)))
         if len(centers) > MAX_FRAMES:
             raise RuntimeError(f"Нужно {len(centers)} кадров (больше {MAX_FRAMES}). Отведите камеру дальше")
         return self._positions(centers)
@@ -922,6 +935,10 @@ class ScanSurvey:
                                      self.x, self.y, NODE_CONFLICT)
             for i in self._retaken:
                 report["offsets_mm"][i] = None
+            # pair_count describes conflicts only, not geometrical overlap.
+            report.update(frame_nodes=[int(np.isfinite(self._crop(h)).sum()) for h in active],
+                          overlap_pairs=[dict(frames=[i, j], nodes=n) for i, j, n, _ in self.pairs],
+                          connected=Q.connected(active, self.pairs))
             q.update(stitch=report, retake=self._retake_info, hole_zones=Q.zones(self.holes, self.x, self.y))
             q["zones"] = Q.zones(self.conflicts, self.x, self.y) if self.conflicts.any() else q["hole_zones"]
             Z = self.merged

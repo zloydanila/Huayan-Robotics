@@ -47,7 +47,15 @@ assert.equal(images.length,3);
 prep.quality(p,true);
 assert.match(nodes["sf-quality-note"].textContent, /X 20,0…30,0.*Y 10,0…15,0.*ниже материала 2.*у кромки 1/);
 assert.ok(nodes["sf-rescan"].hidden);
-console.log("Ferret cut preview and edge counts OK");
+const small = {...p, views:2, scan:{quality:{...p.scan.quality, measured:51, path_nodes:51,
+  coverage:100, single:51, consistent:51, conflict:0, material_edge:null, stitch:{connected:false}}}};
+prep.quality(small,true);
+assert.match(nodes["sf-coverage"].textContent, /Нет общего перекрытия/);
+assert.doesNotMatch(nodes["sf-coverage"].textContent, /без расхождений/i);
+Object.assign(small.scan.quality, {single:1,stitch:{connected:true}});
+prep.quality(small,true);
+assert.match(nodes["sf-coverage"].textContent, /Повторно измерено 50 из 51 · без расхождений 50/);
+console.log("Ferret cut preview, overlap and edge counts OK");
 
 // The proposal stays bound to the reviewed revision. The operator must explicitly
 // accept, and neither a sparse preview nor a partial measurement can enable it.
