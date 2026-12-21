@@ -12,8 +12,8 @@
      (убирает наклон от погрешности hand-eye и длину фрезы), проверка «по очереди», карта -> surface.Grid.
 
 Где кончик фрезы относительно камеры вбок, касания UCS не дают (все с одной ориентацией). Это свойство
-кронштейна: calib/milling_camera_tip.json, кончик во фланце, находится один раз кликом по метке
-(experiments/milling/surface_scan_try.py --click). Z всегда берётся по касаниям текущей UCS.
+кронштейна: calib/milling_camera_tip.json, кончик во фланце, измеряется по трём меткам
+(experiments.milling.ferret_tip). Z всегда берётся по касаниям текущей UCS.
 """
 from copy import copy
 import json
@@ -75,7 +75,11 @@ def tip_flange():
     if not os.path.isfile(TIP_FILE):
         return None
     with open(TIP_FILE, encoding="utf-8") as f:
-        t = np.asarray(json.load(f)["tip_flange"], float)
+        data = json.load(f)
+    from rawshan.calib.to_base import camera_pair
+    if data.get("pair_id") != camera_pair()[1]:
+        return None
+    t = np.asarray(data["tip_flange"], float)
     return t if t.shape == (3,) and np.isfinite(t).all() else None
 
 
@@ -480,8 +484,8 @@ class ScanSurvey:
 
     def __init__(self, prog, digest, zero, corners, ucs, cut_rpy, tip):
         if tip is None:
-            raise RuntimeError("Нет смещения фрезы от камеры (calib/milling_camera_tip.json). Один раз: "
-                               "experiments/milling/surface_scan_try.py --click по чёткой метке касания")
+            raise RuntimeError("Нет актуальной привязки кончика (calib/milling_camera_tip.json). "
+                               "Измерьте его по трём меткам через experiments.milling.ferret_tip")
         if cut_rpy is None:
             raise RuntimeError("Нужна UCS «по фрезе» (ориентация фрезы из точки 1)")
         self.digest, self.zero, self.ucs = digest, list(zero), list(ucs)
@@ -961,14 +965,32 @@ class ScanSurvey:
             report.update(frame_nodes=[int(np.isfinite(self._crop(h)).sum()) for h in active],
                           overlap_pairs=[dict(frames=[i, j], nodes=n) for i, j, n, _ in self.pairs],
                           connected=Q.connected(active, self.pairs))
+            worst = int(np.argmax(np.abs(dz)))
+            report.update(shift_limit_mm=MAX_SEAM, max_shift_mm=float(abs(dz[worst])),
+                          max_shift_frame=worst, shift_blocked=bool(abs(dz[worst]) > MAX_SEAM),
+                          cut_rpy=self.cut_rpy, tip_flange_mm=self.tip.tolist(),
+                          offset_ucs_mm=self.offset.tolist(), trend=None)
+            if report["connected"] and len(self.poses) == len(active):
+                ids = [i for i, h in enumerate(active) if np.isfinite(h).any()]
+                base = self.poses[ids[0]]
+                if all(U.axis_angle_deg(base, self.poses[i]) <= .1 for i in ids):
+                    xyz = np.array([U.to_ucs(self.ucs, self.poses[i][:3]) for i in ids])
+                    if np.ptp(xyz[:, 2]) <= G.POSE_TOL:
+                        report["trend"] = Q.shift_trend(xyz[:, :2], dz[ids], NODE_CONFLICT)
             q.update(stitch=report, retake=self._retake_info, hole_zones=Q.zones(self.holes, self.x, self.y))
             q["zones"] = Q.zones(self.conflicts, self.x, self.y) if self.conflicts.any() else q["hole_zones"]
             Z = self.merged
             xs, ys = self.xe, self.ye
             notes = []
-            if np.max(np.abs(dz)) > MAX_SEAM:
-                raise RuntimeError(f"Кадры расходятся по Z на {np.max(np.abs(dz)):.1f} мм. Проверьте калибровку "
-                                   "камеры (hand-eye) и что рука стояла неподвижно")
+            if report["shift_blocked"]:
+                trend = report["trend"]
+                advice = ("Проверьте крепление камеры и неподвижность при съёмке. "
+                          "Повторите привязку камеры и кончика")
+                if trend and trend["systematic"]:
+                    advice = (f"Поправка зависит от положения руки. Эквивалентный наклон "
+                              f"{trend['angle_deg']:.2f}°. " + advice)
+                raise RuntimeError(f"Кадры расходятся по Z. Для кадра {worst} нужна поправка {dz[worst]:+.3f} мм "
+                                   f"при пределе {MAX_SEAM:g} мм. " + advice)
             seam_error = check_overlaps(active, dz, self.pairs)
             report["p90_max_mm"] = seam_error
             if q["edge_error"]:
@@ -997,7 +1019,11 @@ class ScanSurvey:
                 scan_reuse.plan(self)
             share = float(self.conflicts.sum()) / max(1, int(self.band.sum()))
             cluster = conflict_cluster(self.conflicts) if self.conflicts.any() else 0
-            if self.conflicts.any() and share <= CONFLICT_SHARE and cluster < CONFLICT_CLUSTER:
+            # An isolated disagreement can still put the median outside the
+            # tolerance of both observations right under the cutter.
+            severe = self.cut_support & self.conflicts & (self.spread > 2 * NODE_CONFLICT)
+            if (self.conflicts.any() and not severe.any() and
+                    share <= CONFLICT_SHARE and cluster < CONFLICT_CLUSTER):
                 notes.append(f"{int(self.conflicts.sum())} отдельных узлов у реза с разбросом кадров больше "
                              f"{NODE_CONFLICT:g} мм ({100 * share:.1f} %, пятна до {cluster}) -- взята медиана кадров")
             elif self.conflicts.any():

@@ -121,6 +121,23 @@ def connected(H, pairs):
             return seen == active
 
 
+def shift_trend(xy, shifts, limit):
+    """Diagnostic only. Estimate reproducibility of frame shifts across XY, never correct a map."""
+    p = np.asarray(xy, float)
+    z = np.asarray(shifts, float)
+    if len(z) < 5 or p.shape != (len(z), 2) or not np.isfinite(p).all() or not np.isfinite(z).all():
+        return None
+    x = p - p.mean(axis=0)
+    # An almost straight line of shots cannot resolve both slopes.
+    if np.linalg.svd(x, compute_uv=False)[-1] / math.sqrt(len(z)) < 10.:
+        return None
+    a = np.linalg.lstsq(x, z - z.mean(), rcond=None)[0]
+    residual = float(np.max(np.abs(z - z.mean() - x @ a)))
+    return dict(x_per_100_mm=round(float(a[0]*100), 3), y_per_100_mm=round(float(a[1]*100), 3),
+                angle_deg=round(math.degrees(math.atan(float(np.linalg.norm(a)))), 3),
+                max_residual_mm=round(residual, 4), systematic=bool(residual <= limit))
+
+
 def stitch_report(heights, offsets, conflicts, xs, ys, limit):
     """Contributors to *all* disputed nodes. The worst pair alone may not be at fault."""
     report = dict(limit_mm=limit, offsets_mm=[round(float(d), 5) for d in offsets],

@@ -4,7 +4,9 @@
 После изменения крепления прежнюю привязку нужно проверить заново. [Демонстрация покраски](simulation.md#покраска-3d)
 использует виртуальное крепление и не проверяет калибровку установки.
 
-Код: `rawshan/calib/`. Тесты: `tests/test_handeye*.py`. Ветка: `hand-eye`.
+**Текущий порядок S18.8** · [Повторная калибровка на Windows](ferret_recalibration.md). Сначала запустите `python -m rawshan.calib.collect --check-only`, проверьте результат и только затем сохраните пару из одной серии. При изменении привязки измерьте кончик заново. Ниже сохранены устройство решателя и история первоначальной ветки `hand-eye`.
+
+Код в `rawshan/calib/`. Проверки в `tests/test_handeye*.py` и `tests/test_milling_camera_calibration.py`.
 
 ## Зачем
 
@@ -74,7 +76,7 @@
   кадре хорошая (≥ 40 углов, ошибка ≤ 0,6 px).
 - Всё пишется в `data/handeye_runs/<время>/` (`poses.json` + снимки), результат —
   `calib/hand_eye.json`. Пересчитать без плохих поз: `--solve <папка> --drop 3,7`.
-- Статус: код и 9 тестов в ветке, **на роботе ещё не запускался**.
+- В S18.8 контролируется неподвижность до и после серии. Один список исключений действует на оба расчёта. Запись создаёт два файла с общим идентификатором.
 
 ### Тесты
 `tests/test_handeye.py` (13), `tests/test_handeye_solve.py` (8), `tests/test_handeye_collect.py` (9,
@@ -125,7 +127,7 @@
 
 ```powershell
 .\.venv\Scripts\python.exe rawshan\calib\calib_color.py      # K и искажения цветной камеры
-.\.venv\Scripts\python.exe rawshan\calib\collect.py          # сбор поз + расчёт hand-eye
-.\.venv\Scripts\python.exe rawshan\calib\collect.py --solve data\handeye_runs\<время> --drop 3,7
+.\.venv\Scripts\python.exe -m rawshan.calib.collect --check-only
+.\.venv\Scripts\python.exe -m rawshan.calib.collect --check-only --solve ".\data\handeye_runs\ИМЯ_СЕРИИ"
 .\.venv\Scripts\python.exe -m unittest tests.test_handeye tests.test_handeye_solve tests.test_handeye_collect -v
 ```

@@ -8,8 +8,8 @@ Run with the Rawshan web server STOPPED (it owns the camera), from the repo root
     .\.venv\Scripts\python.exe rawshan\calib\collect.py
 Window: color image with the found corners. Put the arm in a pose, wait until it stands
 still, press SPACE -> the board pose (camera) + flange pose (controller) are stored.
-15-20 poses: camera 25-35 cm from the board, tilted 15-30 deg in DIFFERENT directions
-(left/right/up/down, plus some roll), board well inside the picture. Q / Esc -> solve.
+15-20 poses: camera 25-30 cm from the board, tilted 15-30 deg in DIFFERENT directions
+(left/right/up/down, plus some roll), board well inside the picture. Q / Esc -> solve. Pass --check-only to leave calibration unchanged.
 Everything goes to data/handeye_runs/<time>/ (poses.json + pictures + the depth image of each
 pose, averaged); the results to calib/hand_eye.json (camera on the flange) and
 calib/color_depth.json (depth sensor vs color camera, from the same poses).
@@ -21,6 +21,10 @@ import argparse
 import json
 import os
 import sys
+import shutil
+import tempfile
+import uuid
+from pathlib import Path
 import time
 from types import SimpleNamespace
 
@@ -92,7 +96,11 @@ def _call(cps, fn, *args):
     ret = getattr(cps, fn)(*args, res)
     if ret != 0:
         raise RuntimeError(f"{fn}: код {ret}")
-    return [float(v) for v in res]
+    values = [float(v) for v in res]
+    required = 4 if fn == "HRIF_RPY2Quaternion" else 6
+    if len(values) < required or not np.isfinite(values[:required]).all():
+        raise RuntimeError(f"{fn} вернул некорректные данные. Проверьте связь с контроллером")
+    return values
 
 
 def check_rpy_convention(cps, poses=((10, 20, 30), (-35, 15, 120), (170, -60, -45))):
@@ -101,7 +109,10 @@ def check_rpy_convention(cps, poses=((10, 20, 30), (-35, 15, 120), (170, -60, -4
     worst = 0.0
     for rx, ry, rz in poses:
         w, x, y, z = _call(cps, "HRIF_RPY2Quaternion", BOX, rx, ry, rz)[:4]
-        q = np.array([w, x, y, z]) / np.linalg.norm([w, x, y, z])
+        norm = np.linalg.norm([w, x, y, z])
+        if not np.isfinite(norm) or norm < 1e-6:
+            raise RuntimeError("Контроллер вернул некорректный кватернион")
+        q = np.array([w, x, y, z]) / norm
         dot = abs(float(np.dot(q, R_to_quat(rpy_to_R(rx, ry, rz)))))
         worst = max(worst, float(np.degrees(2 * np.arccos(min(1.0, dot)))))
     return worst
@@ -120,11 +131,13 @@ def read_flange_still(cps):
     f1, _ = read_flange(cps)
     time.sleep(0.3)
     f2, joints = read_flange(cps)
+    return (f2, joints) if same_pose(f1, f2) else None
+
+
+def same_pose(f1, f2):
     d_mm = float(np.linalg.norm(np.subtract(f1[:3], f2[:3])))
     d_deg = S.angle_deg(rpy_to_R(*f1[3:]), rpy_to_R(*f2[3:]))
-    if d_mm > STILL_MM or d_deg > STILL_DEG:
-        return None
-    return f2, joints
+    return d_mm <= STILL_MM and d_deg <= STILL_DEG
 
 
 def tilt_coverage(board_poses):
@@ -159,9 +172,12 @@ def average_depth(cam, first, n=10):
     acc = np.zeros(first.shape, np.float64)
     cnt = np.zeros(first.shape, np.float64)
     frames = [first]
+    deadline = time.monotonic() + 10
     while len(frames) < n:
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Обрыв глубины Ferret, принято {len(frames)}/{n} кадров")
         f = cam.read(timeout_ms=500)
-        if f is not None:
+        if f is not None and f.depth_mm is not None and f.depth_mm.shape == first.shape:
             frames.append(f.depth_mm)
     for d in frames:
         ok = d > 0
@@ -180,7 +196,10 @@ def load_run(folder):
 def solve_run(run, drop=()):
     """run: dict as in poses.json. drop: 1-based numbers of poses to leave out.
     Returns (X, residuals, kept numbers)."""
-    keep = [i for i in range(len(run["poses"])) if i + 1 not in set(drop)]
+    excluded = set(drop)
+    if not excluded.issubset(range(1, len(run["poses"]) + 1)):
+        raise ValueError("Проверьте номера исключённых поз")
+    keep = [i for i in range(len(run["poses"])) if i + 1 not in excluded]
     F = [pose_to_T(run["poses"][i]["flange"]) for i in keep]
     C = [np.array(run["poses"][i]["T_cam_board"]) for i in keep]
     X = S.solve(F, C)
@@ -244,16 +263,22 @@ def collect():
               f"{np.linalg.norm(np.subtract(fk_tcp[:3], act_tcp[:3])):.3f} мм")
         run["tcp_on_pendant"] = tcp
 
-        os.makedirs(folder, exist_ok=True)
+        os.makedirs(folder, exist_ok=False)
         cam = FerretCamera()
         ci = cam.intrinsics
         run["depth_intrinsics"] = dict(fx=ci.fx, fy=ci.fy, cx=ci.cx, cy=ci.cy, width=ci.width, height=ci.height)
         win = "hand-eye: SPACE = keep pose, Q = finish"
         msg, msg_t = "", 0.0
+        last_frame = time.monotonic()
         while True:
             f = cam.read(timeout_ms=500)
             if f is None:
+                if time.monotonic() - last_frame > 10:
+                    sys.exit("Нет совместных кадров цвета и глубины за 10 с. Калибровки не изменены")
+                if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                    break
                 continue
+            last_frame = time.monotonic()
             gray = cv2.cvtColor(f.color_bgr, cv2.COLOR_BGR2GRAY)
             r = board.detect(gray, K, dist)
             show = f.color_bgr.copy()
@@ -300,17 +325,30 @@ def collect():
                 print("не сохранено: на свежем кадре доска хуже -- повторите")
                 continue
             flange, joints = still
+            try:
+                depth = average_depth(cam, f2.depth_mm)
+            except RuntimeError as e:
+                print("Поза не сохранена.", e)
+                continue
+            share = depth_on_board(depth, r2[0], ci)
+            if share < .5:
+                print(f"Поза не сохранена. Глубина на доске {share * 100:.0f}%, требуется хотя бы 50%")
+                msg, msg_t = "not kept: depth < 50%", time.time()
+                continue
+            last = read_flange_still(cps)
+            if last is None or not same_pose(flange, last[0]):
+                print("Поза изменилась во время съёмки. Замер отброшен")
+                continue
             n = len(run["poses"]) + 1
             cv2.imwrite(os.path.join(folder, f"pose_{n:02d}.png"), f2.color_bgr)
-            np.save(os.path.join(folder, f"pose_{n:02d}_depth.npy"), average_depth(cam, f2.depth_mm))
+            np.save(os.path.join(folder, f"pose_{n:02d}_depth.npy"), depth)
             run["poses"].append(dict(flange=flange, joints=joints, T_cam_board=r2[0].tolist(),
                                      corners=r2[1], err_px=r2[2]))
             with open(os.path.join(folder, "poses.json"), "w", encoding="utf-8") as fp:
                 json.dump(run, fp, indent=1, ensure_ascii=False)
-            share = depth_on_board(f2.depth_mm, r2[0], ci)
             print(f"поза {n}: углов {r2[1]}, ошибка {r2[2]:.2f} px, фланец "
                   f"{np.round(flange[:3], 1).tolist()} мм {np.round(flange[3:], 1).tolist()}°, глубина на доске "
-                  f"{share * 100:.0f}%" + ("" if share >= 0.5 else " -- ДАЛЕКО для глубины: для цвет<->глубина не пойдёт"))
+                  f"{share * 100:.0f}%")
             msg, msg_t = f"pose {n} kept", time.time()
     finally:
         if cam is not None:
@@ -319,40 +357,87 @@ def collect():
         cps.HRIF_DisConnect(BOX)
 
     print(f"\nСохранено поз: {len(run['poses'])} -> {folder}")
+    if not run["poses"]:
+        sys.exit("Нет принятых поз. Калибровки не изменены")
     return folder
 
 
-def solve_and_save(folder, drop=()):
+def save_pair(folder, X, res, count, T, depth_result):
+    """Stage both files first. Restore originals on write errors, reject mixed pairs on load."""
+    from rawshan.calib import color_depth as CD
+    targets = [Path(RESULT_FILE), Path(CD.RESULT_FILE)]
+    backup = Path(tempfile.mkdtemp(prefix="before_", dir=folder))
+    pair_id = uuid.uuid4().hex
+    with tempfile.TemporaryDirectory(dir=targets[0].parent) as tmp:
+        staged = [Path(tmp) / p.name for p in targets]
+        S.save(staged[0], X, res, count)
+        CD.save(T, depth_result, path=staged[1])
+        for p, src in zip(targets, staged):
+            data = json.loads(src.read_text(encoding="utf-8"))
+            data["pair_id"] = pair_id
+            src.write_text(json.dumps(data, indent=2, allow_nan=False), encoding="utf-8")
+            if p.exists():
+                shutil.copy2(p, backup / p.name)
+        replaced = []
+        try:
+            for src, dst in zip(staged, targets):
+                os.replace(src, dst)
+                replaced.append(dst)
+        except OSError:
+            for dst in replaced:
+                old = backup / dst.name
+                if old.exists():
+                    rollback = Path(tmp) / dst.name
+                    shutil.copy2(old, rollback)
+                    os.replace(rollback, dst)
+                else:
+                    dst.unlink()
+            raise
+    print(f"Сохранены обе привязки. Предыдущие файлы в {backup}")
+    print("Для скана Z заново измерьте кончик фрезы через experiments.milling.ferret_tip")
+
+
+def solve_and_save(folder, drop=(), *, check_only=False):
     run = load_run(folder)
     try:
         X, res, numbers = solve_run(run, drop)
     except ValueError as e:
         sys.exit(f"Не решается: {e}")
     report(X, res, numbers, [pose_to_T(run["poses"][i - 1]["flange"]) for i in numbers])
-    S.save(RESULT_FILE, X, res, len(numbers))
-    print(f"\nСохранено: {RESULT_FILE}  (позы {numbers})")
     from rawshan.calib import color_depth as CD
     try:
-        T, r = CD.solve_run(folder)
+        T, r = CD.solve_run(folder, drop=drop)
     except (ValueError, FileNotFoundError) as e:
-        print(f"\nЦвет <-> глубина не посчитано: {e}")
-        return
+        sys.exit(f"Цвет и глубина не согласованы. Обе привязки оставлены без изменений. {e}")
     t = T[:3, 3]
     print(f"\nДатчик глубины относительно цветной камеры: сдвиг X={t[0]:.1f} Y={t[1]:.1f} Z={t[2]:.1f} мм, "
           f"поворот {S.angle_deg(T[:3, :3], np.eye(3)):.2f}°; по {r['n_used']} позам плоскость доски сходится "
           f"в среднем до {r['mean_mm']:.2f} мм / {r['mean_deg']:.2f}° (худшая {r['max_mm']:.2f} мм / {r['max_deg']:.2f}°)")
-    CD.save(T, r)
-    print(f"Сохранено: {CD.RESULT_FILE}")
+    poses = [run["poses"][i - 1] for i in numbers]
+    cov = tilt_coverage([p["T_cam_board"] for p in poses])
+    spread = rotation_spread_deg([pose_to_T(p["flange"]) for p in poses])
+    if min(cov.values()) < TILT_NEED or spread[1] < 10:
+        sys.exit(f"Мало разных наклонов. {cov}, нужно по {TILT_NEED} в каждую сторону и разброс "
+                 "не менее 10° по двум осям. Калибровки не изменены")
+    if not (np.isfinite([X, T]).all() and res["mean_mm"] < 1 and res["mean_deg"] < .3
+            and r["mean_mm"] < 1 and r["mean_deg"] < .3):
+        sys.exit("Слишком большой разброс. Нужны средние ошибки < 1 мм и < 0,3° в обоих расчётах. "
+                 "Проверьте позы и крепление. Калибровки не изменены")
+    if check_only:
+        print(f"Проверка пройдена. Калибровки не изменены. Серия {folder}")
+        return
+    save_pair(folder, X, res, len(numbers), T, r)
 
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--check-only", action="store_true", help="расчёт без замены файлов калибровки")
     ap.add_argument("--solve", help="folder of a saved run (skip collection)")
     ap.add_argument("--drop", default="", help="pose numbers to leave out, e.g. 3,7")
     a = ap.parse_args()
     drop = [int(x) for x in a.drop.split(",") if x.strip()]
     folder = a.solve or collect()
-    solve_and_save(folder, drop)
+    solve_and_save(folder, drop, check_only=a.check_only)
 
 
 if __name__ == "__main__":

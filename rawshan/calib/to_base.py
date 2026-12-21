@@ -21,14 +21,24 @@ import numpy as np
 from rawshan.core.paths import RUNS_DIR, calib_file
 
 
+def camera_pair():
+    """Load each file once. Legacy installations have no pair_id on either side."""
+    from rawshan.calib import color_depth
+    try:
+        with open(calib_file("hand_eye.json"), encoding="utf-8") as f:
+            he = json.load(f)
+        with open(color_depth.RESULT_FILE, encoding="utf-8") as f:
+            cd = json.load(f)
+    except FileNotFoundError:
+        return None, None
+    if he.get("pair_id") != cd.get("pair_id"):
+        raise RuntimeError("Разные серии hand_eye и color_depth. Восстановите оба файла из одной копии")
+    return (np.array(he["T_flange_cam"], float), np.array(cd["T_color_depth"], float)), he.get("pair_id")
+
+
 def calibration():
     """(T_flange_color, T_color_depth) or None if either calibration file is missing."""
-    from rawshan.calib import color_depth
-    from rawshan.calib import solve as S
-    he = calib_file("hand_eye.json")
-    if not (os.path.isfile(he) and os.path.isfile(color_depth.RESULT_FILE)):
-        return None
-    return S.load(he), color_depth.load()
+    return camera_pair()[0]
 
 
 def pose_to_T(p):

@@ -133,7 +133,7 @@ def solve_from_images(poses, depths, intr, T0=None):
     return T, res
 
 
-def solve_run(folder):
+def solve_run(folder, drop=()):
     """A hand-eye run (collect.py) with depth saved per pose -> T_depth_color."""
     from rawshan.hw.camera.depth_pattern import apply_pattern
     with open(os.path.join(folder, "poses.json"), encoding="utf-8") as f:
@@ -141,7 +141,10 @@ def solve_run(folder):
     if not run.get("depth_intrinsics"):
         raise ValueError("в этом сборе нет глубины (старый collect.py) -- соберите позы заново")
     poses, depths = [], []
+    excluded = set(drop)
     for i, p in enumerate(run["poses"], start=1):
+        if i in excluded:
+            continue
         fn = os.path.join(folder, f"pose_{i:02d}_depth.npy")
         if os.path.isfile(fn):
             poses.append(np.array(p["T_cam_board"]))

@@ -1,5 +1,11 @@
 # tests/ — автотесты без робота и камеры
 
+[Привязку Ferret и сшивку S18.8](../docs/ferret_recalibration.md) проверяет
+`python -B -m unittest discover -s tests -p 'test_milling_camera_calibration.py' -v`.
+Проверяются отказы записи, устаревший кончик, исключение поз, чтение контроллера,
+неподвижность, три метки и блокировки карты. Интерфейс проверяют
+`node tests/mill_scan_overlay.cjs` и `node tests/mill_servo_controls.cjs`.
+
 [Обрыв обхода S18.7](../docs/milling_surface.md#скан-камерой) проверяет
 `python -B -m unittest discover -s tests -p 'test_milling_scan_worker.py' -v`.
 Тесты запускают дочерний Python с заменой SDK, проверяют отмену, таймаут,

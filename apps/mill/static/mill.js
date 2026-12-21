@@ -604,7 +604,7 @@
     tag($("conn"), st[0], st[1]);
     if (s.offline) tag($("conn"), "hd", "Автономно");
     var build = m.build;
-    $("build-warning").hidden = !s.machine || !!(build && build.version === "S18.7");
+    $("build-warning").hidden = !s.machine || !!(build && build.version === "S18.8");
     var id = build ? build.version + (build.revision ? " · " + build.revision : "") : "версия неизвестна";
     $("mill-build").textContent = "Сервер " + id + (build ? " · E10-L, шаг сверки до " + build.servo_stride : "");
     $("host").title = id;
@@ -1773,6 +1773,10 @@
       title = "Обход прерван";
       hint = "Этап «" + quality.interrupted.label + "». Карта не применяется. " +
         "Проверьте причину остановки ниже и положение руки. Автоматического продолжения нет.";
+    } else if (quality && p.error && quality.stitch && quality.stitch.shift_blocked) {
+      title = "Слишком большая поправка Z между кадрами";
+      hint = "Карта заблокирована. Сохраните проверку Z. Проверьте крепление и привязку Ferret по доске ChArUco. " +
+        "После проверки заново привяжите кончик фрезы и снимите UCS.";
     } else if (quality && p.error && quality.placement && quality.placement.extension) {
       var stage = quality.placement.extension.status;
       title = stage === "confirm" ? "Сверьте новые углы" : stage === "blocked" ?

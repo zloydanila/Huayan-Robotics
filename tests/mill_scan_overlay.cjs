@@ -55,6 +55,10 @@ assert.doesNotMatch(nodes["sf-coverage"].textContent, /без расхожден
 Object.assign(small.scan.quality, {single:1,stitch:{connected:true}});
 prep.quality(small,true);
 assert.match(nodes["sf-coverage"].textContent, /Повторно измерено 50 из 51 · без расхождений 50/);
+Object.assign(small.scan.quality, {conflict:94, stitch:{connected:true,shift_blocked:true, max_shift_frame:7,
+  max_shift_mm:6.63882,shift_limit_mm:3,limit_mm:.5,peak_mm:12.257,worst:{frames:[2,5],x:15,y:232.61}}});
+prep.quality(small,true);
+assert.match(nodes["sf-quality-note"].textContent, /кадра №7.*6,64.*3,0.*Локальный разброс.*12,257.*2 и 5/);
 console.log("Ferret cut preview, overlap and edge counts OK");
 
 // The proposal stays bound to the reviewed revision. The operator must explicitly

@@ -488,7 +488,11 @@ window.MillPrep = function (actions) {
       }
     }
     const st = q.stitch, worst = st && st.worst;
-    if (q.conflict && worst) warnings.push("Максимум "+
+    if (st && st.shift_blocked) {
+      warnings.unshift("Поправка целого кадра №" + st.max_shift_frame + " по Z " +
+        fmt(st.max_shift_mm, 2) + " мм по модулю при пределе " + fmt(st.shift_limit_mm, 1) + " мм");
+    }
+    if (q.conflict && worst) warnings.push("Локальный разброс после сшивки до "+
       (Number(st.peak_mm.toFixed(3)) <= st.limit_mm ? "чуть больше "+fmt(st.limit_mm,2) : fmt(st.peak_mm,3))+
       " мм при допуске "+fmt(st.limit_mm,2)+
       " мм. Кадры "+worst.frames.join(" и ")+", X "+fmt(worst.x)+" Y "+fmt(worst.y)+" мм");
