@@ -158,7 +158,7 @@ class Calibration(unittest.TestCase):
         np.testing.assert_allclose(tip, expected)
         self.assertLess(spread, 1e-8)
         points[-1, 2] += .51
-        with self.assertRaisesRegex(ValueError, 'расходятся'):
+        with self.assertRaisesRegex(ValueError, r'расходятся.*3: X [-+]0\.00 Y [-+]0\.00 Z \+0\.34'):
             FT.measure(shot, marks, ucs, rpy, corners)
         del marks[3]
         with self.assertRaises(ValueError):

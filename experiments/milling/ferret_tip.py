@@ -32,16 +32,22 @@ def observe(cps, ucs, rpy):
 def measure(shot, marks, ucs, rpy, corners):
     if not {1, 2, 3}.issubset(marks):
         raise ValueError("Укажите центры всех трёх меток касаний 1, 2, 3")
-    offsets = []
-    for k, (frame, x, y) in marks.items():
+    offsets, keys = [], []
+    for k, (frame, x, y) in sorted(marks.items()):
         if frame != 0 or not 1 <= k <= len(corners) or corners[k - 1] is None:
             raise ValueError("Метка не соответствует касанию")
         offsets.append(shot.point(x, y) - np.asarray(corners[k - 1]))
+        keys.append(k)
     vectors = np.asarray(offsets, float)
     spread = float(np.max(np.linalg.norm(vectors[:, None] - vectors[None, :], axis=2)))
+    # Какая метка и по какой оси выбивается: X/Y -- касание или клик, Z -- глубина под меткой.
+    detail = "; ".join(f"{k}: X {d[0]:+.2f} Y {d[1]:+.2f} Z {d[2]:+.2f}"
+                       for k, d in zip(keys, vectors - vectors.mean(axis=0)))
+    print(f"Отклонение меток от среднего в осях UCS, мм. {detail}")
     if not np.isfinite(spread) or spread > scan_map.MAX_LOO:
         raise ValueError(f"Метки расходятся на {spread:.3f} мм. Допуск {scan_map.MAX_LOO:g} мм. "
-                         "Проверьте номера, клики, касания и привязку камеры")
+                         f"Отклонения от среднего: {detail}. "
+                         "По X/Y -- касание или клик этой метки, по Z -- глубина под ней")
     tip = U.rot(*rpy).T @ U.rot(*ucs[3:6]) @ vectors.mean(axis=0)
     return tip, spread
 
