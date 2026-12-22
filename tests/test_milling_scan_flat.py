@@ -11,6 +11,7 @@ import numpy as np
 
 from test_milling_rescan import survey
 from rawshan.processes.milling import scan_map as SM
+from rawshan.processes.milling.surface_camera import Shot
 
 
 class Flat(unittest.TestCase):
@@ -47,6 +48,37 @@ class Flat(unittest.TestCase):
             SM._FLAT.clear()
             d = np.ones((800, 1280), np.float32)
             self.assertIs(SM.corrected_depth(SimpleNamespace(depth=d)), d)
+
+
+class FrameEdges(unittest.TestCase):
+    """2026-12-22: края кадра Ferret не идут ни в карту, ни в план обхода."""
+    def shot(self):
+        depth = np.full((800, 1280), 250.0, np.float32)
+        depth[:, :400] = 251.0                                         # ложная ступенька у краёв
+        depth[:, 1160:] = 251.0
+        t = np.diag([1.0, -1.0, -1.0, 1.0])
+        t[2, 3] = 250.0
+        return Shot(depth, SimpleNamespace(cx=640.0, cy=400.0, fx=1000.0, fy=1000.0), t, b"")
+
+    def test_edges_out_of_map_and_plan_frame_untouched(self):
+        s = self.shot()
+        before = s.depth.copy()
+        xs, ys = np.arange(-150.0, 151.0, 5.0), np.arange(-80.0, 81.0, 5.0)
+        with patch.object(SM, "FLAT_FILE", "/nonexistent/flat.json"):
+            SM._FLAT.clear()
+            z = SM.sample_heights(s, xs, ys, np.zeros(3))
+        self.assertTrue(np.isnan(z[:, xs < -65]).all())
+        self.assertTrue(np.isnan(z[:, xs > 135]).all())
+        mid = z[:, (xs > -55) & (xs < 125)]
+        np.testing.assert_allclose(mid, 0.0, atol=1e-3)
+        lo, hi = SM.footprint(s)
+        self.assertGreater(lo[0], -61)
+        self.assertLess(hi[0], 131)
+        np.testing.assert_array_equal(s.depth, before)
+
+    def test_other_frame_sizes_not_trimmed(self):
+        d = np.ones((60, 80), np.float32)
+        self.assertIs(SM.trim_edges(d), d)
 
 
 class Spread(unittest.TestCase):

@@ -118,10 +118,25 @@ def corrected_depth(shot):
     return np.where(shot.depth > 0, shot.depth + F, 0).astype(shot.depth.dtype)
 
 
+FRAME_SHAPE = (800, 1280)  # рабочий кадр Ferret; кадры других размеров не обрезаем
+FRAME_LEFT_PX = 400        # у мёртвой зоны слева и у правого края глубина врёт: отклонения > 0,25 мм у 6-27 %
+FRAME_RIGHT_PX = 120       # и 9-18 % точек против 2-4 % в середине (сканы 20261222_110033 и _110527)
+
+
+def trim_edges(depth):
+    """Глубина без краёв кадра (нули). Исходный кадр не меняется, в архив он пишется целиком."""
+    if depth.shape != FRAME_SHAPE:
+        return depth
+    out = depth.copy()
+    out[:, :FRAME_LEFT_PX] = 0
+    out[:, -FRAME_RIGHT_PX:] = 0
+    return out
+
+
 def sample_heights(shot, xs, ys, offset, maxz=MAX_ABS_Z):
     """Высоты кадра в узлах (оси UCS, мм) минус offset (вектор фланец->кончик). NaN -- нет данных.
-    Глубина -- с поправкой камеры по кадру (FLAT_FILE), если она есть."""
-    depth = corrected_depth(shot)
+    Глубина -- с поправкой камеры по кадру (FLAT_FILE), если она есть, и без краёв кадра."""
+    depth = trim_edges(corrected_depth(shot))
     v, u = np.nonzero((depth > 0) & (depth <= MAX_DEPTH_MM))
     nx, ny = len(xs), len(ys)
     out = np.full(nx * ny, np.nan)
@@ -150,11 +165,12 @@ def sample_heights(shot, xs, ys, offset, maxz=MAX_ABS_Z):
 
 def footprint(shot):
     """Что кадр видит на самой детали (без фона за ней): (lo, hi) в осях UCS, мм, или None."""
-    v, u = np.nonzero((shot.depth > 0) & (shot.depth <= MAX_DEPTH_MM))
+    depth = trim_edges(shot.depth)                 # план обхода -- по той же части кадра, что идёт в карту
+    v, u = np.nonzero((depth > 0) & (depth <= MAX_DEPTH_MM))
     if len(u) < 1000:
         return None
     pick = np.random.default_rng(0).choice(len(u), min(len(u), 20000), replace=False)
-    xyz = shot._project(u[pick], v[pick], shot.depth[v[pick], u[pick]])
+    xyz = shot._project(u[pick], v[pick], depth[v[pick], u[pick]])
     near = np.abs(xyz[:, 2] - np.median(xyz[:, 2])) < 20
     if near.sum() > 500:
         xyz = xyz[near]
