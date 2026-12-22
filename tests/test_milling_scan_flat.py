@@ -89,6 +89,32 @@ class Spread(unittest.TestCase):
         two = stack[[0, 3]]
         self.assertAlmostEqual(float(SM.robust_spread(two, np.nanmedian(two, axis=0))[0, 0]), 0.9)
 
+    def spread(self, *values):
+        stack = np.array(values, float)[:, None, None]
+        return float(SM.robust_spread(stack, np.nanmedian(stack, axis=0))[0, 0])
+
+    def test_outliers_allowed_grow_with_frames_up_to_a_quarter(self):
+        self.assertGreater(self.spread(0, 0, 0, 0, 0, .6, -.6), .5)            # 7 кадров: два выброса -- спорный
+        self.assertLess(self.spread(0, 0, 0, 0, 0, 0, .6, -.6), .5)            # 8: два из восьми -- нет
+        self.assertGreater(self.spread(0, 0, 0, 0, 0, .6, .6, .6), .5)         # 8: три -- спорный
+        self.assertLess(self.spread(0, 0, 0, 0, 0, 0, .6, -.6, np.nan), .5)    # нет данных -- не кадр
+        self.assertGreater(self.spread(0, 0, 0, .6, -.6, np.nan, np.nan, np.nan), .5)
+
+    def test_step_seen_by_a_third_of_many_frames_is_conflict(self):
+        for n in range(4, 17):                                                 # сбитая группа кадров
+            k = max(2, int(np.ceil(n / 3)))
+            self.assertGreater(self.spread(*[0.] * (n - k), *[.8] * k), .5, n)
+
+    def test_noise_does_not_raise_conflicts_with_frame_count(self):
+        rng = np.random.default_rng(1)
+        share = {}
+        for n in (6, 16):
+            z = rng.normal(0, .08, (n, 100, 100))
+            z += (rng.random(z.shape) < .04) * rng.choice([-.6, .6], z.shape)
+            share[n] = float((SM.robust_spread(z, np.median(z, axis=0)) > .5).mean())
+        self.assertLess(share[16], .02)
+        self.assertLessEqual(share[16], share[6])
+
     def test_cluster_size(self):
         m = np.zeros((6, 6), bool)
         m[1, 1] = m[4, 4] = True

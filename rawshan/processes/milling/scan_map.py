@@ -223,17 +223,18 @@ def stitch(H, anchor=0):
 
 
 def robust_spread(stack, med):
-    """Разброс узла между кадрами: при 3 и больше кадрах -- без одного самого далёкого (2x второе по
-    величине отклонение от медианы), иначе размах. Размах всех кадров растёт с их числом сам по себе
-    (2026-12-18: 8 % узлов «спорные» при одинаковом качестве кадров)."""
+    """Разброс узла между кадрами: при 3 и больше кадрах -- без четверти самых далёких, но не меньше одного
+    (2x следующее отклонение от медианы), иначе размах. Без одного при любом числе кадров доля спорных узлов
+    росла с числом кадров сама по себе: у каждого кадра 2-5 % выбросов (2026-12-22, четыре скана одного листа:
+    «спорные» узлы повторялись между сканами не хуже остальных, 0,04-0,05 мм)."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         n = np.isfinite(stack).sum(axis=0)
         dev = np.where(np.isfinite(stack), np.abs(stack - med), -1.0)
-        srt = np.sort(dev, axis=0)
-        top = srt[-1]
-        second = srt[-2] if len(stack) >= 2 else top
-        out = np.where(n >= 3, 2 * second, np.nanmax(stack, axis=0) - np.nanmin(stack, axis=0))
+        srt = np.sort(dev, axis=0)[::-1]
+        drop = np.minimum(np.maximum(1, n // 4), len(stack) - 1)
+        kept = np.take_along_axis(srt, drop[None], axis=0)[0]
+        out = np.where(n >= 3, 2 * kept, np.nanmax(stack, axis=0) - np.nanmin(stack, axis=0))
     return np.where(n >= 2, out, 0.0)
 
 
