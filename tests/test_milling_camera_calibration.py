@@ -160,6 +160,9 @@ class Calibration(unittest.TestCase):
         points[-1, 2] += .51
         with self.assertRaisesRegex(ValueError, r'расходятся.*3: X [-+]0\.00 Y [-+]0\.00 Z \+0\.34'):
             FT.measure(shot, marks, ucs, rpy, corners)
+        tip, spread = FT.measure(shot, marks, ucs, rpy, corners, tol=1.)   # --tol 1
+        self.assertAlmostEqual(spread, .51)
+        np.testing.assert_allclose(tip, expected, atol=.2)
         del marks[3]
         with self.assertRaises(ValueError):
             FT.measure(shot, marks, ucs, rpy, corners)

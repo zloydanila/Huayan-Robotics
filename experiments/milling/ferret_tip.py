@@ -29,7 +29,11 @@ def observe(cps, ucs, rpy):
     return shot
 
 
-def measure(shot, marks, ucs, rpy, corners):
+MAX_TOL = 3.0   # --tol не шире: дальше уже не кончик, а промах касания или номера
+
+
+def measure(shot, marks, ucs, rpy, corners, tol=None):
+    tol = scan_map.MAX_LOO if tol is None else tol
     if not {1, 2, 3}.issubset(marks):
         raise ValueError("Укажите центры всех трёх меток касаний 1, 2, 3")
     offsets, keys = [], []
@@ -44,8 +48,8 @@ def measure(shot, marks, ucs, rpy, corners):
     detail = "; ".join(f"{k}: X {d[0]:+.2f} Y {d[1]:+.2f} Z {d[2]:+.2f}"
                        for k, d in zip(keys, vectors - vectors.mean(axis=0)))
     print(f"Отклонение меток от среднего в осях UCS, мм. {detail}")
-    if not np.isfinite(spread) or spread > scan_map.MAX_LOO:
-        raise ValueError(f"Метки расходятся на {spread:.3f} мм. Допуск {scan_map.MAX_LOO:g} мм. "
+    if not np.isfinite(spread) or spread > tol:
+        raise ValueError(f"Метки расходятся на {spread:.3f} мм. Допуск {tol:g} мм. "
                          f"Отклонения от среднего: {detail}. "
                          "По X/Y -- касание или клик этой метки, по Z -- глубина под ней")
     tip = U.rot(*rpy).T @ U.rot(*ucs[3:6]) @ vectors.mean(axis=0)
@@ -68,7 +72,16 @@ def save_tip(data):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--ucs", required=True, help="имя новой сохранённой UCS с тремя метками")
-    name = ap.parse_args().ucs
+    ap.add_argument("--tol", type=float, default=scan_map.MAX_LOO,
+                    help=f"допуск разброса меток, мм ({scan_map.MAX_LOO:g}..{MAX_TOL:g}); кончик -- среднее трёх меток")
+    args = ap.parse_args()
+    name, tol = args.ucs, args.tol
+    if not scan_map.MAX_LOO <= tol <= MAX_TOL:
+        raise ValueError(f"--tol от {scan_map.MAX_LOO:g} до {MAX_TOL:g} мм")
+    if tol > scan_map.MAX_LOO:
+        # Расширенный допуск: XY кончика неточен на ~tol/2, Z ловят контрольные касания и проверка высоты.
+        print(f"ВНИМАНИЕ: допуск {tol:g} мм вместо {scan_map.MAX_LOO:g}. Кончик -- среднее трёх меток. "
+              "После скана обязательно контрольные касания и «Проверить высоту» (≤ 0,10 мм)")
     from experiments.milling.surface_scan_try import pick_marks
     with open(calib_file("milling.json"), encoding="utf-8") as f:
         item = json.load(f)["ucs"][name]
@@ -98,7 +111,7 @@ def main():
     marks = pick_marks([shot], corners)
     if not marks:
         return
-    tip, spread = measure(shot, marks, ucs, rpy, corners)
+    tip, spread = measure(shot, marks, ucs, rpy, corners, tol)
     print(f"Кончик во фланце {tip.round(3).tolist()} мм. Разброс по меткам {spread:.3f} мм.")
     if input("Сохранить привязку для текущей оснастки? Введите ДА для записи. ").strip().lower() != "да":
         return
@@ -106,7 +119,7 @@ def main():
     if pair_id != current_id or not np.array_equal(calibration, current):
         raise RuntimeError("Привязка камеры изменилась. Повторите измерение")
     save_tip(dict(tip_flange=tip.tolist(), created=time.strftime("%Y-%m-%d %H:%M"),
-                  ucs=name, marks=marks, spread_mm=spread, pair_id=pair_id))
+                  ucs=name, marks=marks, spread_mm=spread, tol_mm=tol, pair_id=pair_id))
     print("Сохранено. Перед работой снимите новую UCS детали и проверьте карту на независимых касаниях.")
 
 
