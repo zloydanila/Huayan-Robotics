@@ -437,11 +437,26 @@ def tps(pts, vals):
     return f
 
 
-def plane_fix(have):
-    """Поправка карты одной плоскостью по всем касаниям: форму даёт камера, касания -- только высоту и наклон.
-    Для режима с одним контрольным касанием: ошибка отдельного касания не изгибает карту. -> f(X, Y)."""
-    a, b, c = fit_plane(have)
-    return lambda X, Y: a + b * np.asarray(X, float) + c * np.asarray(Y, float)
+NO_TILT = ("По этому скану нельзя определить наклон камеры: мало кадров или их сдвиги не ложатся на плоскость. "
+           "Выберите 5 касаний")
+TILT_FRAMES = 6            # наклон камеры по скану: столько кадров, не считая кадра 0
+TILT_RESIDUAL = .15        # сдвиги кадров должны лечь на плоскость с такой точностью, мм
+TILT_SCAN_MAX_DEG = 1.5    # больше -- не остаток калибровки, а сбитая привязка камеры
+CORNER_GROSS = 3.          # угол UCS дальше от карты -- не нажим на лист, а чужая UCS или сдвинутая деталь
+
+
+def frame_tilt(xy, dz):
+    """Наклон карты от остаточной ошибки привязки камеры -> (мм/мм по X, по Y) или None.
+
+    Камера наклонена на s: кадр над точкой c видит z + s*(x-c), сшивка сдвигает его на s*c. Значит наклон сдвигов
+    кадров по их положению и есть наклон карты -- без касаний. 2026-12-22, четыре скана одного листа: X 0,25-0,29,
+    Y 0,56-0,61 мм на 100 мм. Кадр 0 снят из исходной позы и может захватить фон за краем -- без него."""
+    if len(dz) < TILT_FRAMES + 1:
+        return None
+    t = Q.shift_trend(np.asarray(xy)[1:], np.asarray(dz)[1:], TILT_RESIDUAL)
+    if t is None or not t["systematic"] or t["angle_deg"] > TILT_SCAN_MAX_DEG:
+        return None
+    return t["x_per_100_mm"] / 100, t["y_per_100_mm"] / 100
 
 
 def surface_fix(have):
@@ -569,6 +584,7 @@ class ScanSurvey:
         self.grid = self.candidate = self.viewer_grid = None
         self.support = None
         self.control_count = 5
+        self.camera_tilt = None    # наклон карты по сдвигам кадров (frame_tilt) или None
         self.adaptive = False
         self.control = []          # контрольные касания после скана: [x, y, z] фланца в UCS
         self.error, self.bias, self.errors, self.controls = "", 0.0, [], []
@@ -973,6 +989,7 @@ class ScanSurvey:
         self.support = None
         self.quality.pop("failed_touches", None)
         touches = []
+        self.camera_tilt = None
         self.quality.update(can_control=False, eligible_verify=False, can_rescan=False)
         self.verification = None
         try:
@@ -1001,6 +1018,8 @@ class ScanSurvey:
                     xyz = np.array([U.to_ucs(self.ucs, self.poses[i][:3]) for i in ids])
                     if np.ptp(xyz[:, 2]) <= G.POSE_TOL:
                         report["trend"] = Q.shift_trend(xyz[:, :2], dz[ids], NODE_CONFLICT)
+                        if ids[0] == 0 and not self._retaken:
+                            self.camera_tilt = frame_tilt(xyz[:, :2], dz[ids])
             q.update(stitch=report, retake=self._retake_info, hole_zones=Q.zones(self.holes, self.x, self.y))
             q["zones"] = Q.zones(self.conflicts, self.x, self.y) if self.conflicts.any() else q["hole_zones"]
             Z = self.merged
@@ -1092,33 +1111,49 @@ class ScanSurvey:
                     self.control_count, "Нужны все пять контрольных касаний")
                 raise RuntimeError(f"{count} на измеренной части карты")
             single = len(self.control) == 1
-            if single and len(have) != 5:
-                raise RuntimeError("Для одного касания нужны все четыре угла UCS с данными карты. "
-                                   "Выберите 5 касаний")
+            if single and self.camera_tilt is None:
+                raise RuntimeError(NO_TILT)
             pts = [(t["xy"][0], t["xy"][1], t["raw"]) for t in have]
-            if len(pts) < 4:
+            if len(pts) < 4 and not single:
                 raise RuntimeError(f"Касаний с данными {len(pts)}. Для проверки карты нужны контрольные касания (5)")
             xy = np.array([t["xy"] for t in have])
-            for i in range(len(xy)):
+            for i in range(0 if single else len(xy)):
                 other = np.delete(xy, i, axis=0)
                 if np.linalg.matrix_rank(other - other.mean(axis=0)) < 2:
                     raise RuntimeError("Касания не позволяют проверить наклон карты. Проверьте контрольные точки")
-            plane = fit_plane(pts)
+            if single:                                    # высота -- по касанию, наклон -- по сдвигам кадров
+                sx, sy = self.camera_tilt
+                cx, cy, raw = pts[-1]
+                plane = np.array([raw - sx * cx - sy * cy, sx, sy])
+            else:
+                plane = fit_plane(pts)
             tilt = math.degrees(math.atan(math.hypot(plane[1], plane[2])))
-            make = plane_fix if single else surface_fix
-            fix = make(pts)
-            for t in have:
-                others = [p for q, p in zip(have, pts) if q is not t]
-                if len(others) >= 3:
-                    t["loo"] = t["raw"] - float(make(others)(*t["xy"]))
-            loo = [abs(t["loo"]) for t in have if "loo" in t]
-            notes.append(f"Касаний с данными {len(have)}. " +
-                         ("Форма по камере, высота и наклон по углам UCS и центру. Перед резом проверьте высоту. "
-                          if single else "Поправка проходит через все касания. ") +
-                         f"При исключении одного ошибка до {max(loo):.2f} мм")
+            if single:
+                fix = lambda X, Y: plane[0] + plane[1] * np.asarray(X, float) + plane[2] * np.asarray(Y, float)  # noqa: E731
+                for t in have[:-1]:                       # углы UCS -- только для сведения
+                    t["loo"] = t["raw"] - float(fix(*t["xy"]))
+                loo = [abs(t["loo"]) for t in have[:-1]]
+                notes.append("Форма и наклон по камере, высота по касанию в центре. До применения проверьте высоту "
+                             "в 3 точках")
+                if loo and max(loo) > MAX_LOO:
+                    far = max(have[:-1], key=lambda t: abs(t["loo"]))
+                    text = f"Угол UCS {far['n']} расходится с картой на {-far['loo']:+.2f} мм"
+                    if max(loo) > CORNER_GROSS:
+                        raise RuntimeError(text + f" (предел {CORNER_GROSS:g} мм). Проверьте, что деталь не сдвинута "
+                                           "и загружена её UCS")
+                    notes.append(text + ". Высоту карты он не меняет")
+            else:
+                fix = surface_fix(pts)
+                for t in have:
+                    others = [p for q, p in zip(have, pts) if q is not t]
+                    if len(others) >= 3:
+                        t["loo"] = t["raw"] - float(surface_fix(others)(*t["xy"]))
+                loo = [abs(t["loo"]) for t in have if "loo" in t]
+                notes.append(f"Касаний с данными {len(have)}. Поправка проходит через все касания. "
+                             f"При исключении одного ошибка до {max(loo):.2f} мм")
             if not self.control:
                 notes.append("Внутренние точки не проверены касанием. Для гравировки выполните контрольные касания (5)")
-            if loo and max(loo) > MAX_LOO:
+            if not single and loo and max(loo) > MAX_LOO:
                 peak = max(have, key=lambda t: abs(t["loo"]))
                 x, y = peak["xy"]
                 raise RuntimeError(f"Карта расходится с касаниями до {max(loo):.2f} мм (допуск {MAX_LOO}). "
@@ -1167,7 +1202,8 @@ class ScanSurvey:
             note = (f"Не измерены {edge} краевых узлов вне опоры реза" if edge else
                     "Вся полоса реза измерена. Покрытие не гарантирует точность Z")
             self.quality.update(state="ok", can_control=True,
-                                eligible_verify=len(self.control) in (1, 5, 7) and len(have) == len(self.control) + 4, note=note)
+                                eligible_verify=single or (len(self.control) in (5, 7) and len(have) == len(self.control) + 4),
+                                note=note)
         except RuntimeError as e:
             self.error = str(e)
             if touches:
@@ -1216,6 +1252,12 @@ class ScanSurvey:
         return self.verification
 
     @property
+    def need_verify(self):
+        """Одно касание: углы UCS ошибку не ловят, поэтому без проверки в 3 точках карту не применять."""
+        v = self.verification
+        return len(self.control) == 1 and not (v and v["passed"] and len(v["points"]) >= 3)
+
+    @property
     def can_extend(self):
         return bool(self.adaptive and self.grid is None and self.candidate is not None
                     and self.can_control and len(self.control) == 5 and not self.error)
@@ -1231,7 +1273,7 @@ class ScanSurvey:
                     fit_mm=None, mode=self.mode, size=0, x=self.x, y=self.y, digest=self.digest, z=z,
                     target=None, tolerance=0, missing=self.missing, views=self.views, image=False, count=0,
                     bias=self.bias, errors=self.errors, error=self.error, applicable=self.candidate is not None,
-                    ready=self.grid is not None, scan=dict(self.result, support=self.support, can_extend=self.can_extend, frames=self.views, can_control=self.can_control,
+                    ready=self.grid is not None, scan=dict(self.result, support=self.support, can_extend=self.can_extend, need_verify=self.need_verify, frames=self.views, can_control=self.can_control,
                                                           quality=dict(self.quality, eligible_verify=(
                                                               self.grid is None and self.quality["eligible_verify"])),
                                                           verification=self.verification,
@@ -1476,7 +1518,9 @@ class ControlGuide(Guide):
             if any(math.dist(q, c[:2]) < 2 for q in targets for c in self.touches):
                 raise RuntimeError("Дополнительная точка слишком близко к предыдущим")
         elif adaptive == 1:
-            targets = control_targets(s)[4:]                # только центр; углы -- касания UCS
+            if s.camera_tilt is None:
+                raise RuntimeError(NO_TILT)
+            targets = control_targets(s)[4:]                # только центр; наклон -- по сдвигам кадров
         else:
             targets = adaptive_targets(s, adaptive) if adaptive else control_targets(s)
         return targets
@@ -1519,7 +1563,9 @@ class ControlGuide(Guide):
             m.surface_notice = s.error
             m.msg(f"Контрольные касания: {s.error}", "warn")
         else:
-            m.msg(f"Карта пересчитана по {len(self.touches)} контрольным касаниям. Без одного касания ошибка до "
+            m.msg("Карта поставлена на высоту касания в центре. Проверьте высоту в 3 точках, без этого карта не "
+                  "применится" if s.need_verify else
+                  f"Карта пересчитана по {len(self.touches)} контрольным касаниям. Без одного касания ошибка до "
                   f"{s.result.get('loo')} мм. Сверьте результат до применения карты Z")
 
     def snapshot(self):

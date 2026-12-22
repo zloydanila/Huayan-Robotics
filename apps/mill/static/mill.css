@@ -224,7 +224,7 @@ body.tab-surface #col-surface { display: flex; grid-column: span 2; }
 #walk-control .rs-jb { font-size:15px; touch-action:none; }
 #walk-control .rs-jb .ar { font-size:15px; line-height:1; }
 #walk-stage { overflow-wrap:anywhere; }
-#walk-control .walk-fine { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+#walk-control .walk-fine { display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px; }
 #walk-next { width:100%; margin:8px 0 6px; height:44px; font-weight:600; }
 #walk-check { font-size:13px; }
 #walk-control .rs-muted { color:var(--text2); }

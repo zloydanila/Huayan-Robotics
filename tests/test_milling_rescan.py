@@ -173,43 +173,69 @@ class QualityTest(unittest.TestCase):
 
 
 class SingleTouchTest(unittest.TestCase):
-    """Одно касание в центре: наклон и высота -- по углам UCS, форма -- по камере (2026-12-22)."""
-    def scan(self, centre=0., corner=0.):
+    """Одно касание в центре: высота -- по нему, наклон камеры -- по сдвигам кадров, углы UCS не влияют
+    (2026-12-22: углы продавливались на 1-2 мм)."""
+    TILT = (-.0026, -.0056)
+
+    def scan(self, corner=0., noise=0., frames=9, touch=True):
         s = survey()
         x, y = np.meshgrid(s.xe, s.ye)
         self.shape = lambda a, b: .2*np.sin(np.asarray(a)/20)*np.sin(np.asarray(b)/20)
-        for h in s.H:
-            h[:] = self.shape(x, y) - 2. - .007*x - .005*y          # камера: сдвиг и наклон ~0,5 градуса
+        at = [(90., 70.)] + [(a, b) for b in (10., 40., 70.) for a in (10., 50., 90.)][:frames - 1]
+        rng = np.random.default_rng(3)
+        s.H, s.poses = [], []
+        for a, b in at:                          # кадр наклонён вокруг своей точки
+            s.H.append(self.shape(x, y) - 2. + self.TILT[0]*(x-a) + self.TILT[1]*(y-b) + rng.normal(0, 1)*noise)
+            s.poses.append((a, b, 150., 0., 0., 0.))
         s.corners = [[a, b, float(self.shape(a, b))] for a, b in ((0., 0.), (100., 0.), (0., 80.), (100., 80.))]
         s.corners[1][2] += corner
         s.solve()
-        a, b = SM.control_targets(s)[4]
-        s.control, s.control_count = [[a, b, float(self.shape(a, b)) + centre]], 1
-        s.solve()
+        if touch:
+            a, b = SM.control_targets(s)[4]
+            s.control, s.control_count = [[a, b, float(self.shape(a, b))]], 1
+            s.solve()
         return s
 
-    def test_camera_tilt_removed_shape_kept_and_height_check_offered(self):
-        s = self.scan()
-        self.assertFalse(s.error)
-        self.assertTrue(s.quality["eligible_verify"])
-        self.assertFalse(s.can_extend)
+    def error(self, s):
         x, y = np.meshgrid(s.x, s.y)
-        self.assertLess(float(np.max(np.abs(np.asarray(s.candidate.z) - self.shape(x, y)))), .06)
-        targets = SM.verify_targets(s, 1)
-        self.assertTrue(s.verify([[*targets[0], float(self.shape(*targets[0]))]])["passed"])
+        return float(np.max(np.abs(np.asarray(s.candidate.z) - self.shape(x, y))))
 
-    def test_pressed_centre_or_corner_is_rejected(self):
-        for bad in (dict(centre=-.8), dict(corner=-.8)):
-            s = self.scan(**bad)
-            self.assertIn("расходится с касаниями", s.error)
-            self.assertIsNone(s.candidate)
+    def test_tilt_from_frames_even_with_pressed_corner(self):
+        for corner in (0., -1.5):
+            s = self.scan(corner)
+            self.assertFalse(s.error)
+            np.testing.assert_allclose(s.camera_tilt, self.TILT, atol=1e-5)
+            self.assertLess(self.error(s), .02)
+            self.assertEqual(any("Угол UCS 2" in n for n in s.result["notes"]), corner != 0.)
 
-    def test_needs_all_four_corners(self):
+    def test_apply_only_after_three_point_check(self):
         s = self.scan()
-        s.corners[3] = None
-        s.solve()
+        self.assertTrue(s.need_verify)
+        self.assertTrue(s.snapshot()["scan"]["need_verify"])
+        for count, need in ((1, True), (3, False)):
+            r = s.verify([[*q, float(self.shape(*q))] for q in SM.verify_targets(s, count)])
+            self.assertTrue(r["passed"])
+            self.assertEqual(s.need_verify, need)
+        r = s.verify([[*q, float(self.shape(*q)) - .2] for q in SM.verify_targets(s, 3)])
+        self.assertFalse(r["passed"])
+        self.assertTrue(s.need_verify)
         self.assertIsNone(s.candidate)
-        self.assertIn("четыре угла", s.error)
+
+    def test_foreign_ucs_and_unreliable_tilt_are_rejected(self):
+        s = self.scan(corner=-4.)
+        self.assertIn("Угол UCS 2", s.error)
+        self.assertIsNone(s.candidate)
+        for bad in (dict(noise=.4), dict(frames=5)):
+            s = self.scan(**bad)
+            self.assertIsNone(s.camera_tilt)
+            self.assertIsNone(s.candidate)
+            self.assertIn("наклон камеры", s.error)
+
+    def test_five_touches_do_not_need_extra_check(self):
+        s = survey()
+        controls(s)
+        self.assertFalse(s.error)
+        self.assertFalse(s.need_verify)
 
 
 class TourTest(unittest.TestCase):
@@ -322,7 +348,15 @@ class TourTest(unittest.TestCase):
         t = self.t
         t.go_start()
         s = t.run_scan()
-        z = s.H and controls(s) or s.candidate
+        controls(s)
+        z = s.candidate
+        with patch.object(SM, "frame_tilt", return_value=None):
+            s.solve()
+            with self.assertRaisesRegex(RuntimeError, "наклон камеры"):
+                t.cmd("adaptive", clearance=20, count=1)
+        patcher = patch.object(SM.ScanSurvey, "camera_tilt", property(lambda _: (0., 0.), lambda *_: None), create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         t.cmd("adaptive", clearance=20, count=1)
         self.assertEqual(len(self.m.guide.stops), 1)
         x, y = self.m.guide.stops[0][1][:2]
@@ -338,6 +372,8 @@ class TourTest(unittest.TestCase):
         self.assertFalse(s.error)
         self.assertEqual(len(s.control), 1)
         self.assertTrue(s.quality["eligible_verify"])
+        with self.assertRaisesRegex(RuntimeError, "3 точках"):
+            t.cmd("apply")
 
     def test_verify_motion_then_abort_a_repeat(self):
         t = self.t

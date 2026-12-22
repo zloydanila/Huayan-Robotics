@@ -1189,6 +1189,8 @@ class Machine:
         self._working_pose()
         if isinstance(self.survey, SM.ScanSurvey):
             self.survey.require_setup()
+            if self.survey.need_verify:
+                raise RuntimeError("После одного касания сначала проверьте высоту в 3 точках")
         if self.zero[2] != 0 and reset_z != 1:
             raise RuntimeError("Подтвердите ноль Z по карте. Ноль XY останется прежним")
         self.zero = [*self.zero[:2], 0.]

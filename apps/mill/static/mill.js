@@ -1465,7 +1465,7 @@
       $("walk-summary").textContent = "Досъёмка, дополнительных кадров " + frames + ". Кадры первого обхода сохраняются. " +
         "Проверьте все переходы, наклон камеры и возврат. Не изменяйте положение детали и руки.";
     else if (g.control)
-      $("walk-summary").textContent = "Контрольных касаний "+g.stops.length+(g.adaptive === 1 ? " · центр, углы берутся из UCS." : g.adaptive ? " · по опоре карты." : " · углы рисунка и центр.")+" Переход на Z +"+g.clearance+
+      $("walk-summary").textContent = "Контрольных касаний "+g.stops.length+(g.adaptive === 1 ? " · центр, наклон карты по самому скану." : g.adaptive ? " · по опоре карты." : " · углы рисунка и центр.")+" Переход на Z +"+g.clearance+
         " мм, ожидание на +"+g.wait_z+" мм над плоскостью UCS. Подводите кнопкой «К детали», касание подтверждаете вы. " +
         "После последнего касания программа проверит итоговую сетку Z.";
     else if (p.mode === "scan" && g.stops.some(function (q) { return q[0] === "frame0"; }) && !frames)
@@ -1827,6 +1827,10 @@
         "Карта Z пересчитана" : "Измерения завершены";
       hint = "Z = 0 по поверхности. " + (m.zero[2] ? "Для применения потребуется сбросить Z "+fx(m.zero[2],3)+" мм. " : "") +
         "Сверьте высоты, проверьте путь и выполните прогон в воздухе.";
+      if (scan && p.scan && p.scan.need_verify) {
+        title = "Проверьте высоту в 3 точках";
+        hint = "Карта поставлена по одному касанию. Применить её можно только после проверки высоты.";
+      }
     }
     if (active && g.control && g.index < g.stops.length) {
       // контрольные касания: цель -- из маршрута обхода (у скана нет цели в карте)
@@ -1899,7 +1903,10 @@
     $("sf-scan").textContent = scan ? "Снять кадр 0" : photo ? (p.mark_mode ? "Переснять по 3 меткам" : "Переснять") : p.views ? "Добавить кадр" : "Снять кадр";
     $("sf-touch").hidden = active || !t;
     $("sf-undo").hidden = active || !p.count;
-    $("sf-apply").hidden = !!g || !p.applicable || p.ready;
+    var needVerify = !!(scan && p.scan && p.scan.need_verify);
+    $("sf-apply").hidden = !!g || !p.applicable || p.ready || needVerify;
+    if (needVerify) $("sf-verify-count").value = "3";
+    $("sf-verify-count").disabled = needVerify;
     prep.quality(p, free, m.zero);
     $("sf-control").hidden = !scan || !!g || !(p.scan && p.scan.can_control);
     $("sf-extra").hidden = $("sf-control").hidden || !p.scan.can_extend;
