@@ -172,6 +172,46 @@ class QualityTest(unittest.TestCase):
             self.assertIsNone(s.candidate)
 
 
+class SingleTouchTest(unittest.TestCase):
+    """Одно касание в центре: наклон и высота -- по углам UCS, форма -- по камере (2026-12-22)."""
+    def scan(self, centre=0., corner=0.):
+        s = survey()
+        x, y = np.meshgrid(s.xe, s.ye)
+        self.shape = lambda a, b: .2*np.sin(np.asarray(a)/20)*np.sin(np.asarray(b)/20)
+        for h in s.H:
+            h[:] = self.shape(x, y) - 2. - .007*x - .005*y          # камера: сдвиг и наклон ~0,5 градуса
+        s.corners = [[a, b, float(self.shape(a, b))] for a, b in ((0., 0.), (100., 0.), (0., 80.), (100., 80.))]
+        s.corners[1][2] += corner
+        s.solve()
+        a, b = SM.control_targets(s)[4]
+        s.control, s.control_count = [[a, b, float(self.shape(a, b)) + centre]], 1
+        s.solve()
+        return s
+
+    def test_camera_tilt_removed_shape_kept_and_height_check_offered(self):
+        s = self.scan()
+        self.assertFalse(s.error)
+        self.assertTrue(s.quality["eligible_verify"])
+        self.assertFalse(s.can_extend)
+        x, y = np.meshgrid(s.x, s.y)
+        self.assertLess(float(np.max(np.abs(np.asarray(s.candidate.z) - self.shape(x, y)))), .06)
+        targets = SM.verify_targets(s, 1)
+        self.assertTrue(s.verify([[*targets[0], float(self.shape(*targets[0]))]])["passed"])
+
+    def test_pressed_centre_or_corner_is_rejected(self):
+        for bad in (dict(centre=-.8), dict(corner=-.8)):
+            s = self.scan(**bad)
+            self.assertIn("расходится с касаниями", s.error)
+            self.assertIsNone(s.candidate)
+
+    def test_needs_all_four_corners(self):
+        s = self.scan()
+        s.corners[3] = None
+        s.solve()
+        self.assertIsNone(s.candidate)
+        self.assertIn("четыре угла", s.error)
+
+
 class TourTest(unittest.TestCase):
     """Строгий режим: любой спорный узел блокирует карту (механика пересъёмки). Допуск одиночных узлов --
     test_milling_scan_flat.py."""
@@ -277,6 +317,27 @@ class TourTest(unittest.TestCase):
         t.arm.p[1] += 1
         with self.assertRaisesRegex(RuntimeError, "Поза"):
             t.cmd("start", owner=t.owner)
+
+    def test_single_touch_tour_goes_to_centre_only(self):
+        t = self.t
+        t.go_start()
+        s = t.run_scan()
+        z = s.H and controls(s) or s.candidate
+        t.cmd("adaptive", clearance=20, count=1)
+        self.assertEqual(len(self.m.guide.stops), 1)
+        x, y = self.m.guide.stops[0][1][:2]
+        self.assertLess(np.hypot(*(np.array([x, y]) - (s.path.min(axis=0) + s.path.max(axis=0)) / 2)), 11)
+        t.cmd("start", owner=t.owner)
+        t.pump_guide_until_wait()
+        g = self.m.guide
+        t.arm.p[:3] = U.from_ucs(self.m.ucs, [x, y, z(x, y)])
+        g.expected = tuple(t.arm.p)
+        g.heartbeat(t.owner)
+        t.cmd("next", owner=t.owner)
+        t.pump_guide()
+        self.assertFalse(s.error)
+        self.assertEqual(len(s.control), 1)
+        self.assertTrue(s.quality["eligible_verify"])
 
     def test_verify_motion_then_abort_a_repeat(self):
         t = self.t

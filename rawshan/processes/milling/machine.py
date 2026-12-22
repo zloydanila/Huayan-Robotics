@@ -921,8 +921,8 @@ class Machine:
         self.guide = SM.ScanGuide(self, clearance) if self.survey.mode == "scan" else Guide(self, clearance)
 
     def surface_adaptive(self, clearance, count):
-        if type(count) is not int or count not in (2, 5, 7):
-            raise RuntimeError("Выберите 5 или 7 касаний")
+        if type(count) is not int or count not in (1, 2, 5, 7):
+            raise RuntimeError("Выберите 1, 5 или 7 касаний")
         self.guide = SM.ControlGuide(self, clearance, adaptive=count)
 
     def surface_control(self, clearance=20):

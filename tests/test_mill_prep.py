@@ -153,7 +153,7 @@ class Panel(unittest.TestCase):
     def test_fit_and_independent_checks_have_distinct_commands(self):
         uri = "/mill/api/cmd/surface_"
         with patch.object(self.service, "command", return_value=True) as command:
-            for action, counts in [("adaptive", (2, 5, 7)), ("verify", (1, 2, 3))]:
+            for action, counts in [("adaptive", (1, 2, 5, 7)), ("verify", (1, 2, 3))]:
                 for n in (1, 2, 3, 5, 7, 7.0, False):
                     with self.subTest(action=action, count=n):
                         command.reset_mock()

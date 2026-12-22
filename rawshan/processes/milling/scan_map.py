@@ -437,6 +437,13 @@ def tps(pts, vals):
     return f
 
 
+def plane_fix(have):
+    """Поправка карты одной плоскостью по всем касаниям: форму даёт камера, касания -- только высоту и наклон.
+    Для режима с одним контрольным касанием: ошибка отдельного касания не изгибает карту. -> f(X, Y)."""
+    a, b, c = fit_plane(have)
+    return lambda X, Y: a + b * np.asarray(X, float) + c * np.asarray(Y, float)
+
+
 def surface_fix(have):
     """Поправка карты по касаниям [(x, y, r)] (r -- карта минус касание): плоскость, а при 4 и больше
     касаниях -- ещё гладкая пластина через остатки (карта проходит ровно через все касания). -> f(X, Y)."""
@@ -1081,8 +1088,13 @@ class ScanSurvey:
             have = [t for t in touches if t["raw"] is not None]
             if self.control and (len(self.control) != self.control_count or any(
                     t["raw"] is None for t in touches if isinstance(t["n"], str))):
-                count = "семь" if self.control_count == 7 else "пять"
-                raise RuntimeError(f"Нужны все {count} контрольных касаний на измеренной части карты")
+                count = {1: "Нужно контрольное касание", 7: "Нужны все семь контрольных касаний"}.get(
+                    self.control_count, "Нужны все пять контрольных касаний")
+                raise RuntimeError(f"{count} на измеренной части карты")
+            single = len(self.control) == 1
+            if single and len(have) != 5:
+                raise RuntimeError("Для одного касания нужны все четыре угла UCS с данными карты. "
+                                   "Выберите 5 касаний")
             pts = [(t["xy"][0], t["xy"][1], t["raw"]) for t in have]
             if len(pts) < 4:
                 raise RuntimeError(f"Касаний с данными {len(pts)}. Для проверки карты нужны контрольные касания (5)")
@@ -1093,13 +1105,16 @@ class ScanSurvey:
                     raise RuntimeError("Касания не позволяют проверить наклон карты. Проверьте контрольные точки")
             plane = fit_plane(pts)
             tilt = math.degrees(math.atan(math.hypot(plane[1], plane[2])))
-            fix = surface_fix(pts)
+            make = plane_fix if single else surface_fix
+            fix = make(pts)
             for t in have:
                 others = [p for q, p in zip(have, pts) if q is not t]
                 if len(others) >= 3:
-                    t["loo"] = t["raw"] - float(surface_fix(others)(*t["xy"]))
+                    t["loo"] = t["raw"] - float(make(others)(*t["xy"]))
             loo = [abs(t["loo"]) for t in have if "loo" in t]
-            notes.append(f"Касаний с данными {len(have)}. Поправка проходит через все касания. "
+            notes.append(f"Касаний с данными {len(have)}. " +
+                         ("Форма по камере, высота и наклон по углам UCS и центру. Перед резом проверьте высоту. "
+                          if single else "Поправка проходит через все касания. ") +
                          f"При исключении одного ошибка до {max(loo):.2f} мм")
             if not self.control:
                 notes.append("Внутренние точки не проверены касанием. Для гравировки выполните контрольные касания (5)")
@@ -1130,7 +1145,7 @@ class ScanSurvey:
                 if t["raw"] is not None and candidate.inside(*c[:2]):
                     err = candidate(*c[:2]) - c[2]
                     t["final"] = round(err, 4)
-                    if abs(err) > MAX_TOUCH_ERROR:
+                    if not single and abs(err) > MAX_TOUCH_ERROR:    # плоскость не обязана пройти через касания
                         raise RuntimeError(f"Итоговая сетка расходится с касанием {t['n']} на {err:+.3f} мм. "
                                            "Проверьте касания и скан")
             if len(self.control) == 5 and max(loo) > .15:
@@ -1152,7 +1167,7 @@ class ScanSurvey:
             note = (f"Не измерены {edge} краевых узлов вне опоры реза" if edge else
                     "Вся полоса реза измерена. Покрытие не гарантирует точность Z")
             self.quality.update(state="ok", can_control=True,
-                                eligible_verify=len(self.control) in (5, 7) and len(have) == len(self.control) + 4, note=note)
+                                eligible_verify=len(self.control) in (1, 5, 7) and len(have) == len(self.control) + 4, note=note)
         except RuntimeError as e:
             self.error = str(e)
             if touches:
@@ -1196,7 +1211,7 @@ class ScanSurvey:
             self.quality.update(state="ok", eligible_verify=True, note="В проверенных точках карта в допуске")
         else:
             self._verify_block = self.error = (f"Независимые касания расходятся с картой до {peak:.4f} мм "
-                                               f"(порог {VERIFY_TOL:g} мм). Повторите пять касаний или скан")
+                                               f"(порог {VERIFY_TOL:g} мм). Повторите контрольные касания или скан")
             self.quality.update(state="blocked", note=self.error)
         return self.verification
 
@@ -1411,7 +1426,7 @@ def verify_targets(s, count=3):
         raise RuntimeError("Для независимой проверки выберите от одной до трёх точек")
     if (s is None or s.mode != "scan" or s.candidate is None or s.grid is not None
             or not s.quality["eligible_verify"]):
-        raise RuntimeError("Нужны скан, четыре угла UCS и пять или семь касаний с данными до применения карты")
+        raise RuntimeError("Нужны скан, четыре угла UCS и контрольные касания с данными до применения карты")
     j, i = np.nonzero(s.band & (s.observations > 0))
     x, y = np.asarray(s.x)[i], np.asarray(s.y)[j]
     allowed = Q.interior(s.corners, x, y, CONTROL_INSET)
@@ -1460,6 +1475,8 @@ class ControlGuide(Guide):
             self.touches = list(s.control)
             if any(math.dist(q, c[:2]) < 2 for q in targets for c in self.touches):
                 raise RuntimeError("Дополнительная точка слишком близко к предыдущим")
+        elif adaptive == 1:
+            targets = control_targets(s)[4:]                # только центр; углы -- касания UCS
         else:
             targets = adaptive_targets(s, adaptive) if adaptive else control_targets(s)
         return targets
