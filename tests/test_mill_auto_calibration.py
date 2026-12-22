@@ -171,6 +171,66 @@ class Cycle(unittest.TestCase):
         self.assertEqual(len(self.arm.moves), 2)
         self.save.assert_not_called()
 
+    def ringing(self, seconds):
+        """После каждого перехода фланец качается по X столько секунд. Соседние чтения не совпадают."""
+        read, k = self.m._read_pose, [0]
+
+        def pose():
+            p = list(read())
+            if self.w.phase == "settle" and self.now - self.w.settle_from < seconds:
+                k[0] += 1
+                p[0] += (-.12, -.06, .06, .12, .18)[k[0] % 5]
+            return tuple(p)
+        self.enterContext(patch.object(self.m, "_read_pose", side_effect=pose))
+
+    def test_waits_until_arm_stops_ringing(self):
+        self.ringing(1.)
+        self.begin()
+        self.pump("review")
+        self.assertEqual(len(self.arm.moves), 19)
+        self.assertEqual(len(self.w.samples), 20)
+        self.assertLess(self.w.report["peak"]["mm"], .01)
+
+    def test_ringing_arm_stops_with_measured_motion(self):
+        self.ringing(float("inf"))
+        self.begin()
+        with self.assertRaisesRegex(RuntimeError, r"Остановка не подтверждена за 3 с\. За 0,3 с фланец "
+                                                  r"сместился на 0\.\d{3} мм и 0\.000° при допуске 0\.05 мм"):
+            self.pump("review")
+        self.assertEqual(len(self.arm.moves), 1)
+        self.assertEqual(len(self.w.samples), 1)
+        self.save.assert_not_called()
+
+    def creeping(self, views, once=True):
+        """Пока идёт снимок одного из `views`, фланец уползает на 0,1 мм по X (только первый снимок, если once)."""
+        read = self.m._read_pose
+
+        def pose():
+            p = list(read())
+            w = self.w
+            if w.phase == "photo" and w.number in views and not (once and w.retakes):
+                p[0] += .1
+            return tuple(p)
+        self.enterContext(patch.object(self.m, "_read_pose", side_effect=pose))
+
+    def test_retakes_view_when_arm_creeps_during_photo(self):
+        self.creeping({1, 5})
+        self.begin()
+        self.pump("review")
+        self.assertEqual(len(self.arm.moves), 19)
+        self.assertEqual(len(self.w.samples), 20)
+        self.assertLess(self.w.report["peak"]["mm"], .01)
+
+    def test_creeping_arm_stops_after_retakes_without_motion(self):
+        self.creeping({1}, once=False)
+        self.begin()
+        with self.assertRaisesRegex(RuntimeError, r"Рука сместилась во время снимка 1 на 0\.100 мм и 0\.000° "
+                                                  r"при допуске 0\.05 мм и 0\.02°\. Пересъёмок: 2"):
+            self.pump("review")
+        self.assertFalse(self.arm.moves)
+        self.assertFalse(self.w.samples)
+        self.save.assert_not_called()
+
     def test_gross_depth_offset_blocks_before_motion(self):
         self.bad_depth = 0
         original = self.capture

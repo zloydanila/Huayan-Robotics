@@ -21,6 +21,8 @@ COMMANDS = {"calib_plan": {"owner", "rev", "radius"},
             "calib_cancel": {"owner", "rev"}}
 SPEED = 12.
 RESERVE = 30.
+SETTLE_WAIT = 3.   # после перехода рука ещё качается: ждём, пока две позы через 0,3 с совпадут, не дольше
+RETAKES = 2        # рука сдвинулась за время снимка: ждём остановки и переснимаем не больше стольких раз
 
 
 def validate(name, args):
@@ -104,6 +106,7 @@ class Wizard:
         self.image = None
         self.result = self.observed = None
         self.samples, self.rows, self.progress = [], [], 0
+        self.number, self.retakes = None, 0
         self.cancel = threading.Event()
 
     @property
@@ -230,6 +233,8 @@ class Wizard:
 
     def _photo(self, m, n):
         self.before = stationary(m, self.expected, self.ref)
+        if n != self.number:
+            self.retakes = 0
         self.number = n
         self._stage("photo", f"Снимок {n} из {B.COUNT}" if n else "Проверяю доску без движения", 32)
         self._work(auto_capture.capture, self.folder, n, self.cancel)
@@ -238,7 +243,18 @@ class Wizard:
         n = self.number
         after = stationary(m, self.expected, self.ref)
         if not C.same_pose(self.before, after):
-            raise RuntimeError("Рука сместилась во время снимка")
+            moved = (f"на {math.dist(self.before[:3], after[:3]):.3f} мм и {U.axis_angle_deg(self.before, after):.3f}° "
+                     f"при допуске {C.STILL_MM:g} мм и {C.STILL_DEG:g}°")
+            if self.retakes >= RETAKES:
+                raise RuntimeError(f"Рука сместилась во время снимка {n} {moved}. Пересъёмок: {RETAKES}")
+            # После джойстика или перехода рука ещё ползёт (2026-12-22: обрыв на снимке 1 в стартовой
+            # позе). Кадр не берём: ждём две совпавшие позы подряд и снимаем этот ракурс заново.
+            self.retakes += 1
+            self.next_photo = n
+            self._stage("settle", f"Рука сместилась во время снимка {n} {moved}. Жду остановки и переснимаю")
+            self.settled = time.monotonic(), after
+            self.settle_from = self.settled[0]
+            return
         file = self.folder/f"pose_{n:02d}.jpg"
         if file.is_file():
             self.image = secrets.randbits(48)+1, file.read_bytes()
@@ -350,6 +366,8 @@ class Wizard:
             stationary(m, self.expected, self.ref)
             self._stage("settle", "Проверяю остановку")
             self.settled = time.monotonic(), p
+            self.settle_from = self.settled[0]
+            self.next_photo = len(self.samples)+1
             return
         if not stopped or math.dist(p[:3], self.expected[:3]) > guided.POSE_TOL or U.axis_angle_deg(p, self.expected) > .1:
             raise RuntimeError("Внешнее движение во время калибровки")
@@ -357,8 +375,17 @@ class Wizard:
             self._photo(m, 0 if self.phase == "arming" else 1)
         elif self.phase == "settle" and time.monotonic()-self.settled[0] >= .3:
             if not C.same_pose(self.settled[1], p):
-                raise RuntimeError("Остановка не подтверждена")
-            self._photo(m, len(self.samples)+1)
+                # Стоп контроллера наступает раньше, чем рука перестаёт качаться (2026-12-22: обрыв
+                # на 3-м и 4-м ракурсе). Снимок -- только после двух совпавших поз подряд.
+                now = time.monotonic()
+                if now - self.settle_from < SETTLE_WAIT:
+                    self.settled = now, p
+                    return
+                raise RuntimeError(f"Остановка не подтверждена за {SETTLE_WAIT:g} с. За 0,3 с фланец сместился "
+                                   f"на {math.dist(self.settled[1][:3], p[:3]):.3f} мм и "
+                                   f"{U.axis_angle_deg(self.settled[1], p):.3f}° при допуске "
+                                   f"{C.STILL_MM:g} мм и {C.STILL_DEG:g}°")
+            self._photo(m, self.next_photo)
         elif self.phase == "photo" and self.pending.done():
             self._read(m)
         elif self.phase in ("checking", "leg"):
