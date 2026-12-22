@@ -12,6 +12,11 @@ class CalibrationError(RuntimeError):
     """Only this failure permits trying local registration on a first frame."""
 
 
+RING_PX = 25          # кольцо вокруг метки без своей глубины: ~7 мм при 250 мм до камеры
+RING_MIN = 200        # столько точек глубины в кольце, и не меньше 1/8 с каждой стороны
+RING_FLAT_MM = .6     # 90 % точек кольца ближе к плоскости -- площадка ровная
+
+
 class Shot:
     def __init__(self, depth, intr, transform, jpeg, *, info="", blocked=""):
         self.info, self.blocked = info, blocked
@@ -33,8 +38,30 @@ class Shot:
         patch = self.depth[max(0, j-3):j+4, max(0, i-3):i+4]
         d = patch[patch > 0]
         if len(d) < 12 or np.ptp(np.percentile(d, [10, 90])) > 1.2:
-            raise RuntimeError("У метки нет устойчивой глубины. Нужна точка внутри поверхности, вдали от кромки")
+            # Жирная метка маркером гасит ИК-подсветку: под ней дыра в глубине (2026-12-22).
+            # На ровной площадке высоту под меткой даёт плоскость по кольцу вокруг неё.
+            ring = self._ring_depth(u, v)
+            if ring is None:
+                raise RuntimeError("У метки нет устойчивой глубины. Нужна точка внутри поверхности, вдали от кромки")
+            return self._project(u, v, ring)
         return self._project(u, v, float(np.median(d)))
+
+    def _ring_depth(self, u, v, r=RING_PX):
+        """Глубина в (u, v) по плоскости через измеренные точки в радиусе r пикселей.
+        Только если точки есть со всех четырёх сторон и плоскость ровная -- без экстраполяции."""
+        h, w = self.depth.shape
+        j0, j1, i0, i1 = max(0, int(v)-r), min(h, int(v)+r+1), max(0, int(u)-r), min(w, int(u)+r+1)
+        vv, uu = np.mgrid[j0:j1, i0:i1]
+        du, dv = (uu - u).astype(float), (vv - v).astype(float)
+        z = np.asarray(self.depth[j0:j1, i0:i1], float)
+        ok = (z > 0) & (du*du + dv*dv <= r*r)
+        if ok.sum() < RING_MIN or min((ok & side).sum() for side in (du > 3, du < -3, dv > 3, dv < -3)) < RING_MIN // 8:
+            return None
+        A = np.column_stack((du[ok], dv[ok], np.ones(int(ok.sum()))))
+        coef = np.linalg.lstsq(A, z[ok], rcond=None)[0]
+        if np.percentile(np.abs(A @ coef - z[ok]), 90) > RING_FLAT_MM:
+            return None
+        return float(coef[2])
 
     def sample(self, xs, ys, offset):
         if self.blocked:

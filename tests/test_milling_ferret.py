@@ -94,6 +94,36 @@ class CaptureTest(unittest.TestCase):
                 cam.average(fake, threading.Event())
 
 
+class MarkDepthTest(unittest.TestCase):
+    """Жирная метка без глубины: высота -- по плоскости кольца вокруг неё."""
+    intr = SimpleNamespace(fx=480., fy=480., cx=160., cy=100.)
+
+    def shot(self, hole=6, side=None):
+        v, u = np.indices((200, 320), dtype=float)
+        z = 250. + .05*(u-160) - .03*(v-100)          # наклонная ровная площадка
+        z[(abs(u-150) <= hole) & (abs(v-90) <= hole)] = 0     # дыра под крестиком
+        if side:
+            z[:, :150-side] = 0
+        return cam.Shot(z.astype(np.float32), self.intr, np.eye(4), b"")
+
+    def test_hole_under_mark_takes_ring_plane(self):
+        p = self.shot().point(150, 90)
+        z = 250. + .05*(150-160) - .03*(90-100)
+        np.testing.assert_allclose(p, [(150-160)*z/480, (90-100)*z/480, z], atol=1e-3)
+
+    def test_plain_surface_unchanged(self):
+        s = self.shot(hole=-1)
+        np.testing.assert_allclose(s.point(150, 90)[2], 250. - .5 + .3, atol=.02)
+
+    def test_no_extrapolation_from_one_side_or_rough_ring(self):
+        with self.assertRaisesRegex(RuntimeError, "нет устойчивой глубины"):
+            self.shot(side=-8).point(150, 90)           # слева от метки глубины нет
+        s = self.shot()
+        s.depth[::2, ::2] += 5.                         # неровное кольцо
+        with self.assertRaisesRegex(RuntimeError, "нет устойчивой глубины"):
+            s.point(150, 90)
+
+
 class SurveyTest(unittest.TestCase):
     def setUp(self):
         t = self.t = fixture.MachineTest()
