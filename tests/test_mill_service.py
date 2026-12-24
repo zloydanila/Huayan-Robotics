@@ -45,6 +45,35 @@ class MillServiceTest(unittest.TestCase):
         self.svc.command("connect")
         self.assertTrue(self.wait(lambda s: s["status"] == "ready"), self.svc.snapshot())
 
+    def test_level_button_runs_through_service(self):
+        """«Параллельно поверхности»: снимок -> подтверждение -> поворот -> контроль; джойстик на это время закрыт."""
+        import threading
+        from unittest.mock import patch
+        import numpy as np
+        from apps.mill import level
+        n = np.array([0.0349, 0., 0.99939])
+        gate = threading.Event()
+
+        def observe(pose, view, w, cancel):
+            gate.wait(5.)
+            return dict(normal=n / np.linalg.norm(n), point=np.zeros(3), distance=250., share=1., rms=.1)
+        phase = lambda p: self.wait(lambda s: s["level"]["phase"] == p, 15.)       # noqa: E731
+        with patch.object(level, "observe", observe), patch.object(level.SM, "tip_flange", lambda: np.zeros(3)):
+            self.connect()
+            self.arm.p[:] = (300., 100., 250., 180., 0., 0.)
+            self.svc.command("level_measure")
+            self.assertTrue(phase("measure"))
+            x = float(self.arm.p[0])
+            self.svc.command("jog_step", dir="x+", dist=5, speed=50, frame=0)
+            self.assertTrue(self.wait(lambda s: self.said(s, "Дождитесь выравнивания")))
+            self.assertEqual(float(self.arm.p[0]), x)
+            gate.set()
+            self.assertTrue(phase("ready"), self.svc.snapshot()["level"])
+            self.assertAlmostEqual(float(self.arm.p[4]), 0., delta=1e-6)
+            self.svc.command("level_turn", rev=self.svc.snapshot()["level"]["rev"])
+            self.assertTrue(phase("done"), self.svc.snapshot()["level"])
+            self.assertLess(self.svc.snapshot()["level"]["deg"], .05)
+
     def test_jog_hold_moves_and_stops_by_itself(self):
         self.connect()
         x0 = float(self.arm.p[0])

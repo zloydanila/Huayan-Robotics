@@ -1115,7 +1115,7 @@ class ScanSurvey:
                 raise RuntimeError(NO_TILT)
             pts = [(t["xy"][0], t["xy"][1], t["raw"]) for t in have]
             if len(pts) < 4 and not single:
-                raise RuntimeError(f"Касаний с данными {len(pts)}. Для проверки карты нужны контрольные касания (5)")
+                raise RuntimeError(f"Касаний с данными {len(pts)}. Для проверки карты нужны контрольные касания (1 или 5)")
             xy = np.array([t["xy"] for t in have])
             for i in range(0 if single else len(xy)):
                 other = np.delete(xy, i, axis=0)
@@ -1202,7 +1202,9 @@ class ScanSurvey:
             note = (f"Не измерены {edge} краевых узлов вне опоры реза" if edge else
                     "Вся полоса реза измерена. Покрытие не гарантирует точность Z")
             self.quality.update(state="ok", can_control=True,
-                                eligible_verify=single or (len(self.control) in (5, 7) and len(have) == len(self.control) + 4),
+                                eligible_verify=single or (len(self.control) in (5, 7) and
+                                                           len(have) == len(self.control) + max(2, len(self.corners) -
+                                                                                                self.corners.count(None))),
                                 note=note)
         except RuntimeError as e:
             self.error = str(e)
@@ -1250,6 +1252,14 @@ class ScanSurvey:
                                                f"(порог {VERIFY_TOL:g} мм). Повторите контрольные касания или скан")
             self.quality.update(state="blocked", note=self.error)
         return self.verification
+
+    @property
+    def outline(self):
+        """Углы UCS для границ. Не снятые (UCS по камере) -- по габариту реза, касаниями они не считаются."""
+        if all(p is not None for p in self.corners):
+            return self.corners
+        (x0, y0), (x1, y1) = self.path.min(axis=0) - CONTROL_INSET, self.path.max(axis=0) + CONTROL_INSET
+        return [[x0, y0, 0.], [x1, y0, 0.], [x0, y1, 0.], [x1, y1, 0.]]
 
     @property
     def need_verify(self):
@@ -1471,11 +1481,11 @@ def verify_targets(s, count=3):
         raise RuntimeError("Нужны скан, четыре угла UCS и контрольные касания с данными до применения карты")
     j, i = np.nonzero(s.band & (s.observations > 0))
     x, y = np.asarray(s.x)[i], np.asarray(s.y)[j]
-    allowed = Q.interior(s.corners, x, y, CONTROL_INSET)
+    allowed = Q.interior(s.outline, x, y, CONTROL_INSET)
     if allowed is None:
         raise RuntimeError("Проверьте четыре угла UCS")
     allowed &= (x > s.x[0]+.2) & (x < s.x[-1]-.2) & (y > s.y[0]+.2) & (y < s.y[-1]-.2)
-    distance = np.minimum.reduce([np.hypot(x-a, y-b) for a, b, _ in [*s.corners, *s.control]])
+    distance = np.minimum.reduce([np.hypot(x-a, y-b) for a, b, _ in [*filter(None, s.corners), *s.control]])
     # Вдали от касаний предпочитаем места с одной опорой или большей невязкой кадров.
     weight = 1 + .3*(s.observations[j, i] == 1) + s.spread[j, i] / NODE_CONFLICT
     result = []
@@ -1958,6 +1968,7 @@ class ScanGuide(Guide):
                 m.msg("Скан: " + s.error, "warn")
                 return
         s.solve()
+        m.remember_camera_tilt()
         if self.reuse:
             m._plan_reuse()
         if s.error:

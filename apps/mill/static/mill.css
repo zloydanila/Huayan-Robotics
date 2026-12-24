@@ -215,6 +215,9 @@ body.tab-surface #col-surface { display: flex; grid-column: span 2; }
 #walk-z { font-size:18px; font-variant-numeric:tabular-nums; margin:8px 0; }
 .walk-steps { display:grid; grid-template-columns:1.6fr repeat(3,1fr); align-items:center; gap:6px; margin:10px 0; }
 .walk-steps button { height:42px; padding:0; font-size:16px; }
+#level-box { padding:10px 14px; border-bottom:1px solid #ffffff1a; }
+#level-info { margin-top:6px; font-size:13px; white-space:pre-line; color:var(--text2); }
+#level-info.bad { color:#eeb254; }
 .walk-hold { display:flex; align-items:center; gap:10px; margin:10px 0 6px; }
 .walk-hold-btns { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:6px 0 10px; }
 .walk-hold-btns .rs-jb { height:64px; width:100%; }

@@ -14,6 +14,7 @@ import time
 import numpy as np
 
 from apps.mill import calibration
+from apps.mill import level
 from apps.mill.stock_capture import StockCapture
 
 from rawshan.core import paths
@@ -45,7 +46,8 @@ SERVICE_COMMANDS = {"tune": {"period_ms"}, "use_tuning": {"period_ms", "profile"
 # Два одинаковых запроса, пока первый ещё в очереди/обработке, не являются
 # подтверждением дальнего хода. К «держать» это не относится: там идёт поток.
 SERVICE_COMMANDS.update(calibration.COMMANDS)
-SINGLE_COMMANDS = {*calibration.COMMANDS, "run", "check", "ucs_goto", "resume", "pause", "ucs_point", "stock_capture", "surface_shift",
+SERVICE_COMMANDS.update(level.COMMANDS)
+SINGLE_COMMANDS = {*calibration.COMMANDS, *level.COMMANDS, "ucs_camera", "run", "check", "ucs_goto", "resume", "pause", "ucs_point", "stock_capture", "surface_shift",
                    "surface_extend", "surface_expand", "surface_extend_start"}
 
 
@@ -75,6 +77,7 @@ class MillService:
         self.machine.trace_root = os.path.join(paths.MILLING_DIR, "telemetry")
         self.machine.recent_messages = lambda: list(self.messages)
         self.stock = StockCapture()
+        self.level = level.LevelAlign()
         self.calib = calibration.Wizard()
         self._cmds = queue.Queue()
         self._generation = 0
@@ -174,6 +177,8 @@ class MillService:
                             self._stop_after_error("внутренняя ошибка")
             if self.stock.busy:
                 self.stock.poll(self.machine)
+            if self.level.busy:
+                self.level.poll(self.machine)
             self._update_snapshot()
             # После порции IK возвращаемся к очереди команд и watchdog. Не пропускаем
             # опрос позы, публикацию состояния или интервалы ReadServoEsJState.
@@ -264,11 +269,14 @@ class MillService:
                     raise RuntimeError("Отпустите джойстик и дождитесь полной остановки перед сменой осей")
                 if self.stock.busy and name not in ("stop", "disconnect", "jog_stop"):
                     raise RuntimeError("Дождитесь распознавания заготовки или нажмите СТОП")
+                if self.level.busy and name not in ("stop", "disconnect", "jog_stop"):
+                    raise RuntimeError("Дождитесь выравнивания по поверхности или нажмите СТОП")
                 if self.calib.busy and name not in (*calibration.COMMANDS, "stop", "disconnect", "jog_stop"):
                     raise RuntimeError("Дождитесь завершения калибровки или нажмите СТОП")
                 if name == "stop":
                     self.calib.abort("Получен СТОП. Автопродолжения нет")
                     self.stock.cancel()
+                    self.level.cancel("Получен СТОП. Выравнивание прервано")
                     self._jog_until = 0.0
                     self._orient_fix = False
                     self.machine.stop()
@@ -285,6 +293,13 @@ class MillService:
                     if self._jog_until or self._orient_fix or self._stopping.is_set():
                         raise RuntimeError("Дождитесь полной остановки руки")
                     self.stock.start(self.machine)
+                elif name in level.COMMANDS:
+                    if self.status != "ready" or self._jog_until or self._orient_fix or self._stopping.is_set():
+                        raise RuntimeError("Нужно подключение и полная остановка руки")
+                    if name == "level_measure":
+                        self.level.measure(self.machine)
+                    else:
+                        self.level.turn(self.machine, kw["rev"])
                 elif name in ("jog", "jog_step", "jog_stop"):
                     getattr(self, "_" + name)(**kw)
                 elif name in ("tune", "use_tuning"):
@@ -336,6 +351,8 @@ class MillService:
                     continue
                 if name.startswith("surface_"):
                     self.machine.surface_notice = str(e)
+                if name in level.COMMANDS and not self.level.busy:
+                    self.level.reject(str(e))
                 if name == "stock_capture" and not self.stock.busy:
                     self.stock.reject(str(e))
                 self.msg(f"«{name}» не выполнена: {e}", "warn")
@@ -503,6 +520,7 @@ class MillService:
     def _disconnect(self, keep_status=False):
         self.calib.abort("Контроллер отключён. Автопродолжения нет")
         self.stock.cancel()
+        self.level.cancel("Контроллер отключён")
         if self.arm is not None:
             try:
                 self.arm.stop()
@@ -533,7 +551,7 @@ class MillService:
 
     def _update_snapshot(self):
         snap = dict(tuning=self._current_trial(), status=self.status, host=self.host, messages=list(self.messages)[-30:],
-                    jogging=bool(self._jog_until), machine=self.machine.snapshot(), stock=self.stock.status,
+                    jogging=bool(self._jog_until), machine=self.machine.snapshot(), stock=self.stock.status, level=self.level.status,
                     calibration=self.calib.snapshot())
         with self._lock:
             self._snapshot = snap

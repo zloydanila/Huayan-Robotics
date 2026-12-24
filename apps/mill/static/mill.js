@@ -69,11 +69,11 @@
   }
   function send(cmd, args) {
     if (cmd === "stop") { stopHold(); stopJog(true); }
-    if (!lastRendered && ["surface_extend", "surface_extend_start", "surface_expand", "surface_shift", "stock_capture", "run", "check", "ucs_goto", "resume", "jog_step", "surface_setup_start", "surface_start", "surface_next", "surface_step"].indexOf(cmd) >= 0) {
+    if (!lastRendered && ["surface_extend", "surface_extend_start", "surface_expand", "surface_shift", "stock_capture", "level_measure", "level_turn", "run", "check", "ucs_goto", "resume", "jog_step", "surface_setup_start", "surface_start", "surface_next", "surface_step"].indexOf(cmd) >= 0) {
       cmdError("Нет актуального состояния робота. Дождитесь восстановления связи.");
       return;
     }
-    var single = cmd.indexOf("calib_") === 0 || ["surface_extend", "surface_extend_start", "surface_expand", "surface_shift", "run", "check", "ucs_goto", "resume", "pause", "ucs_point", "stock_capture", "surface_next", "surface_step", "surface_start", "surface_setup_start"].indexOf(cmd) >= 0;
+    var single = cmd.indexOf("calib_") === 0 || ["surface_extend", "surface_extend_start", "surface_expand", "surface_shift", "run", "check", "ucs_goto", "resume", "pause", "ucs_point", "stock_capture", "level_measure", "level_turn", "ucs_camera", "surface_next", "surface_step", "surface_start", "surface_setup_start"].indexOf(cmd) >= 0;
     if (single && pending[cmd]) return;
     args = args || {};
     var m = state.machine || {};
@@ -594,7 +594,7 @@
     document.body.classList.toggle("walking", walking);
     $("jog-box").hidden = $("speed-box").hidden = walking;
     $("walk-control").hidden = !walking;
-    var stockBusy = !!(s.stock && s.stock.busy);
+    var stockBusy = !!(s.stock && s.stock.busy) || !!(s.level && s.level.busy);
     var calibrating = !!(s.calibration && s.calibration.busy);
     if (calibration) calibration.render(s, walking || !!run || !!chk || !!s.jogging ||
       !!(m.surface && m.surface.scanning) || stockBusy || opening);
@@ -921,6 +921,8 @@
     return base && m.ucs_mode === "tool" && !!u[2] && u[2][1] > 0 && Math.abs(u[1][2]) < e && Math.abs(u[2][2]) < e;
   }
 
+  function cameraUcs(m) { return !!m.ucs && m.ucs_source === "camera"; }
+
   function vsub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
   function vlen(a) { return Math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]); }
   function vdot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
@@ -1194,8 +1196,52 @@
     return true;
   }
 
+  $("level-measure").onclick = function () {
+    if (this.disabled) return;
+    stopJog();
+    send("level_measure");
+  };
+  $("level-turn").onclick = function () {
+    var v = state.level || {};
+    if (this.disabled || v.phase !== "ready") return;
+    if (window.confirm("Рука повернётся на месте на " + fx(v.deg, 2) + "°. Кончик фрезы при этом сместится.\n" +
+        "Шпиндель выключен, рядом с рукой никого, кабели свободны?\n\nТекущие касания и UCS будут сброшены."))
+      send("level_turn", {rev:v.rev});
+  };
+  $("level-ucs").onclick = function () {
+    if (this.disabled) return;
+    if (window.confirm("Ноль и высота возьмутся из точки 1, направление X — из точки 2, наклон — со снимка.\n" +
+        "Деталь после снимка не двигали? Перед резом понадобится скан и проверка высоты."))
+      send("ucs_camera");
+  };
+  function renderLevel(s, m, free) {
+    var v = s.level || {phase:"idle"}, pts = m.points || [], n = m.surface_normal, text;
+    var idle = free && !m.checking && !s.jogging;
+    $("level-measure").disabled = !idle;
+    $("level-turn").hidden = v.phase !== "ready";
+    $("level-turn").disabled = !idle;
+    if (v.phase === "ready") $("level-turn").textContent = "Повернуть фрезу на " + fx(v.deg, 2) + "°";
+    $("level-ucs").hidden = !(n && pts[0] && pts[1] && m.ucs_source !== "camera");
+    $("level-ucs").disabled = !idle;
+    var seen = "До детали " + v.distance + " мм, ровность " + fx(v.rms, 2) + " мм." +
+      (v.corrected ? "" : " Наклон камеры ещё не измерен сканом: ошибка до 0,5°.");
+    text = v.phase === "measure" ? "Снимаю поверхность. Рука стоит." :
+      v.phase === "ready" ? "Фреза отклонена от поверхности на " + fx(v.deg, 2) + "° (X " + fx(v.tilt_x, 2) + "°, Y " +
+        fx(v.tilt_y, 2) + "°). Рука повернётся только после подтверждения.\n" + seen :
+      v.phase === "turn" ? "Поворачиваю фрезу на " + fx(v.deg, 2) + "°." :
+      v.phase === "check" ? "Проверяю вторым снимком." :
+      v.phase === "done" ? "Фреза перпендикулярна поверхности, остаток " + fx(v.deg, 2) + "°" +
+        (v.before ? " (было " + fx(v.before, 2) + "°)" : "") + ". " + seen :
+      v.phase === "error" ? v.error :
+      "Наведите камеру на середину детали с 220–280 мм. Сначала снимок без движения, поворот — после подтверждения.";
+    if (m.ucs_source === "camera" && m.ucs) text += "\nUCS по камере готова. Сохраните её на шаге 5 и сделайте скан.";
+    $("level-info").textContent = text;
+    $("level-info").classList.toggle("bad", v.phase === "error");
+  }
+
   function renderWizard(s, m, free) {
     if (tab !== "ucs") return;
+    renderLevel(s, m, free);
     if (renderSetup(m, free && !m.checking && !s.jogging)) return;
     var pts = m.points || [], have = pts.filter(Boolean).length;
     // точка запомнена -> дальше сам
@@ -1212,7 +1258,7 @@
     }
     $("wz-steps").querySelectorAll("button").forEach(function (b) {
       var k = +b.getAttribute("data-wz");
-      var done = k === 0 ? true : k <= 4 ? !!pts[k - 1] : ucsFromPoints(m);
+      var done = k === 0 ? true : k <= 4 ? !!pts[k - 1] : ucsFromPoints(m) || cameraUcs(m);
       b.className = (k === wz ? "cur" : "") + (done ? " done" : "");
     });
     setHtml($("wz-pic"), wzPic(wz, m));
@@ -1272,7 +1318,11 @@
       setHtml($("wz-pt-info"), h);
     } else if (wz === 5) {
       var r = "";
-      if (!have3) r = '<span class="wz-warn">Не хватает точек: ' + [1, 2, 3].filter(function (k) { return !pts[k - 1]; }).join(", ") + ".</span>";
+      if (cameraUcs(m)) r = '<div><span class="rs-tag ok">UCS по камере' + (m.ucs_name ? ": " + esc(m.ucs_name) : "") +
+        "</span> " + outward(m) + "</div><div>Ноль и высота — точка 1, X — к точке 2, наклон — со снимка. Фреза к плоскости " +
+        fx(m.tool_to_part_deg, 2) + "°.</div><div>Сверьте направления X и Y с деталью. Сохраните UCS. " +
+        "Перед резом нужны «Скан камерой» и проверка высоты.</div>";
+      else if (!have3) r = '<span class="wz-warn">Не хватает точек: ' + [1, 2, 3].filter(function (k) { return !pts[k - 1]; }).join(", ") + ".</span>";
       else {
         var dv = vsub(pts[1], pts[0]), dd = vlen(dv), up = (m.ucs_points || [])[1];
         var u3 = (m.ucs_points || [])[2], tp = m.tool_to_part_deg;
@@ -1725,7 +1775,8 @@
     $("sf-links").hidden = work;
     $("sf-guide").textContent = s.status !== "ready" ? "Подключите робота, задайте UCS и откройте G-code." :
       !ok ? "Для карты нужны UCS и G-code. Сначала задайте ноль программы." :
-      p.mode === "fast" ? (m.twist ? "Поправка по четвёртой точке " + fx(m.twist.z4, 2) + " мм. " : "Плоскость по трём точкам. ") +
+      p.mode === "fast" ? (m.twist ? "Поправка по четвёртой точке " + fx(m.twist.z4, 2) + " мм. " :
+        m.ucs_source === "camera" ? "Наклон UCS снят камерой: без карты резать нельзя. " : "Плоскость по трём точкам. ") +
         "Для неровной заготовки выберите сетку или Ferret." :
       !work ? "Карта сброшена. Нажмите на режим, чтобы начать измерения." :
       active ? "Автоматический обход. Не закрывайте страницу. После подтверждения рука отойдёт по +Z детали." :

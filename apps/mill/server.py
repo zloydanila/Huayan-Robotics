@@ -231,6 +231,10 @@ def create_app(service=None, controller=CONTROLLER_HOST, pendant=True, *, offlin
                 or args["kind"] not in ("table", "level", "wall", "ucs") or type(args["turn"]) is not int
                 or args["turn"] not in (0, 90, 180, 270) or (args["kind"] == "ucs" and args["turn"])):
             return _err("Проверьте направление X и Y")
+        if name in ("level_measure", "ucs_camera") and body:
+            return _err("Команда выполняется без параметров")
+        if name == "level_turn" and (set(body) != {"rev"} or type(args.get("rev")) is not int):
+            return _err("Обновите снимок поверхности")
         if name == "stock_capture" and body:
             return _err("Снимок Ferret выполняется без параметров")
         fields = ALL_COMMANDS[name]

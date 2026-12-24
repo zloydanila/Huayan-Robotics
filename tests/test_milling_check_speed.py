@@ -73,7 +73,7 @@ class CheckSpeed(unittest.TestCase):
         self.arm.inverse_kin = slow_ik
         self.arm.read_tcp_pose = slow_read
         loop = SimpleNamespace(machine=m, _running=True, _stopping=threading.Event(), status="ready",
-                               _jog_until=0, _orient_fix=False, stock=SimpleNamespace(busy=False),
+                               _jog_until=0, _orient_fix=False, stock=SimpleNamespace(busy=False), level=SimpleNamespace(busy=False),
                                calib=service.calibration.Wizard(),
                                _watchdog=lambda: watchdog.append(now), _handle_commands=lambda: None,
                                _disconnect=lambda: None)

@@ -214,6 +214,14 @@
         <button class="rs-b small ghost" data-tab="prep">Заготовка · Ferret</button>
         <span class="rs-seg"><button class="on" id="setup-manual">Ручной</button><button id="setup-auto">Автоматический</button></span>
       </div>
+      <div id="level-box">
+        <div class="rs-row">
+          <button class="rs-b primary" id="level-measure" disabled>Параллельно поверхности</button>
+          <button class="rs-b warn" id="level-turn" hidden></button>
+          <button class="rs-b" id="level-ucs" hidden>UCS по камере · точки 1 и 2</button>
+        </div>
+        <div id="level-info" role="status"></div>
+      </div>
       <div id="setup-pane" hidden>
         <div class="wz-mode">
           <label>Деталь <select class="rs-inp" id="setup-kind" autocomplete="off"><option value="wall">Стена</option><option value="table">Стол · по оси фрезы</option><option value="level">Стол ∥ XY базы</option></select></label>

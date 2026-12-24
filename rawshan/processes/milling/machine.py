@@ -32,6 +32,7 @@ from rawshan.processes.milling import check as C
 from rawshan.processes.milling import programs as P
 from rawshan.processes.milling import servo as SV, telemetry
 from rawshan.processes.milling import stream as S
+from rawshan.processes.milling import level as L
 from rawshan.processes.milling import twist as T
 from rawshan.processes.milling.surface import MAX_Z, Survey
 from rawshan.processes.milling.guided import Guide
@@ -50,6 +51,7 @@ MAX_MARKS = 3000                     # отмеченные точки пров�
 LONG_MOVE_MM = 150.0                 # дальше -- нужно второе нажатие
 CONFIRM_WINDOW_S = 10.0
 TILT_STEP_DEG = 1.0                  # поворот фрезы -- шагами по градусу, кончик на месте
+CAMERA_RISE_MM = 3.0                 # точка 2 дальше от плоскости снимка -- деталь сдвинута или касание неверное
 TILT_MM_S = 10.0                     # скорость фланца при повороте
 TOOL_TO_PART_WARN_DEG = 2.0          # фреза к плоскости детали (по трём касаниям) -- предупредить
 ALIGN_MAX_DEG = 30.0                 # «Выровнять вниз» -- только если фреза уже почти вертикальна
@@ -112,6 +114,7 @@ COMMANDS = {
     "tool_axis_from_points": set(),  # фреза стояла перпендикулярно детали: ось фрезы -- по нормали трёх касаний, потом UCS
     "part_frame": {"turn", "kind"},
     "ucs_goto": {"n"},              # подвезти фрезу к углу программы для точки n (2, 3, 4): отход, переезд, над деталью
+    "ucs_camera": set(),            # UCS: ноль -- точка 1, X -- к точке 2, наклон -- по снимку камеры (level.py)
     "align_down": set(),            # довернуть фрезу строго вертикально вниз
     "ucs_tool": set(),              # UCS «по фрезе»: начало -- точка 1, Z против оси фрезы, X -- к точке 2, +Y -- в сторону точки 3;
                                     # ориентация фрезы всю программу -- как в точке 1
@@ -202,6 +205,8 @@ class Machine:
         self.point_poses = [None, None, None, None]   # поза фланца в момент снятия точки
         self.twist = None                 # поправка Z по точке 4 (twist.Twist) или None
         self.fixed_rpy = None             # UCS «по фрезе»: углы фланца на всю программу (как в точке 1)
+        self.surface_normal = None        # нормаль детали в базе по снимку (apps/mill/level.py): dict(normal, corrected)
+        self.ucs_source = "touch"         # "camera" -- наклон UCS снят камерой: резать только с картой Z
         self.part_axes = None             # предварительные оси детали до UCS (part_frame): dict(rot, rpy, kind)
         self._corners = None              # углы программы для точек UCS: (имя программы, dict) -- ucs_targets()
         self.ucs = None                   # [x, y, z, rx, ry, rz]
@@ -272,7 +277,7 @@ class Machine:
         self.j6_live = None
         self._j6_next = 0.
         self.axes_rev += 1
-        self.part_axes = None
+        self.part_axes = self.surface_normal = None
         self._drop_map()
         self.job = None
         self._changed()
@@ -335,6 +340,7 @@ class Machine:
         self.axes_rev += 1
         self._drop_map()
         self.ucs = self.fixed_rpy = self.twist = None
+        self.ucs_source = "touch"
         self.ucs_name = ""
         self.zero = [0.0] * 3
         self._changed()
@@ -676,6 +682,7 @@ class Machine:
         u = [*[float(a) for a in p1], *U.rpy(np.column_stack([x, y, z]))]
         self._drop_map()
         self.ucs, self.ucs_name, self.zero = [round(a, 4) for a in u], "", [0.0, 0.0, 0.0]
+        self.ucs_source = "touch"
         self.fixed_rpy = [round(float(a), 4) for a in q1[3:6]]
         self.twist = None
         if p4 is not None:                            # дальний угол: поправка Z (twist.py)
@@ -739,6 +746,94 @@ class Machine:
         target = U.rpy(rot @ U.rot(*pose[3:6]))
         self._rotate_job(pose, target, f"вертикально вниз (на {ang:.2f}°)", "Фреза уже вертикальна", "align",
                          done="Фреза выровнена вертикально вниз. Кончик мог сместиться -- касание делайте после выравнивания")
+
+    def camera_tilt_vector(self):
+        """Остаток привязки камеры (поворот в осях фланца, рад) из последнего скана или None: другая калибровка."""
+        d = self._store.get("camera_tilt")
+        try:
+            from rawshan.calib.to_base import camera_pair
+            if not d or d.get("pair_id") != camera_pair()[1]:
+                return None
+            w = np.asarray(d["w"], float)
+        except (ImportError, OSError, RuntimeError, ValueError, KeyError, TypeError):
+            return None
+        return w if w.shape == (3,) and np.isfinite(w).all() and np.linalg.norm(w) < math.radians(2.) else None
+
+    def remember_camera_tilt(self):
+        """Скан измерил наклон камеры -- запомнить для «Параллельно поверхности»."""
+        s = self.survey
+        if not isinstance(s, SM.ScanSurvey) or s.camera_tilt is None or len(s.poses) < 2:
+            return
+        try:
+            from rawshan.calib.to_base import camera_pair
+            pair = camera_pair()[1]
+        except (ImportError, OSError, RuntimeError, ValueError, KeyError, TypeError):
+            return
+        w = L.tilt_vector(s.camera_tilt, s.ucs, s.poses[1][3:6])
+        self._store["camera_tilt"] = dict(w=[round(float(v), 8) for v in w], pair_id=pair,
+                                          created=time.strftime("%Y-%m-%d %H:%M"))
+        self._save_store()
+
+    def turn_flange(self, target, what):
+        """Поворот на месте к углам target (до L.MAX_TURN_DEG). Прежние касания сняты при другом угле -- сброс."""
+        self._need_arm()
+        if self._check_job is not None:
+            raise RuntimeError("идёт проверка")
+        C.require_frame(self.arm)
+        pose = self._read_pose()
+        if U.axis_angle_deg(pose, [0., 0., 0., *target]) > L.MAX_TURN_DEG + .1:
+            raise RuntimeError(f"Поворот больше {L.MAX_TURN_DEG:g}° не выполняю")
+        from rawshan.scan import scan_region as SR
+        seed = [float(v) for v in self.arm.read_joint_pose()]
+        for r in C.rotate_steps(pose[3:6], target, TILT_STEP_DEG):
+            q = self.arm.inverse_kin((*pose[:3], *r), seed, self._tcp())
+            if q is None or len(q) != 6 or not np.isfinite(q).all() or np.max(np.abs(np.subtract(q, seed))) > 15.:
+                raise RuntimeError("Поворот недоступен: у кинематики нет плавного решения. Измените позу руки")
+            pt = SR.ReachPoint(0, 0, 0)
+            SR._judge(q, self.limits, pt)
+            if pt.status == "bad":
+                raise RuntimeError(f"Поворот недоступен. {pt.reason}")
+            seed = [float(v) for v in q]
+        self._rotate_job(pose, target, what, "Фреза уже параллельна поверхности", "align",
+                         done="Фреза повёрнута. Проверяю вторым снимком")
+        self._invalidate_ucs()
+        self.points, self.point_poses = [None] * 4, [None] * 4
+        self.part_axes = None
+
+    def ucs_camera(self):
+        """UCS по двум касаниям и снимку: ноль и высота -- точка 1, направление X -- точка 2, наклон -- камера."""
+        s = self.surface_normal
+        p1, p2 = self.points[:2]
+        q1, q2 = self.point_poses[:2]
+        if s is None:
+            raise RuntimeError("Сначала снимите поверхность: «Параллельно поверхности»")
+        if p1 is None or p2 is None or q1 is None or q2 is None:
+            raise RuntimeError("Нужны касания: точка 1 (ноль) и точка 2 (вдоль +X)")
+        C.require_orientation(q2, q1[3:6])
+        z = np.asarray(s["normal"], float)
+        v = np.subtract(p2, p1)
+        rise = float(v @ z)
+        x = v - z * rise
+        if np.linalg.norm(x) < 50.:
+            raise RuntimeError("Точка 2 ближе 5 см к нулю -- отведите её дальше вдоль края")
+        if abs(rise) > CAMERA_RISE_MM:
+            raise RuntimeError(f"Точка 2 на {rise:+.1f} мм от плоскости камеры (до ±{CAMERA_RISE_MM:g}). Деталь сдвинули "
+                               "после снимка или касание неверное")
+        tilt = math.degrees(math.acos(float(np.clip(z @ -self._cutter_dir(q1[3:6]), -1, 1))))
+        if tilt > MAX_TOUCH_DEG:
+            raise RuntimeError(f"Фреза к поверхности под {tilt:.1f}° (до {MAX_TOUCH_DEG:g}°). Сначала поверните её: "
+                               "«Параллельно поверхности»")
+        x = x / np.linalg.norm(x)
+        self._invalidate_ucs()
+        self.points[2:], self.point_poses[2:] = [None] * 2, [None] * 2
+        self.ucs = [round(float(a), 4) for a in (*p1, *U.rpy(np.column_stack([x, np.cross(z, x), z])))]
+        self.fixed_rpy = [round(float(a), 4) for a in q1[3:6]]
+        self.ucs_source, self.surface_method = "camera", "scan"
+        self._changed()
+        if self.part_axes is not None:
+            self.part_axes = dict(self.part_axes, rot=U.rot(*self.ucs[3:6]), turn=None)
+        self.msg(f"UCS по камере: ноль в точке 1, X к точке 2, наклон по снимку. Точка 2 на {rise:+.2f} мм от плоскости, "
+                 f"фреза под {tilt:.2f}°. Сохраните UCS и сделайте скан: без карты Z резать нельзя")
 
     def _rotate_job(self, pose, target, what, already, kind, done=None):
         """Поворот фрезы на месте к углам фланца target: очередь MoveL по градусу, фланец стоит на месте
@@ -1358,6 +1453,8 @@ class Machine:
 
     def _zcorr(self, digest=None):
         if self.surface_method == "fast":
+            if self.ucs_source == "camera":
+                raise RuntimeError("Наклон UCS снят камерой. Сначала карта Z: «Поверхность Z» → «Скан камерой»")
             return self.twist
         if not self.survey or not self.survey.grid:
             raise RuntimeError("На вкладке «Поверхность» завершите и примените карту Z")
@@ -1375,7 +1472,7 @@ class Machine:
             raise RuntimeError("UCS не задан")
         self._store["ucs"][name] = dict(pose=self.ucs, points=list(self.points), zero=self.zero, fixed_rpy=self.fixed_rpy,
                                         point_poses=list(self.point_poses), tool_axis=list(self.tool_axis),
-                                        surface_method=self.surface_method,
+                                        surface_method=self.surface_method, source=self.ucs_source,
                                         twist=None if self.twist is None else self.twist.to_dict(),
                                         created=time.strftime("%Y-%m-%d %H:%M"))
         self._save_store()
@@ -1407,6 +1504,7 @@ class Machine:
         self.fixed_rpy = list(d["fixed_rpy"])
         self.point_poses = list(d.get("point_poses", [None] * 4))
         self.twist = twist
+        self.ucs_source = "camera" if d.get("source") == "camera" else "touch"
         if d.get("surface_method") in ("fast", "precise", "scan"):
             self.surface_method = d["surface_method"]
         self._changed()
@@ -2570,7 +2668,8 @@ class Machine:
                     outward=None if self.ucs is None else U.rot(*self.ucs[3:6])[:, 2].round(4).tolist(),
                     tool_to_part_deg=None if self.tool_to_part_deg is None else round(self.tool_to_part_deg, 2),
                     ucs_mode=None if self.ucs is None else ("tool" if self.fixed_rpy else "3pt"),
-                    points=list(self.points), touch_seq=self.touch_seq, ucs=self.ucs,
+                    points=list(self.points), touch_seq=self.touch_seq, ucs=self.ucs, ucs_source=self.ucs_source,
+                    surface_normal=self.surface_normal,
                     ucs_name=self.ucs_name, zero=self.zero, fixed_rpy=self.fixed_rpy,
                     ucs_points=[U.to_ucs(self.ucs, p) if (self.ucs and p) else None for p in self.points],
                     twist=None if self.twist is None else dict(z4=round(self.twist.z4, 3),
