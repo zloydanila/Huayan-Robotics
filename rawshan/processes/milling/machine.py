@@ -801,6 +801,14 @@ class Machine:
         self.part_axes = None
 
     def ucs_camera(self):
+        self._camera_ucs(50., CAMERA_RISE_MM)
+        self.points[2:], self.point_poses[2:] = [None] * 2, [None] * 2
+
+    def ucs_uneven(self, method):
+        """Обход углов на неровном листе: наклон -- снимок, высоты углов остаются касаниями, резать -- по карте Z."""
+        self._camera_ucs(20., MAX_Z, method)
+
+    def _camera_ucs(self, reach, limit, method="scan"):
         """UCS по двум касаниям и снимку: ноль и высота -- точка 1, направление X -- точка 2, наклон -- камера."""
         s = self.surface_normal
         p1, p2 = self.points[:2]
@@ -814,10 +822,10 @@ class Machine:
         v = np.subtract(p2, p1)
         rise = float(v @ z)
         x = v - z * rise
-        if np.linalg.norm(x) < 50.:
-            raise RuntimeError("Точка 2 ближе 5 см к нулю -- отведите её дальше вдоль края")
-        if abs(rise) > CAMERA_RISE_MM:
-            raise RuntimeError(f"Точка 2 на {rise:+.1f} мм от плоскости камеры (до ±{CAMERA_RISE_MM:g}). Деталь сдвинули "
+        if np.linalg.norm(x) < reach:
+            raise RuntimeError(f"Точка 2 ближе {reach / 10:g} см к нулю -- отведите её дальше вдоль края")
+        if abs(rise) > limit:
+            raise RuntimeError(f"Точка 2 на {rise:+.1f} мм от плоскости камеры (до ±{limit:g}). Деталь сдвинули "
                                "после снимка или касание неверное")
         tilt = math.degrees(math.acos(float(np.clip(z @ -self._cutter_dir(q1[3:6]), -1, 1))))
         if tilt > MAX_TOUCH_DEG:
@@ -825,15 +833,14 @@ class Machine:
                                "«Параллельно поверхности»")
         x = x / np.linalg.norm(x)
         self._invalidate_ucs()
-        self.points[2:], self.point_poses[2:] = [None] * 2, [None] * 2
         self.ucs = [round(float(a), 4) for a in (*p1, *U.rpy(np.column_stack([x, np.cross(z, x), z])))]
         self.fixed_rpy = [round(float(a), 4) for a in q1[3:6]]
-        self.ucs_source, self.surface_method = "camera", "scan"
+        self.ucs_source, self.surface_method = "camera", method
         self._changed()
         if self.part_axes is not None:
             self.part_axes = dict(self.part_axes, rot=U.rot(*self.ucs[3:6]), turn=None)
         self.msg(f"UCS по камере: ноль в точке 1, X к точке 2, наклон по снимку. Точка 2 на {rise:+.2f} мм от плоскости, "
-                 f"фреза под {tilt:.2f}°. Сохраните UCS и сделайте скан: без карты Z резать нельзя")
+                 f"фреза под {tilt:.2f}°. Сохраните UCS и снимите карту Z: без неё резать нельзя")
 
     def _rotate_job(self, pose, target, what, already, kind, done=None):
         """Поворот фрезы на месте к углам фланца target: очередь MoveL по градусу, фланец стоит на месте
@@ -1494,7 +1501,7 @@ class Machine:
             twist = T.Twist.from_dict(d.get("twist"))
         except T.TwistError as e:
             raise RuntimeError(str(e)) from e
-        if len(d.get("points", [])) > 3 and d["points"][3] and twist is None:
+        if len(d.get("points", [])) > 3 and d["points"][3] and twist is None and d.get("source") != "camera":
             raise RuntimeError("Для точки 4 нет поправки. Снимите точки заново")
         self.part_axes = None
         self.ucs, self.ucs_name = list(d["pose"]), str(name)

@@ -181,6 +181,47 @@ class SetupTest(unittest.TestCase):
         self.touch(2)
         self.assertIsNotNone(self.m.ucs)
 
+    def test_uneven_sheet_after_camera_leveling(self):
+        """Верх листа на 4 мм выше низа: фреза выставлена по снимку, значит это неровность, а не её наклон."""
+        for size in (0, 3):
+            with self.subTest(size=size):
+                self.arm.moves.clear()
+                self.arm.p[:] = (500, 0, 100, 0, 90, 0)
+                self.m.tick()
+                self.m.surface_normal = dict(normal=[-1., 0., 0.], corrected=True)
+                self.plan(size=size)
+                self.start()
+                for steps in (6, 4, 4):                   # точка 2 на 0, точки 4 и 3 на +4 мм
+                    self.assertEqual(self.m.guide.snapshot()["setup"]["contact_issue"], "")
+                    self.touch(steps)
+                self.assertEqual(self.m.ucs_source, "camera", self.m.surface_notice)
+                np.testing.assert_allclose(ucs.rot(*self.m.ucs[3:6])[:, 2], [-1, 0, 0], atol=1e-4)
+                heights = [ucs.to_ucs(self.m.ucs, p)[2] for p in self.m.points]
+                np.testing.assert_allclose(heights, [0, 0, 4, 4], atol=.01)
+                with self.assertRaises(RuntimeError):     # без карты Z запуска нет
+                    self.m._zcorr()
+                if size:
+                    self.assertTrue(self.m.guiding)
+                    self.assertEqual((self.m.surface_method, self.m.survey.missing), ("precise", 5))
+                    self.m.stop("тест")
+                    continue
+                self.assertEqual(self.m.surface_method, "scan")
+                self.m.command("ucs_save", ucs="uneven")
+                self.m._invalidate_ucs()
+                self.m.command("ucs_load", ucs="uneven")
+                self.assertEqual((self.m.ucs_source, self.m.points[3] is not None), ("camera", True))
+
+    def test_leveling_of_another_orientation_does_not_hide_tilt(self):
+        n = np.array([-1., 0., .06])                      # снимок был при другом угле фрезы (3,4°)
+        self.m.surface_normal = dict(normal=(n / np.linalg.norm(n)).tolist(), corrected=True)
+        self.plan()
+        self.start()
+        for _ in range(5):
+            self.cmd("step", owner=7, step=-2)
+            self.pump()
+        with self.assertRaisesRegex(RuntimeError, "Параллельно поверхности"):
+            self.cmd("next", owner=7)
+
     def test_level_table_no_artificial_slope_and_same_cutter_checks(self):
         self.arm.p[:] = (300, 10, 100, 180, 1.2, 0)
         self.cmd("setup", kind="table", size=0, clearance=20, turn=180)

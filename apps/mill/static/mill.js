@@ -1050,7 +1050,7 @@
       sfSend("setup_start", Object.assign(args, {owner:owner}));
     }
   };
-  $("setup-review").onclick = function () { setTab(setupDone.size ? "surface" : "mill"); };
+  $("setup-review").onclick = function () { setTab(setupDone.size || cameraUcs(state.machine) ? "surface" : "mill"); };
   $("setup-ucs-save").onclick = function () {
     // Двоеточие в имени UCS нельзя -- время через дефис.
     var d = new Date(), two = function (v) { return ("0" + v).slice(-2); };
@@ -1155,7 +1155,7 @@
     $("setup-save-row").hidden = !done;
     $("setup-ucs-save").disabled = !m.ucs;
     $("setup-ucs-save").textContent = done && m.ucs_name ? "Сохранено: «" + m.ucs_name + "» · ещё раз" : "Сохранить UCS";
-    $("setup-review").textContent = size ? "Проверить карту Z →" : "К проверке пути →";
+    $("setup-review").textContent = size ? "Проверить карту Z →" : cameraUcs(m) ? "Снять карту Z →" : "К проверке пути →";
     $("setup-alert").textContent = p.notice || (!active && !done && issue) || "";
     $("setup-title").textContent = active ? (count === total ? "Завершаю обход" :
       (count < 4 ? "Угол UCS "+a.order[g.index] : "Сетка Z") + " · касание "+(count+1)+" из "+total) :
@@ -1163,7 +1163,8 @@
     $("setup-hint").textContent = active ? (g.phase === "wait" ?
       "Подведите выключенную фрезу кнопками Z. Подтвердите только реальное касание. Сразу начнётся отход." :
       g.label + ". Оставайтесь на вкладке. Для отмены нажмите СТОП.") :
-      done ? (size ? "Сверьте высоты и отдельно примените карту Z." : "Ноль программы в точке 1. Проверьте путь перед запуском.") :
+      done ? (size ? "Сверьте высоты и отдельно примените карту Z." : cameraUcs(m) ?
+        "Лист неровный: наклон взят со снимка, а не с углов. Сохраните UCS и снимите карту Z. Без неё запуск закрыт." : "Ноль программы в точке 1. Проверьте путь перед запуском.") :
       "Выключите шпиндель. Коснитесь нижнего левого угла области рисунка, оставив место для всего прямоугольника. Фреза перпендикулярна детали. Если рельеф неизвестен или выходит за ±6 мм, выберите ручной режим.";
     var direction = desc + "\nУглы 1 → 2 → 4 → 3" + (size ? ", затем ещё "+(total-4)+" точек сетки." : ".");
     if (table && !fromSeat && !active && !done && m.ucs && Math.abs(m.ucs[3]) <= 5 && Math.abs(m.ucs[4]) <= 5) {
@@ -1251,7 +1252,7 @@
     }
     // на «Итог»: UCS не из этих точек -- посчитать (один раз на набор точек)
     var have3 = !!(pts[0] && pts[1] && pts[2]);
-    var stale = !ucsFromPoints(m) || (pts[3] ? !m.twist : !!m.twist);   // точку 4 сняли или забыли -- пересчитать
+    var stale = !cameraUcs(m) && (!ucsFromPoints(m) || (pts[3] ? !m.twist : !!m.twist));   // точку 4 сняли или забыли -- пересчитать
     if (free && wz === 5 && have3 && stale && wzComputed !== ptsKey(m)) {
       wzComputed = ptsKey(m);
       send("tool_axis_from_points");               // ось фрезы -- по касаниям, затем UCS
@@ -1348,7 +1349,7 @@
           '<span class="wz-warn">UCS ещё не посчитан — «Посчитать UCS».</span>';
       }
       setHtml($("wz-res"), r);
-      $("wz-recalc").disabled = !have3;
+      $("wz-recalc").disabled = !have3 || cameraUcs(m);
     }
   }
   var sfNames = { fast: "Быстрый", precise: "Точный", auto: "Автоматический", scan: "Скан камерой" };

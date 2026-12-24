@@ -144,11 +144,28 @@ class SetupGuide(Guide):
             return super()._contact(m)
         return self.stops[self.index][1][:2], .2
 
+    def _leveled(self, m):
+        """Фреза выставлена по снимку камеры («Параллельно поверхности»): наклон листа известен без касаний, и перепад
+        в углах -- это неровность, а не наклон фрезы."""
+        s = m.surface_normal
+        return s is not None and math.degrees(math.acos(float(np.clip(
+            np.asarray(s["normal"], float) @ self.tool_normal, -1, 1)))) <= MAX_TOUCH_DEG
+
+    def _uneven(self, m):
+        """Плоскость касаний 1-2-3 наклонена к фрезе или угол 4 вне её больше допуска, а по снимку фреза стоит верно."""
+        if not self._leveled(m):
+            return False
+        p1, p2, p3, p4 = (np.asarray(p) for p in m.points)
+        n = np.cross(p2 - p1, p3 - p1)
+        n = n / max(np.linalg.norm(n), 1e-9)
+        return (math.degrees(math.acos(float(np.clip(n @ self.tool_normal, -1, 1)))) > MAX_TOUCH_DEG or
+                abs(float((p4 - p1) @ n)) > MAX_Z)
+
     def _contact_issue(self, m, pose):
         # Same rounded contact coordinates as Machine._record_point. Check while
         # still waiting, before committing the touch or releasing the next move.
         n = self.ORDER[self.index]
-        if n == 4:
+        if n == 4 or self._leveled(m):     # неровный лист: высоту каждого угла всё равно держит предел MAX_Z
             return ""
         p1 = np.asarray(m.points[0])
         last = np.round(m._tip(pose), 3) - p1
@@ -167,7 +184,7 @@ class SetupGuide(Guide):
                 return f"Угол 4 на {z4:+.2f} мм от плоскости 1–2–3 (допуск ±{MAX_Z:g} мм). Проверьте касания"
             detail = f"1–2–3, наклон {angle:.2f}°, ΔZ 2 {edge@z:+.2f}, 3 {last@z:+.2f} мм"
         if angle > MAX_TOUCH_DEG:
-            return f"{detail} (допуск {MAX_TOUCH_DEG:g}°). При реальном касании остановите обход и проверьте установку"
+            return f"{detail} (допуск {MAX_TOUCH_DEG:g}°). При реальном касании остановите обход и нажмите «Параллельно поверхности»"
         return ""
 
     def _record(self, m, pose, p):
@@ -194,8 +211,12 @@ class SetupGuide(Guide):
             if digest != self.digest:
                 raise RuntimeError("Программа изменилась. Повторите настройку")
             m._record_point(3, self.last_contact)
-            m.ucs_tool()
-            if m.tool_to_part_deg > MAX_TOUCH_DEG or abs(m.twist.z4) > MAX_Z:
+            uneven = self._uneven(m)
+            if uneven:
+                m.ucs_uneven("precise" if self.size else "scan")
+            else:
+                m.ucs_tool()
+            if not uneven and (m.tool_to_part_deg > MAX_TOUCH_DEG or abs(m.twist.z4) > MAX_Z):
                 raise RuntimeError(f"Наклон фрезы {m.tool_to_part_deg:.3f}° (до {MAX_TOUCH_DEG:g}°), "
                                    f"перепад угла 4 {m.twist.z4:+.2f} мм (до ±{MAX_Z:g} мм). Проверьте касания")
             m._check_cut_area(prog)
@@ -208,7 +229,8 @@ class SetupGuide(Guide):
             m.guide = self
         if not self.size:
             m.guide = None
-            m.msg("UCS готова. Проверьте траекторию до запуска")
+            m.msg("UCS готова. " + ("Лист неровный: до запуска нужна карта Z" if uneven else
+                                    "Проверьте траекторию до запуска"))
             return
         corners = [U.to_ucs(m.ucs, p) for p in m.points]
         survey = self._survey(prog, digest, corners)
