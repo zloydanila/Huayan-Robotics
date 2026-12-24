@@ -57,6 +57,21 @@ class CheckModel(unittest.TestCase):
         self.assertLess(model["worst"], 1e-3)
         self.assertTrue(any("модель сверена с контроллером" in t for t in self.messages))
 
+    def test_factory_calibration_is_not_a_joint_jump(self):
+        """Рука отличается от модели на 0,45° по J3: на каждой сверке был ложный «быстрый поворот J3»."""
+        real = self.arm.inverse_kin
+
+        def calibrated(p, seed, tcp):
+            q = real(p, seed, tcp)
+            return None if q is None else (q[0] + .1, q[1] - .2, q[2] + .45 + .0001 * (p[0] - 790), *q[3:])
+        self.arm.inverse_kin = calibrated
+        check = self.run_check()
+        model = check["timing"]["model"]
+        self.assertFalse(model["full"], model)
+        self.assertGreater(model["worst"], .4)
+        self.assertEqual(check["worst"], "ok", check["issues"][:3])
+        self.assertLess(self.calls, model["calls"] / M.CHECK_VERIFY_EVERY + 5)
+
     def test_disagreement_falls_back_to_controller(self):
         real = self.arm.inverse_kin
 

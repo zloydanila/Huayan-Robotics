@@ -1621,7 +1621,10 @@ class Machine:
         # 2026-12-18: на Windows один запрос IK к контроллеру ~13-15 мс -- проверка 8327 точек шла 134 с (Mac 22 с).
         # Модель E10-L (elfin_kinematics) считает ~1600 IK/с; контроллер сверяет каждую CHECK_VERIFY_EVERY-ю точку
         # и любую, где модель решения не нашла. Расхождение больше CHECK_MODEL_TOL_DEG -- дальше только контроллер.
+        # 2026-12-24: рука откалибрована на заводе и отличается от модели на ~0,45° -- на каждой сверке J3 «прыгал», 315
+        # ложных красных точек. Между сверками к модели прибавляется поправка последней сверки, как в потоке.
         model = dict(calls=0, verified=0, worst=0.0, full=False, reason="")
+        shift = [None]
         timing["model"] = model
 
         def solve(p, seed):
@@ -1633,15 +1636,17 @@ class Machine:
             q_model = None
             if not model["full"]:
                 try:
-                    q_model = KIN.ik(tuple(float(v) for v in p), seed, tcp, limits=self.limits)
+                    nominal = seed if shift[0] is None else np.subtract(seed, shift[0])
+                    q_model = KIN.ik(tuple(float(v) for v in p), nominal, tcp, limits=self.limits)
+                    q_model = None if q_model is None else np.asarray(q_model, float)
                 except Exception:          # noqa: BLE001 -- модель не справилась: решает контроллер
                     q_model = None
                 if self.stop_requested():
                     raise RuntimeError("Запрошен СТОП")
                 if q_model is not None and (len(q_model) != 6 or not np.isfinite(q_model).all()):
                     q_model = None
-                if q_model is not None and (model["calls"] - 1) % CHECK_VERIFY_EVERY:
-                    return tuple(float(v) for v in q_model)
+                if q_model is not None and (model["calls"] - 1) % CHECK_VERIFY_EVERY and shift[0] is not None:
+                    return tuple(float(v) for v in q_model + shift[0])
             t = measure()
             solution = arm.inverse_kin(p, seed, tcp)
             seconds = measure() - t
@@ -1657,6 +1662,7 @@ class Machine:
                     d = max(abs(a - b) for a, b in zip(q_model, solution))
                     model["verified"] += 1
                     model["worst"] = round(max(model["worst"], d), 4)
+                    shift[0] = np.subtract(solution, q_model)
                     if d > CHECK_MODEL_TOL_DEG:
                         model.update(full=True, reason=f"модель расходится с контроллером на {d:.2f}°")
             return solution
