@@ -211,6 +211,17 @@ class SetupTest(unittest.TestCase):
                 self.m.command("ucs_load", ucs="uneven")
                 self.assertEqual((self.m.ucs_source, self.m.points[3] is not None), ("camera", True))
 
+    def test_cut_on_the_edge_tolerates_touch_error_only(self):
+        """2026-12-24: рез от X 0, край 1-3 по касаниям ушёл на сотые -- обход терял все четыре касания."""
+        from types import SimpleNamespace as NS
+        from rawshan.processes.milling import check, twist
+        prog = NS(moves=[NS(kind="cut", line=4, pts=[(0., .14, -3.), (300., 49.86, -3.)])])
+        t = twist.Twist((303., 0., 0.), (.2, 53., 0.), (303.1, 52.9, .3))
+        check.require_cut_area(prog, (0., 0., 0.), t)
+        for zero in ((-.6, 0., 0.), (0., -.7, 0.), (4., 0., 0.)):
+            with self.assertRaises(check.OutsideCutArea):
+                check.require_cut_area(prog, zero, t)
+
     def test_leveling_of_another_orientation_does_not_hide_tilt(self):
         n = np.array([-1., 0., .06])                      # снимок был при другом угле фрезы (3,4°)
         self.m.surface_normal = dict(normal=(n / np.linalg.norm(n)).tolist(), corrected=True)

@@ -76,8 +76,11 @@ class OutsideCutArea(RuntimeError):
     """Есть рез за границей корректного выпуклого контура UCS."""
 
 
+CUT_EDGE_TOL = 0.5    # мм: обход ставит углы по габариту реза, а касание попадает в них с точностью до 0,2 мм
+
+
 def require_cut_area(prog, zero, twist):
-    """Check sampled cutting paths inside the convex UCS quadrilateral 1-2-4-3."""
+    """Check sampled cutting paths inside the convex UCS quadrilateral 1-2-4-3 (CUT_EDGE_TOL beyond its sides)."""
     corners = [(0., 0.), twist.p2[:2], twist.p4[:2], twist.p3[:2]]
     edges = []
     for i, (x, y) in enumerate(corners):
@@ -92,7 +95,7 @@ def require_cut_area(prog, zero, twist):
             continue
         for p in move.pts:
             x, y = p[0]+zero[0], p[1]+zero[1]
-            if any(not (x-a)*nx + (y-b)*ny >= -1e-6 for a, b, nx, ny in edges):
+            if any(not (x-a)*nx + (y-b)*ny >= -CUT_EDGE_TOL for a, b, nx, ny in edges):
                 raise OutsideCutArea(f"Строка {move.line}: резание вне четырёх углов UCS "
                                    f"(X {x:.2f}, Y {y:.2f} мм). Проверьте ноль программы и размеры детали")
 
